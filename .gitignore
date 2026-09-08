@@ -1,0 +1,45 @@
+# ===== 凭据与环境（最高优先级，绝不入库）=====
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# ===== 运行数据（音频、工程文件、声纹库、模型权重）=====
+data/
+logs/
+*.pid
+*.db
+*.sqlite
+*.sqlite3
+
+# ===== Python =====
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ===== 样本与大体积音频/视频（不入库）=====
+samples/*.mp3
+samples/*.wav
+samples/*.m4a
+samples/*.mp4
+samples/*.mov
+samples/*.flac
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.onnx
+
+# ===== Node（前端若引入）=====
+node_modules/
+
+# ===== 系统 =====
+.DS_Store
+Thumbs.db
