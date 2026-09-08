@@ -135,7 +135,7 @@ VoiceScribe/
 └── README.md
 ```
 
-**文件数预估**：Python 模块 33 个、前端 12 个、**测试 15 个**、脚本 5 个 ≈ **65 个源文件**。
+**文件数核算**（按上方目录树逐项数出）：`src/` Python 模块 **40** 个 + `web/` 前端资产 **12** 个（另 vendor 的 `wavesurfer.min.js` 不计）+ `tests/` **15** 个（14 个 test_ + conftest）+ `scripts/` **2** 个 = **69 个需自己写的源文件**；另有 `schema.sql`、`pyproject.toml`、`uv.lock`、`.env.example`、`start.sh`/`stop.sh`/`status.sh`、`Dockerfile`、`docker-compose.yml`、`.dockerignore`、`README.md`、`.gitignore` 等 **10 个配置/脚本文件**。
 
 ---
 
@@ -778,7 +778,7 @@ def transcribe_progress(elapsed_sec: float, audio_sec: float) -> tuple[float, fl
 | POST | `/api/projects/{id}/export` | 导出 `.vsproj` | P6 |
 | POST | `/api/projects/import` | 导入 `.vsproj` | P6 |
 
-**共 30 个端点**。全部同进程同端口，静态前端由 FastAPI `StaticFiles` 托管（《01》§2.6）。
+**共 31 条路径 / 32 个方法端点**（`/api/settings` 同时提供 GET 与 PUT）。全部同进程同端口，静态前端由 FastAPI `StaticFiles` 托管（《01》§2.6）。
 
 ### 3.11 CLI（开发与验收的主要入口）
 
@@ -905,7 +905,7 @@ python -m src.cli costs                    # 付费审计
 | **T-055** | `.vsproj` 导出/导入 | `routes_projects.py`(export/import), `storage/files.py` | 导出→删工程→导入 → 逐字稿/标注/声纹关联完全一致；同名档案按 name 匹配不覆盖，未命中则询问 | 2h |
 | **T-056** | 设置页 | `routes_settings.py`, `web/settings.html` | 在线改阈值（写 settings 表，重启不丢）；查看 TOS 清理状态并可重试（R8）；查看热词下发记录；查看付费审计（`asr_calls` 汇总） | 1.5h |
 | **T-057** | Docker 化 | `Dockerfile`, `docker-compose.yml`, `.dockerignore` | `docker compose up -d` → 健康检查通过 → **容器内跑 P4 回归测试全绿**（证明模型与 ffmpeg 就位）；`down` 后 `lsof` 无残留；再 `up` 数据与声纹库仍在 | 2h |
-| **T-058** | README + 全量回归 | `README.md`, `tests/test_api_smoke.py` | 30 个端点 smoke 全绿；README 覆盖安装/启停/备份/排障/成本；**跑一次 2h 级真实录音端到端**（预算内 1 次）验证耗时推算与进度体验 | 2.5h |
+| **T-058** | README + 全量回归 | `README.md`, `tests/test_api_smoke.py` | **31 条路径全部端点** smoke 全绿；README 覆盖安装/启停/备份/排障/成本；**跑一次 2h 级真实录音端到端**（预算内 1 次）验证耗时推算与进度体验 | 2.5h |
 
 **P6 出口条件**：M6 —— 《02》§9 MVP 总验收清单（F1–F12 / N1–N7 / 硬约束）逐条通过。
 
@@ -1060,7 +1060,7 @@ uv run pytest tests -m cloud -q           # 付费验证：TC-021/052/058，手�
 | **TC-063** | SSE 断线重连 | 处理中关页面重开 | 首屏拉 `/progress` 快照，再用 `Last-Event-ID` 续传补发；任务**未中断**；无重复事件导致的进度回跳 |
 | **TC-064** | 断点续跑零付费 | 阶段⑥ kill -9 → `cli resume` | 从⑥继续；**云端调用计数为 0**（查 `asr_calls` 无新行）；最终结果与一次跑通完全一致 |
 | **TC-065** | `.vsproj` 导出导入 | 导出 → 删工程 → 导入 | 逐字稿/标注/声纹关联**逐条一致**（352 句全等）；同名档案按 name 匹配不覆盖；未命中时询问 |
-| **TC-066** | **真实长录音端到端（付费 L3）** | 一段 2h 级真实录音走完整 8 阶段 | 云端耗时 ≈ 时长 ÷ 6（±30%）；费用符合 0.8 元/小时；TOS 副本**处理结束后被删除**（列桶为空）；30 端点 smoke 全绿；`docker compose up -d` 后容器内跑 P4 回归全绿 |
+| **TC-066** | **真实长录音端到端（付费 L3）** | 一段 2h 级真实录音走完整 8 阶段 | 云端耗时 ≈ 时长 ÷ 6（±30%）；费用符合 0.8 元/小时；TOS 副本**处理结束后被删除**（列桶为空）；全部端点 smoke 全绿；`docker compose up -d` 后容器内跑 P4 回归全绿 |
 
 ### 5.9 全局门禁（每次提交必跑，L4）
 
@@ -1154,7 +1154,7 @@ uv run pytest tests -m cloud -q           # 付费验证：TC-021/052/058，手�
 |---|---|---|
 | 《01-系统架构设计方案》v1.1 | **做成什么样**：技术选型、数据流、决策 D1–D9、实测校准 | ✅ 已确认 |
 | 《02-全局开发计划》v1.0 | **按什么顺序做**：P0–P6 阶段、M0–M6 里程碑、门禁、预算 | ⏳ 待你确认 |
-| 《03-MVP详细开发计划》v1.0（本文档） | **具体怎么做**：**65 个文件**、8 张表 DDL、接口签名、58 个任务、66 条测试用例 | ⏳ 待你确认 |
+| 《03-MVP详细开发计划》v1.0（本文档） | **具体怎么做**：**69 个源文件**、8 张表 DDL、接口签名、58 个任务、66 条测试用例 | ⏳ 待你确认 |
 
 开发时以 03 为执行清单，以 02 为节奏与验收依据，以 01 为设计真相源。三者冲突时**以 01 为准并回报你**。
 
@@ -1208,7 +1208,7 @@ MVP 视为完成，当且仅当以下四组全部为真：
 
 ```bash
 # 建 uv 环境（Python 3.12）→ 装 sherpa-onnx==1.13.7 + fastapi + uvicorn + tos SDK
-# 建 src/ 骨架 65 个文件的目录结构（先空实现，接口签名照 §3）
+# 建目录骨架：69 个源文件（src 40 + web 12 + tests 15 + scripts 2），先空实现，签名照 §3
 # 落 schema.sql（8 张表）→ 初始化 data/voicescribe.db
 # .env 就位（0600 权限，gitignore）→ cli selftest 全绿
 # 跑 TC-001 ~ TC-008 → 提交 commit: feat(P0): 工程骨架与环境自检
