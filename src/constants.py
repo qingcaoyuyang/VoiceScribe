@@ -1,0 +1,145 @@
+"""集中常量：枚举、阶段进度区间、错误码（《03》§2.2 / §6.3）。
+
+硬约定 H5：阈值不在此处硬编码，一律从 Settings 读取（用户可在设置页在线调参）。
+本文件只放不随用户配置变化的常量。
+"""
+
+from __future__ import annotations
+
+from enum import IntEnum, StrEnum
+from typing import Final
+
+EMBED_DIM: Final[int] = 192                     # CAM++ 输出维度（《00》§V8.1 实测）
+SAMPLE_RATE: Final[int] = 16000
+CHANNELS: Final[int] = 1
+MAX_AUDIO_MS: Final[int] = 5 * 3600_000         # 云端上限 5 小时
+MAX_UPLOAD_BYTES: Final[int] = 512 * 1024**2    # 云端上限 512MB
+ASR_PRICE_YUAN_PER_HOUR: Final[float] = 0.8     # 《00》§V7 实测计费
+CLOUD_SPEED_RATIO: Final[float] = 6.0           # 云端耗时 ≈ 音频时长/6（实测 257s/1685s）
+WORD_BOUNDARY_TOLERANCE_MS: Final[int] = 50     # TC-026 词级时间戳落界容差
+SCHEMA_VERSION: Final[int] = 1
+
+
+class Stage(IntEnum):
+    """8 个流水线阶段，编号即断点续跑依据（tasks.stage / stage_<n>.json）。"""
+
+    INGEST = 1
+    UPLOAD = 2
+    TRANSCRIBE = 3
+    PARSE = 4
+    SEGMENT = 5
+    EMBED = 6
+    MATCH = 7
+    CLEANUP = 8
+
+
+# 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
+STAGE_PROGRESS: Final[dict[int, tuple[float, float]]] = {
+    Stage.INGEST: (0.00, 0.08),
+    Stage.UPLOAD: (0.08, 0.18),
+    Stage.TRANSCRIBE: (0.18, 0.62),
+    Stage.PARSE: (0.62, 0.66),
+    Stage.SEGMENT: (0.66, 0.74),
+    Stage.EMBED: (0.74, 0.92),
+    Stage.MATCH: (0.92, 0.98),
+    Stage.CLEANUP: (0.98, 1.00),
+}
+
+STAGE_LABELS: Final[dict[int, str]] = {
+    Stage.INGEST: "解析音频",
+    Stage.UPLOAD: "上传云端中转",
+    Stage.TRANSCRIBE: "云端转写",
+    Stage.PARSE: "解析逐字稿",
+    Stage.SEGMENT: "按说话人切片",
+    Stage.EMBED: "提取声纹",
+    Stage.MATCH: "声纹认名",
+    Stage.CLEANUP: "清理云端副本",
+}
+
+# 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果
+# 比停在 95% 更让人以为卡死（《03》§3.8 的诚实说明）
+TRANSCRIBE_PROGRESS_CAP: Final[float] = 0.95
+
+
+class MatchState(StrEnum):
+    """逐句认名状态（三档 + 手动改派 + 短片段跟随）。"""
+
+    AUTO = "auto"                    # >= T_high，自动认名
+    CANDIDATE = "candidate"          # T_low ~ T_high，待用户确认
+    NEW = "new"                      # < T_low，新说话人
+    MANUAL = "manual"                # 用户手动指定
+    SHORT_FOLLOW = "short_follow"    # <1.5s，跟随同 speaker 结论（M4）
+
+
+class ProjectStatus(StrEnum):
+    CREATED = "created"
+    PROCESSING = "processing"
+    COMPLETED_NAMED = "completed_named"
+    COMPLETED_NEED_REVIEW = "completed_need_review"
+    FINALIZED = "finalized"
+    FAILED = "failed"
+
+
+class TaskStatus(StrEnum):
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class ErrorCode(StrEnum):
+    """错误分类码（《03》§3.9）：每个失败必须落到这里，H8 禁止裸抛通用异常。"""
+
+    AUDIO_TOO_LARGE = "AUDIO_TOO_LARGE"
+    AUDIO_UNSUPPORTED = "AUDIO_UNSUPPORTED"
+    AUTH_FAILED = "AUTH_FAILED"
+    PRESIGN_EXPIRED = "PRESIGN_EXPIRED"
+    TOS_UPLOAD_FAILED = "TOS_UPLOAD_FAILED"
+    CLOUD_TIMEOUT = "CLOUD_TIMEOUT"
+    CLOUD_ERROR = "CLOUD_ERROR"
+    PARSE_FAILED = "PARSE_FAILED"
+    MODEL_MISSING = "MODEL_MISSING"
+    MODEL_VERSION_MISMATCH = "MODEL_VERSION_MISMATCH"
+    NO_ENROLLABLE_SEGMENT = "NO_ENROLLABLE_SEGMENT"
+    TOS_CLEANUP_FAILED = "TOS_CLEANUP_FAILED"
+    CONFIG_MISSING = "CONFIG_MISSING"
+    PROJECT_NOT_FOUND = "PROJECT_NOT_FOUND"
+    TASK_NOT_FOUND = "TASK_NOT_FOUND"
+    SPEAKER_NOT_FOUND = "SPEAKER_NOT_FOUND"
+    DUPLICATE_SPEAKER_NAME = "DUPLICATE_SPEAKER_NAME"
+    INTERNAL = "INTERNAL"
+
+
+# ASR 响应头状态码（《01》§11.3：HTTP 恒 200，成败只看 X-Api-Status-Code）
+ASR_CODE_ACCEPTED: Final[str] = "20000000"     # 受理 / 成功
+ASR_CODE_PROCESSING: Final[str] = "20000001"   # 处理中
+ASR_CODE_URL_EXPIRED: Final[str] = "45000006"  # 预签名 URL 失效 → 自动重签重提交
+
+
+# 说话人配色板：同一人跨工程颜色一致（存 speakers.color），raw 编号先按序取色
+SPEAKER_PALETTE: Final[tuple[str, ...]] = (
+    "#3B82F6",
+    "#10B981",
+    "#F59E0B",
+    "#EF4444",
+    "#8B5CF6",
+    "#06B6D4",
+    "#EC4899",
+    "#84CC16",
+    "#F97316",
+    "#6366F1",
+)
+
+
+class SampleSource(StrEnum):
+    """声纹样本来源（审计与重算用途）。"""
+
+    AUTO_ENROLL = "auto_enroll"
+    USER_CONFIRMED = "user_confirmed"
+    USER_CREATED = "user_created"
+
+
+def palette_color(index: int) -> str:
+    """按序号稳定取色，超出调色板则循环（10 人以内场景足够）。"""
+
+    return SPEAKER_PALETTE[index % len(SPEAKER_PALETTE)]

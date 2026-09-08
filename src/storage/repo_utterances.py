@@ -1,0 +1,382 @@
+"""utterances 数据访问（T-019）。
+
+批量写入必须走 transaction：352 句 / 1760 句压力样本下，逐行 autocommit 会慢一个量级（DR1）。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from src.constants import MatchState
+
+
+@dataclass
+class UttRow:
+    id: str
+    project_id: str
+    seq: int
+    start_ms: int
+    end_ms: int
+    text: str
+    words: list[dict[str, Any]]
+    speaker_raw: int
+    speaker_id: str | None
+    match_state: str
+    confidence: float | None
+    candidates: list[dict[str, Any]]
+    seg_path: str | None
+    seg_dur_ms: int | None
+    quality: float | None
+    enrollable: bool
+    corrected: bool
+    embedding: bytes | None
+
+    @classmethod
+    def from_row(cls, r: sqlite3.Row) -> UttRow:
+        return cls(
+            id=r["id"],
+            project_id=r["project_id"],
+            seq=r["seq"],
+            start_ms=r["start_ms"],
+            end_ms=r["end_ms"],
+            text=r["text"],
+            words=json.loads(r["words_json"] or "[]"),
+            speaker_raw=int(r["speaker_raw"]),
+            speaker_id=r["speaker_id"],
+            match_state=r["match_state"],
+            confidence=r["confidence"],
+            candidates=json.loads(r["candidates_json"] or "[]"),
+            seg_path=r["seg_path"],
+            seg_dur_ms=r["seg_dur_ms"],
+            quality=r["quality"],
+            enrollable=bool(r["enrollable"]),
+            corrected=bool(r["corrected"]),
+            embedding=r["embedding_blob"],
+        )
+
+
+_COLS = (
+    "id,project_id,seq,start_ms,end_ms,text,words_json,speaker_raw,speaker_id,match_state,"
+    "confidence,candidates_json,seg_path,seg_dur_ms,quality,enrollable,corrected,embedding_blob"
+)
+
+_INSERT = f"""INSERT OR REPLACE INTO utterances({_COLS})
+              VALUES({','.join('?' * len(_COLS.split(',')))})"""
+
+# update_utt 允许的列（防拼错列名 / 防注入；H10 只在本模块出现 SQL）
+_UPDATABLE: frozenset[str] = frozenset(
+    {
+        "text",
+        "words_json",
+        "speaker_raw",
+        "speaker_id",
+        "match_state",
+        "confidence",
+        "candidates_json",
+        "seg_path",
+        "seg_dur_ms",
+        "quality",
+        "enrollable",
+        "corrected",
+        "embedding_blob",
+    }
+)
+
+# 语义别名：调用方写 embedding=/words= 更自然，这里落到真实列名
+_FIELD_ALIASES: dict[str, str] = {"embedding": "embedding_blob", "words": "words_json"}
+
+
+def _to_tuple(u: UttRow) -> tuple[Any, ...]:
+    return (
+        u.id,
+        u.project_id,
+        u.seq,
+        u.start_ms,
+        u.end_ms,
+        u.text,
+        json.dumps(u.words, ensure_ascii=False),
+        int(u.speaker_raw),
+        u.speaker_id,
+        u.match_state,
+        u.confidence,
+        json.dumps(u.candidates, ensure_ascii=False),
+        u.seg_path,
+        u.seg_dur_ms,
+        u.quality,
+        int(u.enrollable),
+        int(u.corrected),
+        u.embedding,
+    )
+
+
+def bulk_upsert(rows: Iterable[UttRow]) -> int:
+    """批量写入（幂等：INSERT OR REPLACE）。TC-029 import 幂等依赖它 + clear_project。"""
+
+    from src.storage import db
+
+    tuples = [_to_tuple(r) for r in rows]
+    if not tuples:
+        return 0
+    with db.transaction() as c:
+        c.executemany(_INSERT, tuples)
+    return len(tuples)
+
+
+def clear_project(project_id: str) -> int:
+    """先清后写（TC-029：对同一工程连跑两次 import 仍是 352 句）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute("DELETE FROM utterances WHERE project_id=?", (project_id,))
+        return cur.rowcount or 0
+
+
+def get(uid: str) -> UttRow | None:
+    from src.storage import db
+
+    r = db.query_one(f"SELECT {_COLS} FROM utterances WHERE id=?", (uid,))
+    return UttRow.from_row(r) if r else None
+
+
+def list_by_project(
+    project_id: str,
+    *,
+    limit: int = 500,
+    offset: int = 0,
+    speaker_id: str | None = None,
+    speaker_raw: int | None = None,
+    match_state: str | None = None,
+    q: str | None = None,
+    order_by_seq: bool = True,
+) -> list[UttRow]:
+    from src.storage import db
+
+    sql = f"SELECT {_COLS} FROM utterances WHERE project_id=?"
+    params: list[Any] = [project_id]
+    if speaker_id:
+        sql += " AND speaker_id=?"
+        params.append(speaker_id)
+    if speaker_raw is not None:
+        sql += " AND speaker_raw=?"
+        params.append(int(speaker_raw))
+    if match_state:
+        sql += " AND match_state=?"
+        params.append(match_state)
+    if q:
+        sql += " AND text LIKE ?"
+        params.append(f"%{q}%")
+    # ⚠️ speaker_raw 是 int，排序为数值序（TC-020：不出现 1,10,2 字典序）
+    sql += " ORDER BY seq ASC" if order_by_seq else " ORDER BY start_ms ASC"
+    sql += " LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
+    return [UttRow.from_row(r) for r in db.query(sql, tuple(params))]
+
+
+def all_by_project(project_id: str) -> list[UttRow]:
+    from src.storage import db
+
+    sql = f"SELECT {_COLS} FROM utterances WHERE project_id=? ORDER BY seq ASC"
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id,))]
+
+
+def count_by_project(project_id: str, **filters: Any) -> int:
+    from src.storage import db
+
+    sql = "SELECT COUNT(*) FROM utterances WHERE project_id=?"
+    params: list[Any] = [project_id]
+    for k, v in filters.items():
+        if v is None:
+            continue
+        sql += f" AND {k}=?"
+        params.append(v)
+    return int(db.scalar(sql, tuple(params), 0))
+
+
+def project_stats(project_id: str) -> dict[str, Any]:
+    """工程详情与验收断言用：句数/词数/字数/speaker 数/短片段数。"""
+
+    from src.storage import db
+
+    r = db.query_one(
+        """SELECT COUNT(*) AS n,
+                  COALESCE(SUM(seg_dur_ms),0) AS total_ms,
+                  COUNT(DISTINCT speaker_raw) AS spk,
+                  SUM(CASE WHEN enrollable=0 THEN 1 ELSE 0 END) AS short_n
+           FROM utterances WHERE project_id=?""",
+        (project_id,),
+    )
+    rows = db.query(
+        "SELECT text, words_json FROM utterances WHERE project_id=? ORDER BY seq", (project_id,)
+    )
+    word_count = 0
+    char_count = 0
+    for row in rows:
+        with contextlib.suppress(json.JSONDecodeError):
+            word_count += len(json.loads(row["words_json"] or "[]"))
+        char_count += len(str(row["text"] or ""))
+    return {
+        "utterance_count": int(r["n"]) if r else 0,
+        "word_count": word_count,
+        "char_count": char_count,
+        "speaker_count": int(r["spk"]) if r else 0,
+        "short_seg_count": int(r["short_n"] or 0) if r else 0,
+    }
+
+
+def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
+    """每个 speaker_raw 的段数/总时长/已认名数 —— 说话人卡片与列表页都用它。"""
+
+    from src.storage import db
+
+    rows = db.query(
+        """SELECT speaker_raw,
+                  COUNT(*) AS n,
+                  COALESCE(SUM(end_ms-start_ms),0) AS dur_ms,
+                  SUM(CASE WHEN speaker_id IS NOT NULL THEN 1 ELSE 0 END) AS named_n,
+                  MIN(start_ms) AS first_ms, MAX(end_ms) AS last_ms
+           FROM utterances WHERE project_id=?
+           GROUP BY speaker_raw ORDER BY speaker_raw ASC""",
+        (project_id,),
+    )
+    return [dict(r) for r in rows]
+
+
+def match_state_counts(project_id: str) -> dict[str, int]:
+    from src.storage import db
+
+    rows = db.query(
+        "SELECT match_state, COUNT(*) AS n FROM utterances WHERE project_id=? GROUP BY match_state",
+        (project_id,),
+    )
+    out = {s.value: 0 for s in MatchState}
+    for r in rows:
+        out[str(r["match_state"])] = int(r["n"])
+    return out
+
+
+def update_utt(uid: str, **fields: Any) -> None:
+    """单句更新（改派说话人 / 写回认名结果 / 声纹向量）。
+
+    语义别名：embedding → embedding_blob，words → words_json，candidates → candidates_json。
+    列名写错会立刻 ValueError，而不是把 SQL 错误埋进任务失败信息里（调试成本极高）。
+    """
+
+    from src.storage import db
+
+    if not fields:
+        return
+    fields = dict(fields)
+    if "candidates" in fields:
+        fields["candidates_json"] = fields.pop("candidates")
+    fields = {_FIELD_ALIASES.get(k, k): v for k, v in fields.items()}
+    bad = sorted(set(fields) - _UPDATABLE)
+    if bad:
+        raise ValueError(f"utterances 不可更新字段：{','.join(bad)}")
+    if "candidates_json" in fields and not isinstance(fields["candidates_json"], str):
+        fields["candidates_json"] = json.dumps(fields["candidates_json"], ensure_ascii=False)
+    if "words_json" in fields and not isinstance(fields["words_json"], str):
+        fields["words_json"] = json.dumps(fields["words_json"], ensure_ascii=False)
+    for b in ("enrollable", "corrected"):
+        if b in fields:
+            fields[b] = int(bool(fields[b]))
+    if "match_state" in fields and isinstance(fields["match_state"], MatchState):
+        fields["match_state"] = fields["match_state"].value
+    cols = ", ".join(f"{k}=?" for k in fields)
+    db.execute(f"UPDATE utterances SET {cols} WHERE id=?", (*fields.values(), uid))
+
+
+def bulk_update_match(
+    project_id: str,
+    speaker_raw: int,
+    *,
+    speaker_id: str | None,
+    match_state: MatchState | str,
+    confidence: float | None = None,
+    candidates: list[dict[str, Any]] | None = None,
+    only_short: bool = False,
+) -> int:
+    """整组写回认名结论（⑦ 阶段与批量改派共用，避免逐句 UPDATE）。"""
+
+    from src.storage import db
+
+    state = match_state.value if isinstance(match_state, MatchState) else str(match_state)
+    cand_json = json.dumps(candidates or [], ensure_ascii=False)
+    sql = """UPDATE utterances SET speaker_id=?, match_state=?, confidence=?, candidates_json=?
+             WHERE project_id=? AND speaker_raw=?"""
+    if only_short:
+        sql += " AND enrollable=0"
+    with db.transaction() as c:
+        cur = c.execute(
+            sql, (speaker_id, state, confidence, cand_json, project_id, int(speaker_raw))
+        )
+        return cur.rowcount or 0
+
+
+def reassign_speaker(project_id: str, old_speaker_id: str, new_speaker_id: str) -> int:
+    """人员合并时批量重指向（T-048）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute(
+            "UPDATE utterances SET speaker_id=?, corrected=1 WHERE project_id=? AND speaker_id=?",
+            (new_speaker_id, project_id, old_speaker_id),
+        )
+        return cur.rowcount or 0
+
+
+def reassign_speaker_global(old_speaker_id: str, new_speaker_id: str) -> int:
+    """跨全部工程重指向（合并档案时历史关联也要跟着走）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute(
+            "UPDATE utterances SET speaker_id=? WHERE speaker_id=?",
+            (new_speaker_id, old_speaker_id),
+        )
+        return cur.rowcount or 0
+
+
+def enrollable_rows(project_id: str) -> list[UttRow]:
+    """≥ min_seg_sec 的可建库片段（⑥ 提取与中心计算的输入）。"""
+
+    from src.storage import db
+
+    sql = f"SELECT {_COLS} FROM utterances WHERE project_id=? AND enrollable=1 ORDER BY seq ASC"
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id,))]
+
+
+def rows_by_speaker_raw(project_id: str, speaker_raw: int) -> list[UttRow]:
+    from src.storage import db
+
+    sql = f"SELECT {_COLS} FROM utterances WHERE project_id=? AND speaker_raw=? ORDER BY seq ASC"
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw)))]
+
+
+def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttRow]:
+    """标注弹窗的代表片段：该 speaker 时长最长的 n 段（T-043）。"""
+
+    from src.storage import db
+
+    sql = f"""SELECT {_COLS} FROM utterances
+              WHERE project_id=? AND speaker_raw=? AND enrollable=1
+              ORDER BY (end_ms-start_ms) DESC LIMIT ?"""
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw), n))]
+
+
+def distinct_speaker_raws(project_id: str) -> list[int]:
+    from src.storage import db
+
+    rows = db.query(
+        """SELECT DISTINCT speaker_raw FROM utterances WHERE project_id=?
+           ORDER BY CAST(speaker_raw AS INTEGER) ASC""",
+        (project_id,),
+    )
+    return [int(r["speaker_raw"]) for r in rows]

@@ -1,0 +1,104 @@
+"""任务进度快照、SSE 进度流、重试、取消（T-061~T-064，《03》§3.10）。
+
+SSE 用 Last-Event-ID 续传（TC-063）：断线重连先拉 /progress 快照，再从断点补发。
+重试走 orchestrator.retry（P-2：已归档则跳过 ①②③，绝不重复付费）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+
+from src.api.schemas import ok, vs
+from src.logging_setup import get_logger
+from src.pipeline.errors import ProjectNotFound, TaskNotFound
+from src.storage import repo_projects
+
+log = get_logger(__name__)
+
+router = APIRouter(tags=["tasks"])
+
+# SSE 心跳间隔：避免代理/浏览器在长时间云端轮询时判定连接已死
+HEARTBEAT_SEC = 15.0
+
+
+@router.get("/api/projects/{pid}/progress")
+async def get_progress(request: Request, pid: str) -> dict[str, Any]:
+    """进度快照（前端重连首屏，TC-063）：当前任务 + 最后一条事件 + 队列长度。"""
+
+    st = vs(request)
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    return ok(st.orchestrator.snapshot(pid))
+
+
+@router.get("/api/projects/{pid}/events")
+async def stream_events(request: Request, pid: str) -> StreamingResponse:
+    """SSE 进度流（TC-061/062/063）。Last-Event-ID 头 → 断点续传补发。"""
+
+    st = vs(request)
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    last_id = request.headers.get("last-event-id")
+    after = -1
+    if last_id is not None:
+        try:
+            after = int(last_id)
+        except ValueError:
+            after = -1
+
+    async def gen() -> Any:
+        # 首帧发一个 retry 提示，告诉浏览器 EventSource 该带 Last-Event-ID 重连
+        yield "retry: 3000\n\n"
+        try:
+            async for ev in st.bus.subscribe(pid, after_seq=after):
+                if await request.is_disconnected():
+                    break
+                yield ev.to_sse()
+                if ev.detail.get("done") or ev.detail.get("failed"):
+                    # 终态后再发一个收尾注释帧，前端据此关闭连接
+                    yield ": stream-end\n\n"
+                    break
+        except asyncio.CancelledError:  # 客户端断开
+            raise
+        except Exception as exc:
+            log.warning("SSE 异常 project=%s：%s", pid, exc)
+            yield "event: error\ndata: {\"message\": \"进度流中断\"}\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/api/tasks/{tid}/retry")
+async def retry_task(request: Request, tid: str) -> dict[str, Any]:
+    """从失败阶段续跑（T-064：已归档则零付费）。"""
+
+    st = vs(request)
+    new_tid = await st.orchestrator.retry(tid)
+    task = repo_projects.get_task(new_tid)
+    return ok({
+        "old_task_id": tid,
+        "task_id": new_tid,
+        "project_id": task.project_id if task else None,
+        "stage": task.stage if task else None,
+    })
+
+
+@router.post("/api/tasks/{tid}/cancel")
+async def cancel_task(request: Request, tid: str) -> dict[str, Any]:
+    st = vs(request)
+    row = repo_projects.get_task(tid)
+    if row is None:
+        raise TaskNotFound(f"任务不存在：{tid}")
+    cancelled = await st.orchestrator.cancel(tid)
+    return ok({"task_id": tid, "cancelled": bool(cancelled)})

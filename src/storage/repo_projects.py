@@ -1,0 +1,396 @@
+"""projects / tasks / asr_calls / merge_hints 数据访问（H10：DB 访问只在 repo_*）。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from typing import Any
+
+from src.constants import ProjectStatus, TaskStatus
+from src.util.ids import now_sec
+
+
+@dataclass
+class ProjectRow:
+    id: str
+    name: str
+    source_path: str
+    source_kind: str
+    source_ext: str
+    duration_ms: int | None
+    size_bytes: int | None
+    sample_rate: int | None
+    channels: int | None
+    language_hint: str
+    ssd_version: str
+    hotwords: list[str]
+    status: str
+    last_stage: int
+    error: str | None
+    tos_cleaned: bool
+    cost_yuan: float
+    owner_id: str
+    created_at: int
+    updated_at: int
+
+    @classmethod
+    def from_row(cls, r: sqlite3.Row) -> ProjectRow:
+        return cls(
+            id=r["id"],
+            name=r["name"],
+            source_path=r["source_path"],
+            source_kind=r["source_kind"],
+            source_ext=r["source_ext"],
+            duration_ms=r["duration_ms"],
+            size_bytes=r["size_bytes"],
+            sample_rate=r["sample_rate"],
+            channels=r["channels"],
+            language_hint=r["language_hint"] or "",
+            ssd_version=r["ssd_version"] or "300",
+            hotwords=json.loads(r["hotwords_json"] or "[]"),
+            status=r["status"],
+            last_stage=r["last_stage"] or 0,
+            error=r["error"],
+            tos_cleaned=bool(r["tos_cleaned"]),
+            cost_yuan=float(r["cost_yuan"] or 0.0),
+            owner_id=r["owner_id"] or "local",
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
+
+
+@dataclass
+class TaskRow:
+    id: str
+    project_id: str
+    stage: int
+    progress: float
+    stage_label: str | None
+    asr_task_id: str | None
+    tos_key: str | None
+    status: str
+    error_code: str | None
+    error: str | None
+    poll_count: int
+    started_at: int
+    finished_at: int | None
+    duration_ms: int | None
+
+    @classmethod
+    def from_row(cls, r: sqlite3.Row) -> TaskRow:
+        return cls(
+            id=r["id"],
+            project_id=r["project_id"],
+            stage=r["stage"],
+            progress=float(r["progress"] or 0.0),
+            stage_label=r["stage_label"],
+            asr_task_id=r["asr_task_id"],
+            tos_key=r["tos_key"],
+            status=r["status"],
+            error_code=r["error_code"],
+            error=r["error"],
+            poll_count=r["poll_count"] or 0,
+            started_at=r["started_at"],
+            finished_at=r["finished_at"],
+            duration_ms=r["duration_ms"],
+        )
+
+
+_PROJ_COLS = (
+    "id,name,source_path,source_kind,source_ext,duration_ms,size_bytes,sample_rate,channels,"
+    "language_hint,ssd_version,hotwords_json,status,last_stage,error,tos_cleaned,cost_yuan,"
+    "owner_id,created_at,updated_at"
+)
+
+
+def create_project(
+    *,
+    pid: str,
+    name: str,
+    source_path: str,
+    source_kind: str,
+    source_ext: str,
+    size_bytes: int | None = None,
+    duration_ms: int | None = None,
+    sample_rate: int | None = None,
+    channels: int | None = None,
+    language_hint: str = "",
+    ssd_version: str = "300",
+    hotwords: list[str] | None = None,
+) -> ProjectRow:
+    from src.storage import db
+
+    ts = now_sec()
+    db.execute(
+        """INSERT INTO projects(id,name,source_path,source_kind,source_ext,duration_ms,size_bytes,
+               sample_rate,channels,language_hint,ssd_version,hotwords_json,status,last_stage,
+               tos_cleaned,cost_yuan,owner_id,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            pid,
+            name,
+            source_path,
+            source_kind,
+            source_ext,
+            duration_ms,
+            size_bytes,
+            sample_rate,
+            channels,
+            language_hint,
+            ssd_version,
+            json.dumps(hotwords or [], ensure_ascii=False),
+            ProjectStatus.CREATED.value,
+            0,
+            0,
+            0.0,
+            "local",
+            ts,
+            ts,
+        ),
+    )
+    row = get_project(pid)
+    assert row is not None
+    return row
+
+
+def get_project(pid: str) -> ProjectRow | None:
+    from src.storage import db
+
+    r = db.query_one(f"SELECT {_PROJ_COLS} FROM projects WHERE id=?", (pid,))
+    return ProjectRow.from_row(r) if r else None
+
+
+def list_projects(
+    *, limit: int = 100, offset: int = 0, status: str | None = None
+) -> list[ProjectRow]:
+    from src.storage import db
+
+    sql = f"SELECT {_PROJ_COLS} FROM projects"
+    params: list[Any] = []
+    if status:
+        sql += " WHERE status=?"
+        params.append(status)
+    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
+    return [ProjectRow.from_row(r) for r in db.query(sql, tuple(params))]
+
+
+def count_projects(status: str | None = None) -> int:
+    from src.storage import db
+
+    if status:
+        return int(db.scalar("SELECT COUNT(*) FROM projects WHERE status=?", (status,), 0))
+    return int(db.scalar("SELECT COUNT(*) FROM projects", (), 0))
+
+
+def update_project(pid: str, **fields: Any) -> None:
+    """部分更新，自动刷新 updated_at。hotwords 传 list 会转 JSON。"""
+
+    from src.storage import db
+
+    if not fields:
+        return
+    fields = dict(fields)
+    if "hotwords" in fields:
+        fields["hotwords_json"] = json.dumps(fields.pop("hotwords"), ensure_ascii=False)
+    if "tos_cleaned" in fields:
+        fields["tos_cleaned"] = int(bool(fields["tos_cleaned"]))
+    fields["updated_at"] = now_sec()
+    cols = ", ".join(f"{k}=?" for k in fields)
+    db.execute(f"UPDATE projects SET {cols} WHERE id=?", (*fields.values(), pid))
+
+
+def set_status(
+    pid: str, status: ProjectStatus | str, *, error: str | None = None, last_stage: int | None = None
+) -> None:
+    fields: dict[str, Any] = {"status": status.value if isinstance(status, ProjectStatus) else status}
+    if error is not None:
+        fields["error"] = error
+    if last_stage is not None:
+        fields["last_stage"] = last_stage
+    update_project(pid, **fields)
+
+
+def delete_project(pid: str, *, hard: bool = False) -> bool:
+    """软删（archived 状态）或物理删。级联删 utterances/tasks（TC-027），speakers 保留。"""
+
+    from src.storage import db
+
+    if hard:
+        db.execute("DELETE FROM projects WHERE id=?", (pid,))
+        return True
+    update_project(pid, status="archived")
+    return True
+
+
+# ---------------- tasks ----------------
+
+
+def create_task(
+    *, tid: str, project_id: str, stage: int = 1, stage_label: str | None = None
+) -> TaskRow:
+    from src.storage import db
+
+    db.execute(
+        """INSERT INTO tasks(id,project_id,stage,progress,stage_label,status,poll_count,started_at)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (tid, project_id, stage, 0.0, stage_label, TaskStatus.RUNNING.value, 0, now_sec()),
+    )
+    row = get_task(tid)
+    assert row is not None
+    return row
+
+
+def get_task(tid: str) -> TaskRow | None:
+    from src.storage import db
+
+    r = db.query_one("SELECT * FROM tasks WHERE id=?", (tid,))
+    return TaskRow.from_row(r) if r else None
+
+
+def latest_task(project_id: str) -> TaskRow | None:
+    from src.storage import db
+
+    r = db.query_one(
+        "SELECT * FROM tasks WHERE project_id=? ORDER BY started_at DESC LIMIT 1", (project_id,)
+    )
+    return TaskRow.from_row(r) if r else None
+
+
+def list_tasks(project_id: str, limit: int = 20) -> list[TaskRow]:
+    from src.storage import db
+
+    rows = db.query(
+        "SELECT * FROM tasks WHERE project_id=? ORDER BY started_at DESC LIMIT ?",
+        (project_id, limit),
+    )
+    return [TaskRow.from_row(r) for r in rows]
+
+
+def update_task(tid: str, **fields: Any) -> None:
+    from src.storage import db
+
+    if not fields:
+        return
+    if "status" in fields and isinstance(fields["status"], TaskStatus):
+        fields["status"] = fields["status"].value
+    cols = ", ".join(f"{k}=?" for k in fields)
+    db.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), tid))
+
+
+def finish_task(
+    tid: str,
+    status: TaskStatus,
+    *,
+    error_code: str | None = None,
+    error: str | None = None,
+) -> None:
+
+    row = get_task(tid)
+    started = row.started_at if row else now_sec()
+    dur = max(0, (now_sec() - started) * 1000)
+    update_task(
+        tid,
+        status=status,
+        error_code=error_code,
+        error=error,
+        finished_at=now_sec(),
+        duration_ms=dur,
+    )
+
+
+def running_task_count() -> int:
+    from src.storage import db
+
+    return int(db.scalar("SELECT COUNT(*) FROM tasks WHERE status='running'", (), 0))
+
+
+# ---------------- asr_calls（付费审计）----------------
+
+
+def record_asr_call(
+    *,
+    cid: str,
+    project_id: str | None,
+    asr_task_id: str,
+    audio_dur_ms: int,
+    cost_yuan: float,
+    status_code: str | None = None,
+    reused_archive: bool = False,
+) -> None:
+    from src.storage import db
+
+    db.execute(
+        """INSERT INTO asr_calls(id,project_id,asr_task_id,audio_dur_ms,cost_yuan,status_code,
+               reused_archive,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+        (
+            cid,
+            project_id,
+            asr_task_id,
+            audio_dur_ms,
+            cost_yuan,
+            status_code,
+            int(reused_archive),
+            now_sec(),
+        ),
+    )
+
+
+def costs_summary() -> dict[str, Any]:
+    """付费审计汇总（cli costs / 设置页）。"""
+
+    from src.storage import db
+
+    total = float(db.scalar("SELECT COALESCE(SUM(cost_yuan),0) FROM asr_calls", (), 0.0))
+    paid = int(
+        db.scalar("SELECT COUNT(*) FROM asr_calls WHERE reused_archive=0 AND cost_yuan>0", (), 0)
+    )
+    reused = int(db.scalar("SELECT COUNT(*) FROM asr_calls WHERE reused_archive=1", (), 0))
+    rows = db.query(
+        """SELECT project_id, asr_task_id, audio_dur_ms, cost_yuan, status_code,
+                  reused_archive, created_at FROM asr_calls ORDER BY created_at DESC LIMIT 50"""
+    )
+    return {
+        "total_cost_yuan": round(total, 4),
+        "paid_calls": paid,
+        "reused_archive_calls": reused,
+        "recent": [dict(r) for r in rows],
+    }
+
+
+# ---------------- merge_hints ----------------
+
+
+def add_merge_hint(
+    *, hid: str, project_id: str, a: int, b: int, cos: float
+) -> None:
+    from src.storage import db
+
+    db.execute(
+        """INSERT OR REPLACE INTO merge_hints(id,project_id,speaker_raw_a,speaker_raw_b,cos,
+               resolved,created_at) VALUES(?,?,?,?,?,0,?)""",
+        (hid, project_id, a, b, cos, now_sec()),
+    )
+
+
+def list_merge_hints(project_id: str, *, only_open: bool = True) -> list[dict[str, Any]]:
+    from src.storage import db
+
+    sql = "SELECT * FROM merge_hints WHERE project_id=?"
+    if only_open:
+        sql += " AND resolved=0"
+    sql += " ORDER BY cos DESC"
+    return [dict(r) for r in db.query(sql, (project_id,))]
+
+
+def resolve_merge_hint(hid: str) -> None:
+    from src.storage import db
+
+    db.execute("UPDATE merge_hints SET resolved=1 WHERE id=?", (hid,))
+
+
+def clear_merge_hints(project_id: str) -> None:
+    from src.storage import db
+
+    db.execute("DELETE FROM merge_hints WHERE project_id=?", (project_id,))

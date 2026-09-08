@@ -1,0 +1,424 @@
+"""任务编排器（《03》§3.6）。
+
+asyncio 内嵌队列，不引入 Celery/Redis（N6/H7）。默认串行 1 个工程（C7）。
+职责：状态机推进、阶段包装（计时/异常分类/进度映射/落盘）、断点续跑、取消。
+
+⚠️ H10：本文件不直接写 SQL，DB 访问一律走 repo_*；阶段函数签名统一
+   async def stage_X(ctx) -> StageResult，内部也不碰 DB（由编排器统一回写）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+from src.config import Settings
+from src.constants import (
+    ASR_PRICE_YUAN_PER_HOUR,
+    Stage,
+    TaskStatus,
+)
+from src.logging_setup import get_logger
+from src.pipeline import (
+    stage_cleanup,
+    stage_embed,
+    stage_ingest,
+    stage_match,
+    stage_parse,
+    stage_segment,
+    stage_transcribe,
+    stage_upload,
+)
+from src.pipeline.errors import PresignedUrlExpired, VoiceScribeError, classify
+from src.pipeline.events import EventBus, make_event
+from src.storage import files as files_mod
+from src.storage import repo_projects, repo_utterances
+from src.util.ids import new_id, now_sec
+from src.util.timefmt import fmt_duration_cn
+
+log = get_logger(__name__)
+
+STAGE_FUNCS: dict[int, Any] = {
+    Stage.INGEST: stage_ingest.run,
+    Stage.UPLOAD: stage_upload.run,
+    Stage.TRANSCRIBE: stage_transcribe.run,
+    Stage.PARSE: stage_parse.run,
+    Stage.SEGMENT: stage_segment.run,
+    Stage.EMBED: stage_embed.run,
+    Stage.MATCH: stage_match.run,
+    Stage.CLEANUP: stage_cleanup.run,
+}
+
+
+@dataclass
+class StageResult:
+    """阶段产物（H10：阶段只返回数据，不写 DB）。"""
+
+    ok: bool = True
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TaskContext:
+    """一次任务的全部上下文，阶段之间靠它传递产物。"""
+
+    project_id: str
+    task_id: str
+    settings: Settings
+    files: files_mod.ProjectFiles
+    bus: EventBus
+    audio_path: Any = None            # 归一化后的 audio_16k.wav
+    audio_info: dict[str, Any] = field(default_factory=dict)
+    tos_key: str | None = None
+    audio_url: str | None = None
+    asr_task_id: str | None = None
+    payload: dict[str, Any] | None = None
+    transcript: Any = None
+    utterance_rows: list[Any] = field(default_factory=list)
+    reused_archive: bool = False
+    no_cloud: bool = False            # --no-cloud：跳过 ②③，要求 asr_raw.json 已存在
+    cancelled: bool = False
+    emitted_cost: float = 0.0
+    app_state: Any = None             # AppState：复用已加载的声纹提取器单例（避免重复加载模型）
+
+    @property
+    def duration_ms(self) -> int:
+        return int(self.audio_info.get("duration_ms") or 0)
+
+
+class TaskOrchestrator:
+    def __init__(self, settings: Settings, bus: EventBus, app_state: Any) -> None:
+        self.settings = settings
+        self.bus = bus
+        self.app = app_state
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._cancelled: set[str] = set()
+        self._shutdown = asyncio.Event()
+        self._running_tasks: dict[str, str] = {}   # project_id -> task_id
+
+    # ---------------- 对外 API ----------------
+
+    async def enqueue(
+        self, project_id: str, *, from_stage: int = 1, no_cloud: bool = False
+    ) -> str:
+        """入队 → 返回 task_id。from_stage>1 即断点续跑（读 stage_*.json）。"""
+
+        tid = new_id()
+        repo_projects.create_task(
+            tid=tid,
+            project_id=project_id,
+            stage=from_stage,
+            stage_label=None,
+        )
+        repo_projects.update_project(project_id, last_stage=max(0, from_stage - 1))
+        if no_cloud:
+            self._no_cloud.add(tid)
+        await self._queue.put(tid)
+        log.info("任务入队 project=%s task=%s from_stage=%d no_cloud=%s",
+                 project_id, tid, from_stage, no_cloud)
+        return tid
+
+    _no_cloud: set[str] = set()
+
+    async def retry(self, task_id: str) -> str:
+        """从失败阶段继续。
+
+        ⚠️ 关键省钱规则（P-2 / 架构 §4.3）：若 stage_3.json 与 asr_raw.json 都存在
+        → 跳过 ①②③，直接从 ④ 开始，绝不重复付费。
+        """
+
+        old = repo_projects.get_task(task_id)
+        if old is None:
+            from src.pipeline.errors import TaskNotFound
+
+            raise TaskNotFound(f"任务不存在：{task_id}")
+        files = files_mod.ProjectFiles(self.settings.projects_dir, old.project_id)
+        start = max(1, int(old.stage or 1))
+        if files.read_stage(Stage.TRANSCRIBE) and files.asr_raw.exists():
+            start = Stage.PARSE
+            log.info("检测到已归档云端结果，重试从阶段④开始（零付费）task=%s", task_id)
+        self._cancelled.discard(task_id)
+        return await self.enqueue(old.project_id, from_stage=start)
+
+    async def cancel(self, task_id: str) -> bool:
+        self._cancelled.add(task_id)
+        row = repo_projects.get_task(task_id)
+        if row is None:
+            return False
+        if row.status == TaskStatus.RUNNING.value:
+            # 排队中或执行中：置 cancelled，worker 在每个阶段边界检查
+            repo_projects.finish_task(task_id, TaskStatus.CANCELLED)
+        return True
+
+    def snapshot(self, project_id: str) -> dict[str, Any]:
+        """前端重连首屏：当前任务 + 最后一条进度事件（TC-063）。"""
+
+        task = repo_projects.latest_task(project_id)
+        last = self.bus.last(project_id)
+        proj = repo_projects.get_project(project_id)
+        return {
+            "project_id": project_id,
+            "project_status": proj.status if proj else None,
+            "task": (
+                {
+                    "id": task.id,
+                    "stage": task.stage,
+                    "stage_label": task.stage_label,
+                    "progress": task.progress,
+                    "status": task.status,
+                    "error_code": task.error_code,
+                    "error": task.error,
+                    "poll_count": task.poll_count,
+                    "started_at": task.started_at,
+                }
+                if task
+                else None
+            ),
+            "last_event": last.to_dict() if last else None,
+            "queue_size": self._queue.qsize(),
+        }
+
+    def snapshot_all(self) -> dict[str, Any]:
+        return {
+            "queue_size": self._queue.qsize(),
+            "running": dict(self._running_tasks),
+        }
+
+    async def shutdown(self) -> None:
+        self._shutdown.set()
+        # 唤醒可能阻塞在 get() 上的 worker
+        for _ in range(4):
+            await self._queue.put("")
+
+    # ---------------- 消费循环 ----------------
+
+    async def run(self) -> None:
+        while not self._shutdown.is_set():
+            try:
+                tid = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+            except TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                return
+            if not tid or self._shutdown.is_set():
+                continue
+            try:
+                await self._execute(tid)
+            except Exception as exc:
+                log.exception("任务执行异常 task=%s", tid)
+                self._fail_safe(tid, exc)
+            finally:
+                self._queue.task_done()
+
+    async def run_one(self, task_id: str) -> None:
+        """CLI 直跑入口：不进 worker 循环，同步执行单个任务（cli run/replay/resume 用）。"""
+
+        # 从队列里把它捞出来（enqueue 已放入），避免 serve 模式下重复执行
+        drained: list[str] = []
+        while not self._queue.empty():
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item != task_id:
+                drained.append(item)
+            self._queue.task_done()
+        for item in drained:
+            await self._queue.put(item)
+        try:
+            await self._execute(task_id)
+        except Exception as exc:
+            log.exception("任务执行异常 task=%s", task_id)
+            self._fail_safe(task_id, exc)
+
+    def _fail_safe(self, task_id: str, exc: Exception) -> None:
+        err = classify(exc)
+        row = repo_projects.get_task(task_id)
+        if row:
+            repo_projects.finish_task(
+                task_id, TaskStatus.FAILED, error_code=str(err.error_code), error=err.message
+            )
+            repo_projects.set_status(row.project_id, "failed", error=err.message, last_stage=row.stage)
+
+    async def _execute(self, task_id: str) -> None:
+        row = repo_projects.get_task(task_id)
+        if row is None or row.status != TaskStatus.RUNNING.value:
+            return  # 已被 cancel 或不存在
+        project_id = row.project_id
+        proj = repo_projects.get_project(project_id)
+        if proj is None:
+            repo_projects.finish_task(task_id, TaskStatus.FAILED, error="工程不存在")
+            return
+
+        files = files_mod.ProjectFiles(self.settings.projects_dir, project_id)
+        files.ensure()
+        ctx = TaskContext(
+            project_id=project_id,
+            task_id=task_id,
+            settings=self.settings,
+            files=files,
+            bus=self.bus,
+            no_cloud=task_id in self._no_cloud,
+            app_state=self.app,
+        )
+        self._running_tasks[project_id] = task_id
+        repo_projects.set_status(project_id, "processing", error=None)
+
+        start_stage = max(1, int(row.stage or 1))
+        # 已有云端归档 → 自动免付费（TC-064 的零付费保证）
+        if files.read_stage(Stage.TRANSCRIBE) and files.asr_raw.exists() and start_stage <= Stage.TRANSCRIBE:
+            start_stage = Stage.PARSE
+            ctx.reused_archive = True
+            log.info("复用归档 asr_raw.json，从阶段④开始（零付费）project=%s", project_id)
+
+        presign_retry_used = False
+        stage = start_stage
+        while stage <= Stage.CLEANUP:
+            if task_id in self._cancelled:
+                ctx.cancelled = True
+                repo_projects.finish_task(task_id, TaskStatus.CANCELLED)
+                repo_projects.set_status(project_id, "created")
+                log.info("任务已取消 task=%s", task_id)
+                return
+
+            t0 = now_sec()
+            self._emit(ctx, stage, 0.0, {"started": True})
+            repo_projects.update_task(
+                task_id, stage=stage, stage_label=_label(stage), progress=_lo(stage)
+            )
+            try:
+                result = await self._run_stage(ctx, stage)
+            except PresignedUrlExpired as exc:
+                # 自动重签重提交一次，不让用户看到失败（《01》§11.3）
+                if presign_retry_used:
+                    self._handle_failure(ctx, stage, exc, t0)
+                    return
+                presign_retry_used = True
+                log.warning("预签名 URL 失效，自动重签重提交一次 task=%s", task_id)
+                self._emit(ctx, stage, 0.1, {"resubmit": True, "reason": "presign_expired"})
+                continue  # 重跑当前阶段（TRANSCRIBE）
+            except VoiceScribeError as exc:
+                self._handle_failure(ctx, stage, exc, t0)
+                return
+            except Exception as exc:
+                # 未预期异常必须留栈：否则日志只有一句 "内部错误：XXXError"，无法定位
+                log.exception("阶段未预期异常 task=%s stage=%d", task_id, stage)
+                err = classify(exc)
+                self._handle_failure(ctx, stage, err, t0)
+                return
+
+            files.write_stage(stage, ok=True, detail=result.detail)
+            repo_projects.update_project(project_id, last_stage=stage)
+            self._emit(ctx, stage, 1.0, {"finished": True, "elapsed_sec": now_sec() - t0,
+                                        **result.detail})
+            stage += 1
+
+        await self._finalize(ctx)
+
+    async def _run_stage(self, ctx: TaskContext, stage: int) -> StageResult:
+        """统一包装：计时、进度映射、落盘由 _execute 负责，这里只调用阶段函数。"""
+
+        fn = STAGE_FUNCS[stage]
+        raw = await fn(ctx)
+        if raw is None:
+            return StageResult()
+        if isinstance(raw, StageResult):
+            return raw
+        if isinstance(raw, dict):
+            return StageResult(detail=raw)
+        return StageResult()
+
+    def _handle_failure(self, ctx: TaskContext, stage: int, err: VoiceScribeError, t0: int) -> None:
+        log.error(
+            "阶段失败 project=%s stage=%d code=%s msg=%s",
+            ctx.project_id, stage, err.error_code, err.message,
+        )
+        repo_projects.update_task(ctx.task_id, stage=stage, stage_label=_label(stage))
+        repo_projects.finish_task(
+            ctx.task_id, TaskStatus.FAILED, error_code=str(err.error_code), error=err.message
+        )
+        repo_projects.set_status(
+            ctx.project_id, "failed", error=err.message, last_stage=max(0, stage - 1)
+        )
+        self._emit(
+            ctx,
+            stage,
+            0.0,
+            {
+                "failed": True,
+                "error_code": str(err.error_code),
+                "message": err.message,
+                "retryable": err.retryable,
+                "elapsed_sec": now_sec() - t0,
+            },
+        )
+
+    async def _finalize(self, ctx: TaskContext) -> None:
+        """工程终态流转（T-051）：全 auto → completed_named；有待确认 → need_review。"""
+
+        counts = repo_utterances.match_state_counts(ctx.project_id)
+        need_review = counts.get("candidate", 0) + counts.get("new", 0)
+        # 没有任何认名结果（例如全部短片段）也算需复核
+        if need_review > 0 or sum(counts.values()) == 0:
+            status = "completed_need_review"
+        elif counts.get("auto", 0) + counts.get("manual", 0) > 0:
+            status = "completed_named"
+        else:
+            status = "completed_need_review"
+        repo_projects.update_project(ctx.project_id, cost_yuan=ctx.emitted_cost)
+        repo_projects.set_status(ctx.project_id, status)
+        repo_projects.finish_task(ctx.task_id, TaskStatus.SUCCEEDED)
+        stats = repo_utterances.project_stats(ctx.project_id)
+        self._emit(
+            ctx,
+            Stage.CLEANUP,
+            1.0,
+            {
+                "done": True,
+                "status": status,
+                "stats": stats,
+                "match_states": counts,
+                "cost_yuan": ctx.emitted_cost,
+            },
+        )
+        task_row = repo_projects.get_task(ctx.task_id)
+        started_at = task_row.started_at if task_row else now_sec()
+        log.info(
+            "任务完成 project=%s status=%s 句数=%s 说话人=%s 耗时=%s",
+            ctx.project_id, status, stats.get("utterance_count"),
+            stats.get("speaker_count"),
+            fmt_duration_cn((now_sec() - started_at) * 1000),
+        )
+
+    # ---------------- 进度事件 ----------------
+
+    def _emit(self, ctx: TaskContext, stage: int, ratio: float, detail: dict[str, Any]) -> None:
+        ev = make_event(ctx.project_id, ctx.task_id, stage, ratio, detail)
+        self.bus.publish(ev)
+        repo_projects.update_task(ctx.task_id, progress=ev.progress, stage_label=ev.stage_label)
+
+    def emit(self, ctx: TaskContext, stage: int, ratio: float, detail: dict[str, Any]) -> None:
+        """供阶段函数内部推进度（如上传字节数、提取片段计数）。"""
+
+        self._emit(ctx, stage, ratio, detail)
+
+
+def _label(stage: int) -> str:
+    from src.constants import STAGE_LABELS
+
+    return STAGE_LABELS.get(int(stage), f"阶段{stage}")
+
+
+def _lo(stage: int) -> float:
+    from src.constants import STAGE_PROGRESS
+
+    return STAGE_PROGRESS.get(int(stage), (0.0, 1.0))[0]
+
+
+def est_cost_yuan(duration_ms: int) -> float:
+    """0.8 元/小时 × 音频时长（《00》§V7 实测计费口径）。"""
+
+    if duration_ms <= 0:
+        return 0.0
+    return round(duration_ms / 3600_000.0 * ASR_PRICE_YUAN_PER_HOUR, 4)

@@ -1,0 +1,55 @@
+[project]
+name = "voicescribe"
+version = "0.1.0"
+description = "本地优先的录音转写 + 声纹认名工作台（火山豆包录音文件识别 2.0 + sherpa-onnx CAM++）"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "httpx>=0.27,<1.0",
+    "numpy>=1.26,<3.0",
+    "sherpa-onnx==1.13.7",
+    "sherpa-onnx-core==1.13.7",
+    "tos>=2.9,<3.0",
+    "python-dotenv>=1.0,<2.0",
+    "python-multipart>=0.0.9,<1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "mypy>=1.11",
+    "ruff>=0.6",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# RUF001/002/003：中文全角标点是本项目的正常书写，不是「歧义字符」
+ignore = ["E501", "B008", "RUF012", "RUF001", "RUF002", "RUF003"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "cloud: 需要真实付费云端调用（TC-021/TC-052/TC-066）",
+    "slow: 耗时较长的性能对标用例",
+]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]
+exclude = ["^research/"]
+
+[[tool.mypy.overrides]]
+module = ["sherpa_onnx.*", "tos.*"]
+ignore_missing_imports = true

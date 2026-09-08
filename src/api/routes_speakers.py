@@ -1,0 +1,513 @@
+"""说话人卡片、标注 resolve、合并提示、声纹库管理（T-042~T-049，《03》§3.10）。
+
+认名三态（《01》§6.2/6.3）：auto（已认名）/ candidate（待确认，附候选+pct）/ new（待建档）。
+标注 resolve 三个 action：confirm（确认候选）/ new（建档）/ unassign（撤销）。
+H4：只与 center_embedding 比对；H5：阈值只从 Settings 读。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+
+from src.api.schemas import (
+    MergeHintResolveBody,
+    ResolveBody,
+    SpeakerMergeBody,
+    SpeakerPatchBody,
+    ok,
+    vs,
+)
+from src.constants import MatchState, SampleSource, palette_color
+from src.logging_setup import get_logger
+from src.pipeline.errors import (
+    DuplicateSpeakerName,
+    NoEnrollableSegment,
+    ProjectNotFound,
+    SpeakerNotFound,
+    VoiceScribeError,
+)
+from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.storage.repo_speakers import blob_to_emb
+from src.util import ffmpeg
+from src.util.ids import new_id
+from src.voice.centroid import cos, incremental_update, rebuild_centroid, weighted_centroid
+
+log = get_logger(__name__)
+
+router = APIRouter(tags=["speakers"])
+
+
+# ---------------- 内部工具 ----------------
+
+def _group_centroid(rows: list[repo_utterances.UttRow]) -> np.ndarray | None:
+    """某 speaker_raw 组「时长×质量」加权中心（与 stage_match 同口径）。"""
+
+    embs: list[np.ndarray] = []
+    durs: list[float] = []
+    quals: list[float] = []
+    for r in rows:
+        if not bool(r.enrollable) or not r.embedding:
+            continue
+        vec = blob_to_emb(r.embedding)
+        if vec is None:
+            continue
+        embs.append(vec)
+        durs.append(max(1.0, float(r.seg_dur_ms or (r.end_ms - r.start_ms))))
+        quals.append(float(r.quality) if r.quality else 1.0)
+    if not embs:
+        return None
+    return weighted_centroid(
+        np.stack(embs), np.array(durs, dtype=np.float32), np.array(quals, dtype=np.float32)
+    )
+
+
+def _enroll_group(
+    pid: str, speaker_id: str, rows: list[repo_utterances.UttRow], source: str
+) -> int:
+    """把该组的可建库片段作为样本入库（confirm→user_confirmed，new→user_created）。"""
+
+    usable = [r for r in rows if bool(r.enrollable) and r.embedding]
+    usable.sort(
+        key=lambda r: (float(r.seg_dur_ms or (r.end_ms - r.start_ms)))
+        * (float(r.quality) if r.quality else 1.0),
+        reverse=True,
+    )
+    n = 0
+    for row in usable[:12]:
+        vec = blob_to_emb(row.embedding)
+        if vec is None:
+            continue
+        repo_speakers.add_sample(
+            sample_id=new_id(), speaker_id=speaker_id, embedding=vec,
+            duration_ms=int(row.seg_dur_ms or (row.end_ms - row.start_ms)),
+            project_id=pid, utterance_id=row.id, quality=row.quality, source=source,
+        )
+        n += 1
+    return n
+
+
+def _rebuild_center(sid: str) -> None:
+    """从有效样本全量重算中心（合并 / 误判纠正 / 漂移修复共用）。"""
+
+    sp = repo_speakers.get_speaker(sid)
+    if sp is None:
+        return
+    samples = repo_speakers.list_samples(sid)
+    if not samples:
+        return
+    try:
+        center = rebuild_centroid(samples)
+    except VoiceScribeError:
+        return
+    repo_speakers.bump_center(sid, center=center, version=sp.center_version + 1)
+    repo_speakers.recount_speaker(sid)
+
+
+def _refresh_status(pid: str) -> None:
+    """标注后刷新工程终态（T-051）：无 candidate/new → finalized。"""
+
+    counts = repo_utterances.match_state_counts(pid)
+    pending = counts.get("candidate", 0) + counts.get("new", 0)
+    proj = repo_projects.get_project(pid)
+    if proj is None or proj.status in ("failed", "processing", "created"):
+        return
+    target = "completed_need_review" if pending > 0 else "finalized"
+    if proj.status != target:
+        repo_projects.set_status(pid, target)
+
+
+def _require_project(pid: str) -> repo_projects.ProjectRow:
+    proj = repo_projects.get_project(pid)
+    if proj is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    return proj
+
+
+# ---------------- 工程内说话人卡片 ----------------
+
+@router.get("/api/projects/{pid}/speakers")
+async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
+    """本工程说话人卡片（T-042）：每个 speaker_raw 一张卡，含三态 + 候选 + pct + 代表片段。"""
+
+    _require_project(pid)
+    stats = repo_utterances.speaker_group_stats(pid)
+    counts = repo_utterances.match_state_counts(pid)
+    cards: list[dict[str, Any]] = []
+    for g in stats:
+        raw = int(g["speaker_raw"])
+        rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+        if not rows:
+            continue
+        # 代表状态：组内多数（取第一条长片段的 match_state，回退到整组众数）
+        enrollable = [r for r in rows if r.enrollable]
+        probe = enrollable[0] if enrollable else rows[0]
+        state = probe.match_state
+        sid = probe.speaker_id
+        sp = repo_speakers.get_speaker(sid) if sid else None
+        reps = repo_utterances.longest_segments(pid, raw, n=3)
+        cards.append({
+            "speaker_raw": raw,
+            "match_state": state,
+            "utterance_count": int(g["n"]),
+            "duration_ms": int(g["dur_ms"] or 0),
+            "named_count": int(g["named_n"] or 0),
+            "first_ms": int(g["first_ms"] or 0),
+            "last_ms": int(g["last_ms"] or 0),
+            "enrollable_count": len(enrollable),
+            "speaker_id": sid,
+            "name": sp.name if sp else None,
+            "color": sp.color if sp else palette_color(raw - 1),
+            "confidence": probe.confidence,
+            "candidates": probe.candidates,
+            "representatives": [
+                {"utterance_id": r.id, "start_ms": r.start_ms, "end_ms": r.end_ms,
+                 "duration_ms": r.seg_dur_ms or (r.end_ms - r.start_ms),
+                 "text": r.text[:40], "has_segment": bool(r.seg_path)}
+                for r in reps
+            ],
+        })
+    pending = counts.get("candidate", 0) + counts.get("new", 0)
+    return ok({
+        "project_id": pid,
+        "cards": cards,
+        "match_states": counts,
+        "pending_count": pending,
+    })
+
+
+@router.post("/api/projects/{pid}/speakers/{raw}/resolve")
+async def resolve_speaker(
+    request: Request, pid: str, raw: int, body: ResolveBody
+) -> dict[str, Any]:
+    """标注（T-045/T-046/T-047）：confirm / new / unassign，整组或单句。"""
+
+    st = vs(request)
+    _require_project(pid)
+    rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if not rows:
+        raise VoiceScribeError(f"工程内不存在说话人编号 {raw}")
+
+    target: list[repo_utterances.UttRow] = rows
+    single = None
+    if not body.apply_all:
+        if not body.utterance_id:
+            raise VoiceScribeError("apply_all=false 时必须指定 utterance_id")
+        single = repo_utterances.get(body.utterance_id)
+        if single is None or single.project_id != pid:
+            raise VoiceScribeError(f"逐字稿条目不存在：{body.utterance_id}")
+        target = [single]
+
+    if body.action == "confirm":
+        return ok(_do_confirm(pid, raw, target, body, single is not None, st.settings.emb_update_w))
+    if body.action == "new":
+        return ok(_do_new(pid, raw, target, body, st.settings.model_version))
+    if body.action == "unassign":
+        return ok(_do_unassign(pid, raw, target))
+    raise VoiceScribeError(f"未知 action：{body.action}")
+
+
+def _do_confirm(
+    pid: str,
+    raw: int,
+    target: list[repo_utterances.UttRow],
+    body: ResolveBody,
+    is_single: bool,
+    emb_w: float,
+) -> dict[str, Any]:
+    """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。"""
+
+    if not body.speaker_id:
+        raise VoiceScribeError("confirm 必须提供 speaker_id")
+    sp = repo_speakers.get_speaker(body.speaker_id)
+    if sp is None or sp.archived:
+        raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
+
+    # 误判保护（TC-050）：组内原本关联到别人 → 撤销那些样本并重算其中心
+    old_sids = {u.speaker_id for u in target if u.speaker_id and u.speaker_id != sp.id}
+    revoked = 0
+    for u in target:
+        if u.speaker_id and u.speaker_id != sp.id:
+            revoked += repo_speakers.revoke_by_utterance(u.id)
+    for osid in old_sids:
+        _rebuild_center(osid)
+
+    if is_single:
+        u = target[0]
+        repo_utterances.update_utt(
+            u.id, speaker_id=sp.id, match_state=MatchState.MANUAL.value, corrected=True
+        )
+    else:
+        n = repo_utterances.bulk_update_match(
+            pid, raw, speaker_id=sp.id, match_state=MatchState.AUTO.value,
+            confidence=None, candidates=None,
+        )
+        log.info("批量确认 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, n)
+
+    # 增量写回中心 + 入库样本（用整组加权中心，不逐段推 → 避免漂移）
+    group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    centroid = _group_centroid(group_rows)
+    dur_added = 0
+    if centroid is not None:
+        new_center = incremental_update(sp.center, centroid, emb_w)
+        dur_added = sum(
+            int(r.seg_dur_ms or (r.end_ms - r.start_ms))
+            for r in group_rows if r.enrollable
+        )
+        repo_speakers.bump_center(sp.id, center=new_center, version=sp.center_version + 1,
+                                  add_dur_ms=0 if is_single else dur_added)
+        added = _enroll_group(pid, sp.id, group_rows, SampleSource.USER_CONFIRMED.value)
+        log.info("确认写回中心 speaker=%s cos=%.4f 新样本=%d",
+                 sp.id, cos(sp.center, new_center), added)
+    repo_speakers.touch_seen(sp.id, pid)
+    _refresh_status(pid)
+    return {
+        "action": "confirm", "speaker_id": sp.id, "name": sp.name,
+        "applied": len(target), "revoked_samples": revoked,
+        "match_state": MatchState.MANUAL.value if is_single else MatchState.AUTO.value,
+    }
+
+
+def _do_new(
+    pid: str, raw: int, target: list[repo_utterances.UttRow],
+    body: ResolveBody, model_version: str,
+) -> dict[str, Any]:
+    """新人建档（T-045）：center = 组内加权中心，center_version=1，样本 user_created。"""
+
+    name = (body.name or "").strip()
+    if not name:
+        raise VoiceScribeError("新建人员必须提供 name")
+    if repo_speakers.get_speaker_by_name(name) is not None:
+        raise DuplicateSpeakerName(name)
+
+    group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    centroid = _group_centroid(group_rows)
+    if centroid is None:
+        raise NoEnrollableSegment(f"说话人 {raw} 没有 ≥1.5s 的可建库片段，无法建档")
+
+    sid = new_id()
+    color = body.color or palette_color(raw - 1)
+    repo_speakers.create_speaker(
+        sid=sid, name=name, center=centroid, color=color, model_version=model_version,
+        note=body.note or "", first_seen_project=pid, last_seen_project=pid,
+    )
+    repo_utterances.bulk_update_match(
+        pid, raw, speaker_id=sid, match_state=MatchState.AUTO.value,
+        confidence=None, candidates=None,
+    )
+    added = _enroll_group(pid, sid, group_rows, SampleSource.USER_CREATED.value)
+    repo_speakers.recount_speaker(sid)
+    log.info("新建人员 project=%s raw=%d → %s(%s) 样本=%d", pid, raw, name, sid, added)
+    _refresh_status(pid)
+    return {"action": "new", "speaker_id": sid, "name": name, "applied": len(group_rows),
+            "samples": added}
+
+
+def _do_unassign(
+    pid: str, raw: int, target: list[repo_utterances.UttRow]
+) -> dict[str, Any]:
+    """撤销认名：组回到 new，关联样本 revoked（TC-050 误判保护）。"""
+
+    old_sids = {u.speaker_id for u in target if u.speaker_id}
+    revoked = 0
+    for u in target:
+        if u.speaker_id:
+            revoked += repo_speakers.revoke_by_utterance(u.id)
+    repo_utterances.bulk_update_match(
+        pid, raw, speaker_id=None, match_state=MatchState.NEW.value,
+        confidence=None, candidates=None,
+    )
+    for osid in old_sids:
+        _rebuild_center(osid)
+    _refresh_status(pid)
+    log.info("撤销认名 project=%s raw=%d revoked=%d", pid, raw, revoked)
+    return {"action": "unassign", "speaker_raw": raw, "revoked_samples": revoked}
+
+
+# ---------------- 合并提示（R9 / M3）----------------
+
+@router.get("/api/projects/{pid}/merge-hints")
+async def list_merge_hints(request: Request, pid: str, only_open: bool = True) -> dict[str, Any]:
+    _require_project(pid)
+    hints = repo_projects.list_merge_hints(pid, only_open=only_open)
+    return ok({"project_id": pid, "hints": hints, "count": len(hints)})
+
+
+@router.post("/api/projects/{pid}/merge-hints/{hid}/resolve")
+async def resolve_merge_hint(
+    request: Request, pid: str, hid: str, body: MergeHintResolveBody
+) -> dict[str, Any]:
+    """合并提示处理：merge → 合并两个 speaker_raw 组；dismiss → 仅标记已处理。
+
+    ⚠️ 这里合并的是「同一录音内被拆成两个编号」的组（speaker_raw），
+    不是声纹库人员合并（那走 POST /api/speakers/merge）。
+    """
+
+    _require_project(pid)
+    hints = repo_projects.list_merge_hints(pid, only_open=False)
+    hint = next((h for h in hints if h["id"] == hid), None)
+    if hint is None:
+        raise VoiceScribeError(f"合并提示不存在：{hid}")
+    repo_projects.resolve_merge_hint(hid)
+
+    if body.action == "dismiss":
+        return ok({"action": "dismiss", "hint_id": hid})
+
+    a, b = int(hint["speaker_raw_a"]), int(hint["speaker_raw_b"])
+    keep, drop = (a, b) if a <= b else (b, a)
+    # 把 drop 组的句子并到 keep 组（统一 speaker_raw），认名结论沿用 keep 组
+    keep_rows = repo_utterances.rows_by_speaker_raw(pid, keep)
+    probe = next((r for r in keep_rows if r.enrollable), keep_rows[0] if keep_rows else None)
+    sid = probe.speaker_id if probe else None
+    state = probe.match_state if probe else MatchState.NEW.value
+    for u in repo_utterances.rows_by_speaker_raw(pid, drop):
+        repo_utterances.update_utt(
+            u.id, speaker_raw=keep, speaker_id=sid, match_state=state, corrected=True
+        )
+    log.info("合并组 project=%s %d←%d", pid, keep, drop)
+    _refresh_status(pid)
+    return ok({"action": "merge", "hint_id": hid, "merged_into": keep, "merged_from": drop})
+
+
+# ---------------- 声纹库管理（F6）----------------
+
+def _speaker_view(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
+    return {
+        "id": s.id, "name": s.name, "note": s.note, "color": s.color,
+        "center_version": s.center_version, "total_dur_ms": s.total_dur_ms,
+        "sample_count": s.sample_count, "model_version": s.model_version,
+        "first_seen_project": s.first_seen_project, "last_seen_project": s.last_seen_project,
+        "archived": s.archived, "created_at": s.created_at, "updated_at": s.updated_at,
+    }
+
+
+@router.get("/api/speakers")
+async def list_speakers(request: Request, include_archived: bool = False) -> dict[str, Any]:
+    rows = repo_speakers.list_speakers(include_archived=include_archived)
+    return ok({"items": [_speaker_view(s) for s in rows], "total": len(rows)})
+
+
+@router.get("/api/speakers/{sid}")
+async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    samples = repo_speakers.list_samples(sid)
+    return ok({
+        **_speaker_view(s),
+        "samples": [
+            {"id": sm.id, "project_id": sm.project_id, "utterance_id": sm.utterance_id,
+             "duration_ms": sm.duration_ms, "quality": sm.quality, "source": sm.source,
+             "created_at": sm.created_at}
+            for sm in samples
+        ],
+    })
+
+
+@router.get("/api/speakers/{sid}/samples/{sample_id}/audio")
+async def sample_audio(request: Request, sid: str, sample_id: str) -> StreamingResponse:
+    """样本试听（T-044 试听对比）：从样本来源工程的 audio_16k.wav 即时切片。"""
+
+    st = vs(request)
+    sm = repo_speakers.get_sample(sample_id)
+    if sm is None or sm.speaker_id != sid:
+        raise SpeakerNotFound(f"样本不存在：{sample_id}")
+    if not sm.project_id or not sm.utterance_id:
+        raise VoiceScribeError("该样本无来源音频，无法试听")
+    u = repo_utterances.get(sm.utterance_id)
+    if u is None:
+        raise VoiceScribeError("样本对应的逐字稿条目已不存在")
+    from src.storage import files as files_mod
+
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, sm.project_id)
+    if not pf.audio_16k.exists():
+        raise VoiceScribeError("来源工程音频缺失")
+    return StreamingResponse(
+        ffmpeg.slice_to_stream(pf.audio_16k, u.start_ms, u.end_ms),
+        media_type="audio/wav",
+        headers={"Cache-Control": "private, max-age=600"},
+    )
+
+
+@router.patch("/api/speakers/{sid}")
+async def patch_speaker(request: Request, sid: str, body: SpeakerPatchBody) -> dict[str, Any]:
+    """重命名 / 备注 / 颜色（T-049）。同名唯一约束生效（TC-056）。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    fields: dict[str, Any] = {}
+    if body.name is not None:
+        nm = body.name.strip()
+        if not nm:
+            raise VoiceScribeError("姓名不能为空")
+        dup = repo_speakers.get_speaker_by_name(nm)
+        if dup is not None and dup.id != sid:
+            raise DuplicateSpeakerName(nm)
+        fields["name"] = nm
+    if body.note is not None:
+        fields["note"] = body.note
+    if body.color is not None:
+        fields["color"] = body.color
+    if fields:
+        repo_speakers.update_speaker(sid, **fields)
+    return ok(_speaker_view(repo_speakers.get_speaker(sid) or s))
+
+
+@router.post("/api/speakers/merge")
+async def merge_speakers(request: Request, body: SpeakerMergeBody) -> dict[str, Any]:
+    """人员合并（T-048/R9）：样本迁移 → 整体重算中心 → utterance 全局重指向 → source 归档。"""
+
+    src = repo_speakers.get_speaker(body.source_id)
+    dst = repo_speakers.get_speaker(body.target_id)
+    if src is None or dst is None:
+        raise SpeakerNotFound("合并的源或目标人员不存在")
+    if src.id == dst.id:
+        raise VoiceScribeError("不能把自己合并到自己")
+
+    moved = repo_speakers.move_samples(src.id, dst.id)
+    reassigned = repo_utterances.reassign_speaker_global(src.id, dst.id)
+    _rebuild_center(dst.id)
+    repo_speakers.archive_speaker(src.id)
+    log.info("合并人员 %s→%s 样本=%d 重指向=%d", src.id, dst.id, moved, reassigned)
+    return ok({
+        "source_id": src.id, "target_id": dst.id, "moved_samples": moved,
+        "reassigned_utterances": reassigned,
+        "target": _speaker_view(repo_speakers.get_speaker(dst.id) or dst),
+    })
+
+
+@router.post("/api/speakers/{sid}/rebuild")
+async def rebuild_speaker(request: Request, sid: str) -> dict[str, Any]:
+    """从样本全量重算中心（DR3 漂移修复 / model_version 变更后）。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    samples = repo_speakers.list_samples(sid)
+    if not samples:
+        raise NoEnrollableSegment(f"人员 {s.name} 无可用样本")
+    old = s.center
+    center = rebuild_centroid(samples)
+    repo_speakers.bump_center(sid, center=center, version=s.center_version + 1)
+    repo_speakers.recount_speaker(sid)
+    log.info("重算中心 speaker=%s 样本=%d cos(old,new)=%.4f", sid, len(samples), cos(old, center))
+    return ok({
+        "speaker_id": sid, "samples": len(samples), "cos_old_new": round(cos(old, center), 4),
+        "center_version": s.center_version + 1,
+    })
+
+
+@router.delete("/api/speakers/{sid}")
+async def archive_speaker(request: Request, sid: str) -> dict[str, Any]:
+    """归档（软删除，保留历史关联）。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    repo_speakers.archive_speaker(sid)
+    log.info("归档人员 %s(%s)", s.name, sid)
+    return ok({"archived": sid, "name": s.name})

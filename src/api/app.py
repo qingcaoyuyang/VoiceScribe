@@ -1,0 +1,175 @@
+"""FastAPI 实例、静态托管、路由注册（《01》§2.6：前后端同进程同端口）。
+
+约束：H7 不新增端口、不新增常驻服务 —— 全部 31 条路径都挂在 8787 上。
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy
+import sherpa_onnx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from src import __version__ as VS_VERSION
+from src.api import (
+    routes_audio,
+    routes_projects,
+    routes_settings,
+    routes_speakers,
+    routes_tasks,
+    routes_transcript,
+)
+from src.config import Settings, load_settings
+from src.constants import ErrorCode
+from src.logging_setup import get_logger, setup_logging
+from src.pipeline.errors import VoiceScribeError
+from src.state import AppState
+from src.storage import db
+
+log = get_logger(__name__)
+
+WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+
+
+def _ffmpeg_version() -> str | None:
+    """ffmpeg 主版本号（健康检查用），不可用时返回 None。"""
+
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return None
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            [exe, "-version"], capture_output=True, text=True, timeout=10, check=False
+        ).stdout
+        head = out.split("\n", 1)[0] if out else ""
+        # 'ffmpeg version 8.1 Copyright ...' → '8.1'
+        toks = head.split()
+        return toks[2] if len(toks) > 2 else (head or None)
+    except Exception:
+        return None
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    s = settings or load_settings()
+    log_file = setup_logging(s)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        db.init_db(s.db_path)
+        state = AppState(settings=s, log_file=log_file)
+        await state.start()
+        app.state.vs = state
+        log.info(
+            "VoiceScribe 启动 v%s port=%d data=%s ffmpeg=%s sherpa=%s",
+            VS_VERSION,
+            s.port,
+            s.data_dir,
+            _ffmpeg_version() or "缺失",
+            sherpa_onnx.version,
+        )
+        try:
+            yield
+        finally:
+            await state.stop()
+            log.info("VoiceScribe 已停止")
+
+    app = FastAPI(
+        title="VoiceScribe",
+        version=VS_VERSION,
+        description="本地优先的录音转写 + 声纹认名工作台",
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        """H8：任何未分类异常也返回统一结构，且不泄漏凭据（Redactor 已装在日志上）。"""
+
+        log.exception("未处理异常 path=%s", request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "ok": False,
+                "error_code": str(ErrorCode.INTERNAL),
+                "message": "服务内部错误，详见 logs/voicescribe.log",
+            },
+        )
+
+    @app.exception_handler(VoiceScribeError)
+    async def _vs_error(request: Request, exc: VoiceScribeError) -> JSONResponse:
+        """业务异常 → 统一错误信封（H8）：error_code + 中文文案 + retryable。"""
+
+        log.warning("业务异常 path=%s code=%s msg=%s", request.url.path, exc.error_code, exc.message)
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        """P0 健康检查：db/model/ffmpeg/依赖全绿才算 ok（T-008 / TC-003）。"""
+
+        st: AppState | None = getattr(app.state, "vs", None)
+        cur_settings = st.settings if st else s
+        model_ok = cur_settings.model_path.exists()
+        tables_ok = all(db.check_tables().values()) if db_ok() else False
+        ffv = _ffmpeg_version()
+        queue = st.orchestrator.snapshot_all() if st else {}
+        healthy = bool(model_ok and tables_ok and ffv)
+        return {
+            "status": "ok" if healthy else "degraded",
+            "version": VS_VERSION,
+            "db": bool(tables_ok),
+            "model": bool(model_ok),
+            "model_version": cur_settings.model_version,
+            "ffmpeg": ffv or False,
+            "python": platform.python_version(),
+            "sherpa_onnx": sherpa_onnx.version,
+            "numpy": numpy.__version__,
+            "sqlite": sqlite3.sqlite_version,
+            "platform": platform.platform(),
+            "port": cur_settings.port,
+            "data_dir": str(Path(cur_settings.data_dir).resolve()),
+            "credentials_configured": bool(
+                cur_settings.speech_api_key and cur_settings.tos_ak and cur_settings.tos_bucket
+            ),
+            "queue": queue,
+        }
+
+    def db_ok() -> bool:
+        try:
+            return all(db.check_tables().values())
+        except Exception:
+            return False
+
+    for router in (
+        routes_projects.router,
+        routes_transcript.router,
+        routes_audio.router,
+        routes_speakers.router,
+        routes_tasks.router,
+        routes_settings.router,
+    ):
+        app.include_router(router)
+
+    if WEB_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+    return app
+
+
+# 供 uvicorn 以字符串方式引用：uvicorn src.api.app:app
+def _default_app() -> FastAPI:
+    return create_app()
+
+
+app: FastAPI = _default_app() if __name__ != "__main__" else None  # type: ignore[assignment]

@@ -1,0 +1,341 @@
+"""工程 CRUD、上传建工程、.vsproj 导出/导入（T-025/T-055，《03》§3.10）。
+
+H7：全部挂 8787；H10：DB 只经 repo_*；H9：本文件不发起付费调用（上传仅落本地）。
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi.responses import FileResponse
+
+from src.api.schemas import ok, vs
+from src.logging_setup import get_logger
+from src.pipeline.errors import AudioUnsupported, ProjectNotFound, VoiceScribeError
+from src.storage import files as files_mod
+from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.util import ffmpeg
+from src.util.ids import new_id
+
+log = get_logger(__name__)
+
+router = APIRouter(tags=["projects"])
+
+MAX_UPLOAD_BYTES = 600 * 1024 * 1024
+CHUNK = 1024 * 1024
+_SAFE_NAME_CHARS = '/\\:*?"<>|'
+
+
+def _proj(pid: str) -> repo_projects.ProjectRow:
+    row = repo_projects.get_project(pid)
+    if row is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    return row
+
+
+def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) -> dict[str, Any]:
+    """列表/详情通用视图。列表页不查 stats（避免 N+1），详情页才带。"""
+
+    d: dict[str, Any] = {
+        "id": row.id,
+        "name": row.name,
+        "source_kind": row.source_kind,
+        "source_ext": row.source_ext,
+        "duration_ms": row.duration_ms,
+        "size_bytes": row.size_bytes,
+        "language_hint": row.language_hint,
+        "ssd_version": row.ssd_version,
+        "hotwords": row.hotwords,
+        "status": row.status,
+        "last_stage": row.last_stage,
+        "error": row.error,
+        "tos_cleaned": row.tos_cleaned,
+        "cost_yuan": row.cost_yuan,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+    if with_stats:
+        d["stats"] = repo_utterances.project_stats(row.id)
+        d["match_states"] = repo_utterances.match_state_counts(row.id)
+        d["speaker_groups"] = repo_utterances.speaker_group_stats(row.id)
+        task = repo_projects.latest_task(row.id)
+        d["last_task"] = (
+            {
+                "id": task.id,
+                "stage": task.stage,
+                "status": task.status,
+                "progress": task.progress,
+                "error_code": task.error_code,
+            }
+            if task
+            else None
+        )
+    return d
+
+
+# ---------------- 上传建工程 ----------------
+
+@router.post("/api/projects")
+async def create_project(
+    request: Request, file: UploadFile = File(...), name: str | None = Form(None)
+) -> dict[str, Any]:
+    """multipart 上传 → 建工程目录 + source 文件 + DB 行 → 自动入队（TC-038/039/040）。
+
+    ⚠️ 不阻塞：只落盘 + 入队即返回，处理在后台 worker 跑（前端连 SSE 看进度）。
+    """
+
+    st = vs(request)
+    ext = (Path(file.filename or "").suffix or "").lstrip(".").lower()
+    if not ffmpeg.is_supported_ext(ext):
+        raise AudioUnsupported(f"不支持的媒体格式：.{ext or file.filename or '未知'}")
+
+    pid = new_id()
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    pf.ensure()
+    dst = pf.source_path(ext)
+
+    written = 0
+    with dst.open("wb") as out:
+        while True:
+            chunk = await file.read(CHUNK)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > MAX_UPLOAD_BYTES:
+                pf.destroy()
+                raise VoiceScribeError("文件过大（超过 600MB 上限）")
+            out.write(chunk)
+
+    if written == 0:
+        pf.destroy()
+        raise AudioUnsupported("上传文件为空")
+
+    kind = "video" if ext in ffmpeg.VIDEO_EXTS else "audio"
+    disp = name or Path(file.filename or pid).stem
+    row = repo_projects.create_project(
+        pid=pid,
+        name=disp,
+        source_path=f"{pid}/source.{ext}",
+        source_kind=kind,
+        source_ext=ext,
+        size_bytes=written,
+    )
+    tid = await st.orchestrator.enqueue(pid)
+    log.info("上传建工程 project=%s name=%s ext=%s size=%d task=%s", pid, disp, ext, written, tid)
+    return ok({"project": _project_view(row), "task_id": tid})
+
+
+# ---------------- 列表 / 详情 / 删除 ----------------
+
+@router.get("/api/projects")
+async def list_projects(
+    request: Request, limit: int = 100, offset: int = 0, status: str | None = None
+) -> dict[str, Any]:
+    rows = repo_projects.list_projects(limit=limit, offset=offset, status=status)
+    total = repo_projects.count_projects(status=status)
+    return ok({
+        "items": [_project_view(r) for r in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })
+
+
+@router.get("/api/projects/{pid}")
+async def get_project(request: Request, pid: str) -> dict[str, Any]:
+    return ok(_project_view(_proj(pid), with_stats=True))
+
+
+@router.delete("/api/projects/{pid}")
+async def delete_project(request: Request, pid: str, hard: bool = True) -> dict[str, Any]:
+    _proj(pid)
+    st = vs(request)
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    repo_projects.delete_project(pid, hard=hard)
+    if hard:
+        pf.destroy()
+        st.bus.clear(pid)
+    log.info("删除工程 project=%s hard=%s", pid, hard)
+    return ok({"deleted": pid, "hard": hard})
+
+
+# ---------------- .vsproj 导出 / 导入（T-055 / TC-065）----------------
+
+def _utt_line(u: repo_utterances.UttRow) -> dict[str, Any]:
+    return {
+        "id": u.id, "seq": u.seq, "start_ms": u.start_ms, "end_ms": u.end_ms,
+        "text": u.text, "words": u.words, "speaker_raw": u.speaker_raw,
+        "speaker_id": u.speaker_id, "match_state": u.match_state,
+        "confidence": u.confidence, "candidates": u.candidates,
+        "seg_dur_ms": u.seg_dur_ms, "quality": u.quality,
+        "enrollable": u.enrollable, "corrected": u.corrected,
+        "embedding_b64": base64.b64encode(u.embedding).decode() if u.embedding else None,
+    }
+
+
+def _spk_line(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
+    return {
+        "id": s.id, "name": s.name, "note": s.note, "color": s.color,
+        "center_b64": base64.b64encode(repo_speakers.emb_to_blob(s.center)).decode(),
+        "center_version": s.center_version, "total_dur_ms": s.total_dur_ms,
+        "model_version": s.model_version,
+    }
+
+
+def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
+    """打包自包含 zip：manifest + meta + transcript + audio + asr_raw + 两张 jsonl。"""
+
+    proj = _proj(pid)
+    utts = repo_utterances.all_by_project(pid)
+    spk_ids = sorted({u.speaker_id for u in utts if u.speaker_id})
+    out = pf.export_path
+
+    manifest = {
+        "schema_version": 1,
+        "kind": "voicescribe-project",
+        "project_id": pid,
+        "name": proj.name,
+        "utterance_count": len(utts),
+        "speaker_count": len(spk_ids),
+        "files": ["meta.json", "transcript.json", "audio_16k.wav",
+                  "asr_raw.json", "utterances.jsonl", "speakers.jsonl"],
+    }
+
+    meta = pf.read_json(pf.meta) or {"project": _project_view(proj, with_stats=True)}
+    transcript = pf.read_json(pf.transcript)
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+        z.writestr("meta.json", json.dumps(meta, ensure_ascii=False))
+        if transcript is not None:
+            z.writestr("transcript.json", json.dumps(transcript, ensure_ascii=False))
+        if pf.audio_16k.exists():
+            z.write(pf.audio_16k, "audio_16k.wav")
+        if pf.asr_raw.exists():
+            z.write(pf.asr_raw, "asr_raw.json")
+        z.writestr(
+            "utterances.jsonl",
+            "\n".join(json.dumps(_utt_line(u), ensure_ascii=False) for u in utts),
+        )
+        speakers = [repo_speakers.get_speaker(sid) for sid in spk_ids]
+        z.writestr(
+            "speakers.jsonl",
+            "\n".join(
+                json.dumps(_spk_line(s), ensure_ascii=False) for s in speakers if s is not None
+            ),
+        )
+    return out
+
+
+@router.post("/api/projects/{pid}/export")
+async def export_project(request: Request, pid: str) -> Any:
+    st = vs(request)
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    if not pf.exists():
+        raise ProjectNotFound(f"工程目录不存在：{pid}")
+    out = _export_zip(pid, pf)
+    proj = repo_projects.get_project(pid)
+    base = (proj.name if proj else pid)
+    safe = "".join(c for c in base if c not in _SAFE_NAME_CHARS)[:60] or pid
+    filename = f"{safe}.vsproj"
+    log.info("导出工程 project=%s → %s (%.1fKB)", pid, filename, out.stat().st_size / 1024)
+    return FileResponse(str(out), filename=filename, media_type="application/zip")
+
+
+@router.post("/api/projects/import")
+async def import_project(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    """导入 .vsproj：新工程 id，逐字稿/标注全量还原；speakers 按 name 匹配现有库，
+    未命中则作为新人员建档（TC-065：同名档案按 name 匹配不覆盖）。
+    """
+
+    st = vs(request)
+    raw = await file.read()
+    if not raw:
+        raise AudioUnsupported("导入文件为空")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        names = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+        if manifest.get("kind") != "voicescribe-project":
+            raise ValueError("不是 VoiceScribe 工程包")
+    except (zipfile.BadZipFile, KeyError, ValueError, json.JSONDecodeError) as exc:
+        raise AudioUnsupported(f"无法解析 .vsproj：{exc}") from None
+
+    pid = new_id()
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    pf.ensure()
+
+    if "audio_16k.wav" in names:
+        pf.audio_16k.write_bytes(zf.read("audio_16k.wav"))
+    if "asr_raw.json" in names:
+        pf.asr_raw.write_bytes(zf.read("asr_raw.json"))
+    if "transcript.json" in names:
+        pf.write_json(pf.transcript, json.loads(zf.read("transcript.json")))
+    if "meta.json" in names:
+        pf.write_json(pf.meta, json.loads(zf.read("meta.json")))
+
+    # speakers：name 命中现有活跃档案则复用 id，否则建档
+    name_to_id: dict[str, str] = {}
+    for line in zf.read("speakers.jsonl").decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        s = json.loads(line)
+        nm = str(s["name"])
+        existing = repo_speakers.get_speaker_by_name(nm)
+        if existing is not None:
+            name_to_id[str(s["id"])] = existing.id
+            continue
+        center = repo_speakers.blob_to_emb(base64.b64decode(s["center_b64"]))
+        if center is None:
+            continue
+        sid = new_id()
+        repo_speakers.create_speaker(
+            sid=sid, name=nm, center=center, color=str(s.get("color") or "#3B82F6"),
+            model_version=str(s.get("model_version") or st.settings.model_version),
+            note=str(s.get("note") or ""), total_dur_ms=int(s.get("total_dur_ms") or 0),
+            first_seen_project=pid, last_seen_project=pid,
+        )
+        name_to_id[str(s["id"])] = sid
+
+    proj_name = str(manifest.get("name") or pid)
+    repo_projects.create_project(
+        pid=pid, name=proj_name, source_path=f"{pid}/imported.vsproj",
+        source_kind="audio", source_ext="vsproj",
+    )
+    new_rows: list[repo_utterances.UttRow] = []
+    for line in zf.read("utterances.jsonl").decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        u = json.loads(line)
+        emb = base64.b64decode(u["embedding_b64"]) if u.get("embedding_b64") else None
+        sid = u.get("speaker_id")
+        new_rows.append(repo_utterances.UttRow(
+            id=new_id(), project_id=pid, seq=int(u["seq"]),
+            start_ms=int(u["start_ms"]), end_ms=int(u["end_ms"]), text=str(u.get("text") or ""),
+            words=list(u.get("words") or []), speaker_raw=int(u["speaker_raw"]),
+            speaker_id=name_to_id.get(str(sid)) if sid else None,
+            match_state=str(u.get("match_state") or "new"), confidence=u.get("confidence"),
+            candidates=list(u.get("candidates") or []), seg_path=None,
+            seg_dur_ms=u.get("seg_dur_ms"), quality=u.get("quality"),
+            enrollable=bool(u.get("enrollable")), corrected=bool(u.get("corrected")),
+            embedding=emb,
+        ))
+    repo_utterances.bulk_upsert(new_rows)
+    repo_projects.set_status(pid, "completed_named")
+    if pf.audio_16k.exists():
+        info = await ffmpeg.probe(pf.audio_16k)
+        repo_projects.update_project(
+            pid, duration_ms=info.duration_ms,
+            sample_rate=info.sample_rate, channels=info.channels,
+        )
+    log.info("导入工程 project=%s 句数=%d 声纹=%d", pid, len(new_rows), len(name_to_id))
+    return ok({
+        "project": _project_view(_proj(pid), with_stats=True),
+        "imported_speakers": len(name_to_id),
+    })
