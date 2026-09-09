@@ -14,7 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from src.api.schemas import ok, vs
 from src.logging_setup import get_logger
-from src.pipeline.errors import AudioUnsupported, ProjectNotFound
+from src.pipeline.errors import AudioUnsupported, InvalidRequest, ProjectNotFound
 from src.storage import files as files_mod
 from src.storage import repo_projects
 from src.util import ffmpeg
@@ -149,9 +149,9 @@ async def get_segment(request: Request, pid: str, start: int, end: int) -> Strea
 
     pf = _files(request, pid)
     if end <= start:
-        raise AudioUnsupported("切片区间非法：end 必须大于 start")
+        raise InvalidRequest("切片区间非法：end 必须大于 start")
     if end - start > 120_000:
-        raise AudioUnsupported("单次切片不超过 120 秒")
+        raise InvalidRequest("单次切片不超过 120 秒")
     return StreamingResponse(
         ffmpeg.slice_to_stream(pf.audio_16k, start, end),
         media_type="audio/wav",

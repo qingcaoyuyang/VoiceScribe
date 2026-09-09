@@ -25,6 +25,7 @@ from src.constants import MatchState, SampleSource, palette_color
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
     DuplicateSpeakerName,
+    InvalidRequest,
     NoEnrollableSegment,
     ProjectNotFound,
     SpeakerNotFound,
@@ -189,16 +190,16 @@ async def resolve_speaker(
     _require_project(pid)
     rows = repo_utterances.rows_by_speaker_raw(pid, raw)
     if not rows:
-        raise VoiceScribeError(f"工程内不存在说话人编号 {raw}")
+        raise InvalidRequest(f"工程内不存在说话人编号 {raw}")
 
     target: list[repo_utterances.UttRow] = rows
     single = None
     if not body.apply_all:
         if not body.utterance_id:
-            raise VoiceScribeError("apply_all=false 时必须指定 utterance_id")
+            raise InvalidRequest("apply_all=false 时必须指定 utterance_id")
         single = repo_utterances.get(body.utterance_id)
         if single is None or single.project_id != pid:
-            raise VoiceScribeError(f"逐字稿条目不存在：{body.utterance_id}")
+            raise InvalidRequest(f"逐字稿条目不存在：{body.utterance_id}")
         target = [single]
 
     if body.action == "confirm":
@@ -207,7 +208,7 @@ async def resolve_speaker(
         return ok(_do_new(pid, raw, target, body, st.settings.model_version))
     if body.action == "unassign":
         return ok(_do_unassign(pid, raw, target))
-    raise VoiceScribeError(f"未知 action：{body.action}")
+    raise InvalidRequest(f"未知 action：{body.action}")
 
 
 def _do_confirm(
@@ -221,7 +222,7 @@ def _do_confirm(
     """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。"""
 
     if not body.speaker_id:
-        raise VoiceScribeError("confirm 必须提供 speaker_id")
+        raise InvalidRequest("confirm 必须提供 speaker_id")
     sp = repo_speakers.get_speaker(body.speaker_id)
     if sp is None or sp.archived:
         raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
@@ -279,7 +280,7 @@ def _do_new(
 
     name = (body.name or "").strip()
     if not name:
-        raise VoiceScribeError("新建人员必须提供 name")
+        raise InvalidRequest("新建人员必须提供 name")
     if repo_speakers.get_speaker_by_name(name) is not None:
         raise DuplicateSpeakerName(name)
 
@@ -350,7 +351,7 @@ async def resolve_merge_hint(
     hints = repo_projects.list_merge_hints(pid, only_open=False)
     hint = next((h for h in hints if h["id"] == hid), None)
     if hint is None:
-        raise VoiceScribeError(f"合并提示不存在：{hid}")
+        raise InvalidRequest(f"合并提示不存在：{hid}")
     repo_projects.resolve_merge_hint(hid)
 
     if body.action == "dismiss":
@@ -443,7 +444,7 @@ async def patch_speaker(request: Request, sid: str, body: SpeakerPatchBody) -> d
     if body.name is not None:
         nm = body.name.strip()
         if not nm:
-            raise VoiceScribeError("姓名不能为空")
+            raise InvalidRequest("姓名不能为空")
         dup = repo_speakers.get_speaker_by_name(nm)
         if dup is not None and dup.id != sid:
             raise DuplicateSpeakerName(nm)
@@ -466,7 +467,7 @@ async def merge_speakers(request: Request, body: SpeakerMergeBody) -> dict[str, 
     if src is None or dst is None:
         raise SpeakerNotFound("合并的源或目标人员不存在")
     if src.id == dst.id:
-        raise VoiceScribeError("不能把自己合并到自己")
+        raise InvalidRequest("不能把自己合并到自己")
 
     moved = repo_speakers.move_samples(src.id, dst.id)
     reassigned = repo_utterances.reassign_speaker_global(src.id, dst.id)

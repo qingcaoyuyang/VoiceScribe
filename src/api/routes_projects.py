@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 
 from src.api.schemas import ok, vs
 from src.logging_setup import get_logger
-from src.pipeline.errors import AudioUnsupported, ProjectNotFound, VoiceScribeError
+from src.pipeline.errors import AudioUnsupported, InvalidRequest, ProjectNotFound, VoiceScribeError
 from src.storage import files as files_mod
 from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.util import ffmpeg
@@ -149,6 +149,20 @@ async def list_projects(
 
 @router.get("/api/projects/{pid}")
 async def get_project(request: Request, pid: str) -> dict[str, Any]:
+    return ok(_project_view(_proj(pid), with_stats=True))
+
+
+@router.patch("/api/projects/{pid}")
+async def rename_project(request: Request, pid: str, body: dict[str, Any]) -> dict[str, Any]:
+    """改名（前端 #btn-rename 需要）。只允许改 name，其余字段不开放写入。"""
+
+    _proj(pid)
+    name = str(body.get("name", "")).strip()
+    if not name:
+        raise InvalidRequest("工程名不能为空")
+    name = name[:120]
+    repo_projects.update_project(pid, name=name)
+    log.info("工程改名 project=%s", pid)
     return ok(_project_view(_proj(pid), with_stats=True))
 
 

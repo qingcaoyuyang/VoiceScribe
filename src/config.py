@@ -25,7 +25,11 @@ REQUIRED_KEYS: Final[dict[str, str]] = {
 }
 
 # 兼容旧键名（《03》TC-006 用 VS_VOLC_SPEECH_API_KEY 描述过）
+# 方向：别名 → 规范键。读取时按 _CANONICAL_ALIASES 反查（见 _env）。
 ALIASES: Final[dict[str, str]] = {"VS_VOLC_SPEECH_API_KEY": "VS_SPEECH_API_KEY"}
+_CANONICAL_ALIASES: Final[dict[str, tuple[str, ...]]] = {}
+for _alias, _canon in ALIASES.items():
+    _CANONICAL_ALIASES[_canon] = (*_CANONICAL_ALIASES.get(_canon, ()), _alias)
 
 # 可在设置页在线调整、因而需要与 settings 表联动的键（H5：阈值只从 Settings 读）
 TUNABLE_KEYS: Final[tuple[str, ...]] = (
@@ -134,10 +138,9 @@ class Settings:
 
 
 def _env(name: str, default: str = "") -> str:
-    """读环境变量，兼容别名；顺手去掉首尾空白（曾因前导空格导致 gitignore 类 bug）。"""
+    """读环境变量，兼容别名（规范键优先，其次任一别名）；顺手去掉首尾空白。"""
 
-    alias = ALIASES.get(name, name)
-    for key in (name, alias):
+    for key in (name, *_CANONICAL_ALIASES.get(name, ())):
         val = os.environ.get(key)
         if val is not None and val.strip() != "":
             return val.strip()

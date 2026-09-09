@@ -30,7 +30,7 @@ def mask(value: str, *, head: int = 4) -> str:
     """保留前 head 位，其余抹掉。永不输出尾部字符（尾部最有区分度）。
 
     >>> mask("1111aaaa-2222-bbbb-3333-cccc4444dddd")
-    '8915***'
+    '1111***'
     """
 
     if not value:

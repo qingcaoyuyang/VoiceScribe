@@ -173,6 +173,14 @@ class SpeakerNotFound(VoiceScribeError):
     status_code = 404
 
 
+class InvalidRequest(VoiceScribeError):
+    """入参非法（改名、改标注等用户可纠正的输入问题）→ 400 + 中文提示。"""
+
+    error_code = ErrorCode.INVALID_REQUEST
+    retryable = False
+    status_code = 400
+
+
 class DuplicateSpeakerName(VoiceScribeError):
     """TC-056：同名活跃档案唯一。"""
 

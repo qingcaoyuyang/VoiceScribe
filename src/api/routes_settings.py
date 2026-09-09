@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request
 from src.api.schemas import SettingsPutBody, ok, vs
 from src.config import TUNABLE_KEYS, apply_db_overrides
 from src.logging_setup import get_logger
-from src.pipeline.errors import VoiceScribeError
+from src.pipeline.errors import InvalidRequest
 from src.storage import db, repo_projects
 from src.util.ids import now_sec
 
@@ -57,7 +57,7 @@ async def put_settings(request: Request, body: SettingsPutBody) -> dict[str, Any
     accepted = {k: v for k, v in body.values.items() if k in TUNABLE_KEYS}
     rejected = [k for k in body.values if k not in TUNABLE_KEYS]
     if not accepted:
-        raise VoiceScribeError(
+        raise InvalidRequest(
             f"没有可更新的参数（仅支持：{', '.join(TUNABLE_KEYS)}）",
             detail={"rejected": rejected},
         )
@@ -68,7 +68,7 @@ async def put_settings(request: Request, body: SettingsPutBody) -> dict[str, Any
             st.settings, {k: str(v) for k, v in accepted.items()}
         )
     except Exception as exc:  # ConfigError 或类型错误
-        raise VoiceScribeError(f"参数非法，未保存：{exc}") from None
+        raise InvalidRequest(f"参数非法，未保存：{exc}") from None
 
     for k, v in accepted.items():
         db.execute(

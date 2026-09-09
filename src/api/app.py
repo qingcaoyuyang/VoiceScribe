@@ -16,6 +16,7 @@ from typing import Any
 import numpy
 import sherpa_onnx
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -115,6 +116,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.warning("业务异常 path=%s code=%s msg=%s", request.url.path, exc.error_code, exc.message)
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        """请求体/查询参数不合 Pydantic 契约 → 也走统一信封（H8：不允许裸 422 detail 格式）。
+
+        语义上是「用户可纠正的输入问题」，因此归 400 INVALID_REQUEST 而不是 422，
+        与 resolve/改派/改名等手写校验保持同一个错误码口径（前端只需认一种）。
+        回给前端的 detail 只带字段名与错误类型，不回原始输入（避免把大文件内容/凭据
+        反射回浏览器）。
+        """
+
+        errs: list[dict[str, Any]] = []
+        for e in exc.errors():
+            loc = [str(x) for x in e.get("loc", ()) if x not in ("body", "query", "path")]
+            errs.append({"field": ".".join(loc) or "(root)", "type": e.get("type", "")})
+        log.warning("入参校验失败 path=%s fields=%s", request.url.path, errs)
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error_code": str(ErrorCode.INVALID_REQUEST),
+                "message": "请求参数不合法，请检查后重试",
+                "retryable": False,
+                "detail": {"invalid_fields": errs},
+            },
+        )
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         """P0 健康检查：db/model/ffmpeg/依赖全绿才算 ok（T-008 / TC-003）。"""
@@ -171,5 +198,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def _default_app() -> FastAPI:
     return create_app()
 
+# 刻意不在导入期构造 app。
+# create_app() 内部会 load_settings() -> load_dotenv(.env, override=True)，
+# 一旦任何测试进程 import 本模块，真实凭据就会被注入 os.environ 并污染后续用例
+# （实测曾让 tests/test_config.py 的别名用例读到真 key）。改用 PEP 562 模块级
+# __getattr__：只有真的取 app 属性时（uvicorn src.api.app:app）才构造一次。
+_LAZY_APP: FastAPI | None = None
 
-app: FastAPI = _default_app() if __name__ != "__main__" else None  # type: ignore[assignment]
+
+def __getattr__(name: str) -> Any:
+    global _LAZY_APP
+    if name == "app":
+        if _LAZY_APP is None:
+            _LAZY_APP = _default_app()
+        return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

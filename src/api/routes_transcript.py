@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from src.api.schemas import UttPatchBody, ok
 from src.constants import MatchState
 from src.logging_setup import get_logger
-from src.pipeline.errors import ProjectNotFound, SpeakerNotFound, VoiceScribeError
+from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
 from src.storage import repo_projects, repo_speakers, repo_utterances
 
 log = get_logger(__name__)
@@ -135,7 +135,7 @@ async def patch_utterance(
 
     u = repo_utterances.get(uid)
     if u is None or u.project_id != pid:
-        raise VoiceScribeError(f"逐字稿条目不存在：{uid}", detail={"project_id": pid})
+        raise InvalidRequest(f"逐字稿条目不存在：{uid}", detail={"project_id": pid})
 
     fields: dict[str, Any] = {}
     if body.text is not None and body.text != u.text:
@@ -164,7 +164,7 @@ async def patch_utterance(
         return ok(_utt_view(repo_utterances.get(uid) or u))
 
     if not fields:
-        raise VoiceScribeError("没有需要更新的字段")
+        raise InvalidRequest("没有需要更新的字段")
     repo_utterances.update_utt(uid, **fields)
     return ok(_utt_view(repo_utterances.get(uid) or u))
 

@@ -29,6 +29,7 @@ from src.constants import (
     ASR_CODE_PROCESSING,
     ASR_CODE_URL_EXPIRED,
     CLOUD_SPEED_RATIO,
+    TRANSCRIBE_PROGRESS_CAP,
 )
 from src.logging_setup import get_logger
 from src.pipeline.errors import AuthFailed, CloudError, CloudTimeout, PresignedUrlExpired
@@ -62,7 +63,7 @@ def transcribe_progress(elapsed_sec: float, audio_sec: float) -> tuple[float, fl
     """
 
     est_total = max(1.0, audio_sec / CLOUD_SPEED_RATIO)
-    progress = min(0.95, max(0.0, elapsed_sec / est_total))
+    progress = min(TRANSCRIBE_PROGRESS_CAP, max(0.0, elapsed_sec / est_total))
     eta = max(0.0, est_total - elapsed_sec)
     return round(progress, 4), round(eta, 1)
 
@@ -206,4 +207,3 @@ class AsrClient:
             # 指数退避：5 → 10 → 20（上限）
             interval = min(float(s.poll_backoff_max_sec), interval * 2.0)
             _ = ratio
-

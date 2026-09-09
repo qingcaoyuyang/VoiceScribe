@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from src.cloud.asr_client import AsrClient, transcribe_progress
-from src.constants import Stage
+from src.constants import CLOUD_SPEED_RATIO, Stage
 from src.logging_setup import get_logger
 from src.pipeline.errors import AudioUnsupported, ParseFailed
 from src.pipeline.events import make_event
@@ -91,7 +91,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
             sub.task_id, cost, dur_ms / 60000.0,
         )
 
-        est_total = max(1.0, (dur_ms / 1000.0) / 6.0)  # CLOUD_SPEED_RATIO 实测 ≈6
+        est_total = max(1.0, (dur_ms / 1000.0) / CLOUD_SPEED_RATIO)  # 实测 ≈6
         t0 = time.monotonic()
         polls = {"n": 0}
 
