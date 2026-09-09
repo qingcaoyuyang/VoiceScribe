@@ -34,7 +34,7 @@ from src.constants import ErrorCode
 from src.logging_setup import get_logger, setup_logging
 from src.pipeline.errors import VoiceScribeError
 from src.state import AppState
-from src.storage import db
+from src.storage import db, repo_projects
 
 log = get_logger(__name__)
 
@@ -68,6 +68,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         db.init_db(s.db_path)
+        recon = repo_projects.reconcile_interrupted()
+        if recon["tasks"]:
+            log.warning(
+                "启动对账：上一进程遗留 %d 个 running 任务已标失败（可重试），涉及 %d 个工程",
+                recon["tasks"],
+                recon["projects"],
+            )
         state = AppState(settings=s, log_file=log_file)
         await state.start()
         app.state.vs = state

@@ -32,6 +32,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.config import TUNABLE_KEYS, Settings
+from src.constants import TaskStatus
 from src.storage import db, repo_projects, repo_speakers, repo_utterances
 from src.util.ids import new_id
 from src.voice.centroid import cos, rebuild_centroid
@@ -1078,6 +1079,44 @@ def test_cancel_task_marks_cancelled(client: TestClient, pid: str) -> None:
 
     r = client.post("/api/tasks/nope/cancel")
     assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
+
+
+def test_startup_reconcile_marks_orphan_running_task_failed(client: TestClient, pid: str) -> None:
+    """启动对账：上一进程遗留的 running 任务 → failed(INTERRUPTED)，
+    其 processing 工程 → failed；succeeded 任务不受影响；二次调用归零。
+
+    背景：任务只活在进程内队列里，进程异常退出后 tasks 会永远停在 running、
+    工程卡在 processing，前端进度页转圈且重试按钮不出现。
+    """
+
+    st = client.app.state.vs
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    before_status = repo_projects.get_project(pid)
+    assert before_status is not None
+    restore_status = before_status.status
+    orphan = repo_projects.create_task(tid=new_id(), project_id=pid, stage=6)
+    repo_projects.set_status(pid, "processing")
+    done = repo_projects.create_task(tid=new_id(), project_id=pid, stage=8)
+    repo_projects.finish_task(done.id, TaskStatus.SUCCEEDED)
+
+    recon = repo_projects.reconcile_interrupted()
+    assert recon == {"tasks": 1, "projects": 1}
+
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    after = repo_projects.get_task(orphan.id)
+    assert after is not None and after.status == "failed"
+    assert after.error_code == "INTERRUPTED" and after.finished_at
+    untouched = repo_projects.get_task(done.id)
+    assert untouched is not None and untouched.status == "succeeded"
+    proj = repo_projects.get_project(pid)
+    assert proj is not None and proj.status == "failed"
+
+    assert repo_projects.reconcile_interrupted() == {"tasks": 0, "projects": 0}
+
+    # 还原工程状态（保持进入时的值），供后续用例继续使用
+    repo_projects.set_status(pid, restore_status)
 
 
 # ============ P5：优化点 —— 逐字稿导出 / 重新认名 / 声纹物理删除 ============

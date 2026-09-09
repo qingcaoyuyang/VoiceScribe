@@ -306,6 +306,39 @@ def running_task_count() -> int:
     return int(db.scalar("SELECT COUNT(*) FROM tasks WHERE status='running'", (), 0))
 
 
+def reconcile_interrupted() -> dict[str, int]:
+    """启动对账：把上一进程遗留的 running 任务标为失败（INTERRUPTED，可重试）。
+
+    背景：任务只活在进程内队列里，进程异常退出（kill / 断电 / 收尾写丢失这类
+    极端边角）后，tasks 会永远停在 running、工程卡在 processing，前端进度页
+    一直转圈且重试按钮不出现。启动时统一标失败，引导用户点「重试」
+    （已有云端归档时重试从④起，零付费）。只动 running 任务与其 processing
+    工程，不碰任何其它状态。
+    """
+
+    from src.storage import db
+
+    rows = db.query("SELECT id, project_id, stage FROM tasks WHERE status='running'")
+    for row in rows:
+        finish_task(
+            str(row["id"]),
+            TaskStatus.FAILED,
+            error_code="INTERRUPTED",
+            error="服务重启导致任务中断，可从断点重试（已有云端归档则不重复计费）",
+        )
+    pids = {str(row["project_id"]) for row in rows}
+    for pid in pids:
+        proj = get_project(pid)
+        if proj is not None and proj.status == "processing":
+            set_status(
+                pid,
+                "failed",
+                error="服务重启导致任务中断，可从断点重试",
+                last_stage=max(0, int(proj.last_stage or 0)),
+            )
+    return {"tasks": len(rows), "projects": len(pids)}
+
+
 # ---------------- asr_calls（付费审计）----------------
 
 
