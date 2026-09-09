@@ -106,7 +106,10 @@ class Settings:
 
     @property
     def log_dir(self) -> Path:
-        return Path("./logs")
+        # 跟随 data_dir，而不是 CWD：测试用 tmp data_dir 时日志也落 tmp，
+        # 绝不会污染生产 logs/voicescribe.log；本地 ./data → ./logs（与 start.sh 一致），
+        # 容器 /app/data → /app/logs（compose 已挂载）。
+        return self.data_dir.parent / "logs"
 
     def secret_values(self) -> list[str]:
         """本机真实凭据值，交给 Redactor 做子串脱敏（永不打印）。"""

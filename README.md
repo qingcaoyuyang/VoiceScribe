@@ -66,7 +66,7 @@ uv run python -m src.cli replay <pid>   # 从归档重跑 ④~⑧（零付费）
 uv run python -m src.cli resume <pid>   # 断点续跑
 uv run python -m src.cli costs          # 付费审计
 
-uv run pytest tests -q              # 全量测试（150 条，离线，~35s）
+uv run pytest tests -q              # 全量测试（154 条，离线，~35s）
 uv run ruff check src tests scripts # 静态检查
 uv run mypy src                     # 类型检查（strict）
 ```
@@ -100,7 +100,7 @@ docker compose down         # 停止（数据保留在 ./data 卷）
 VoiceScribe/
 ├── src/            # 后端：api（路由）/ pipeline（8 阶段）/ voice（声纹）/ cloud（火山）/ storage
 ├── web/            # 前端：纯 HTML/CSS/JS，无构建步骤，FastAPI 静态托管
-├── tests/          # 150 条测试（离线为主；付费用例打 cloud 标记）
+├── tests/          # 154 条测试（离线为主；付费用例打 cloud 标记）
 ├── scripts/        # p4_perf.py 性能对标 / recalibrate.py 阈值复校 / check_no_secrets.py
 ├── docs/           # 00 凭据验证 / 01 架构设计 / 02 全局计划 / 03 MVP 详细计划
 ├── data/           # 运行数据（gitignore）：DB / 工程 / 声纹库 / 模型
