@@ -1,0 +1,150 @@
+"""TC-047/TC-048：三档阈值判定边界 + softmax 百分比归一。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+
+from src.config import Settings
+from src.constants import MatchState
+from src.pipeline.errors import ModelVersionMismatch
+from src.voice.matcher import match_one, softmax_pct
+
+DIM = 192
+
+
+@dataclass
+class _Speaker:
+    id: str
+    name: str
+    color: str = "#3B82F6"
+    archived: bool = False
+    model_version: str = "sherpa-onnx-1.13.7/campplus-zh-cn-16k"
+
+
+def _unit(seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    v = rng.standard_normal(DIM, dtype=np.float32)
+    return v / np.linalg.norm(v)
+
+
+def _query_with_cos_to(center: np.ndarray, target: float, seed: int = 99) -> np.ndarray:
+    """构造单位向量 q，使 dot(center, q) == target（在 center 张成的平面内旋转）。"""
+
+    ortho = _unit(seed)
+    ortho = ortho - center * float(np.dot(ortho, center))
+    ortho = ortho / np.linalg.norm(ortho)
+    q = target * center + np.sqrt(max(0.0, 1.0 - target * target)) * ortho
+    return (q / np.linalg.norm(q)).astype(np.float32)
+
+
+def test_tc047_auto_at_or_above_high() -> None:
+    """best >= threshold_high(0.80) → AUTO，candidates 只留 1 个，confidence=round(best,4)。"""
+
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1), _unit(2)])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
+    q = _query_with_cos_to(c0, 0.8000001)  # 略高于阈值，避开浮点边界抖动
+    res = match_one(q, centers, speakers, s)
+    assert res.state == MatchState.AUTO
+    assert res.speaker_id == "sp0"
+    assert len(res.candidates) == 1
+    assert res.confidence is not None and res.confidence >= s.threshold_high
+
+
+def test_tc047_candidate_between_low_and_high() -> None:
+    """threshold_low(0.62) <= best < high(0.80) → CANDIDATE，带 Top-K。"""
+
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1), _unit(2)])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
+    # 0.7999（低于 high）与 0.62（等于 low）都应落 CANDIDATE
+    for target in (0.7999, 0.70, 0.62):
+        q = _query_with_cos_to(c0, target)
+        res = match_one(q, centers, speakers, s)
+        assert res.state == MatchState.CANDIDATE, f"target={target}"
+        assert res.speaker_id == "sp0"
+        assert len(res.candidates) == min(s.topk, 3)
+
+
+def test_tc047_new_below_low() -> None:
+    """best < threshold_low(0.62) → NEW，speaker_id=None，但仍带 Top-K 供 UI 参考。"""
+
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1), _unit(2)])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
+    q = _query_with_cos_to(c0, 0.6199)
+    res = match_one(q, centers, speakers, s)
+    assert res.state == MatchState.NEW
+    assert res.speaker_id is None
+    assert res.confidence == round(0.6199, 4)
+    assert len(res.candidates) == min(s.topk, 3)
+
+
+def test_empty_library_is_new() -> None:
+    """空库（第一个工程）→ NEW，不报错（设计内路径）。"""
+
+    s = Settings()
+    res = match_one(_unit(0), np.empty((0, DIM), dtype=np.float32), [], s)
+    assert res.state == MatchState.NEW
+    assert res.speaker_id is None
+
+
+def test_archived_speakers_filtered() -> None:
+    """归档人员不参与比对：即便其中心最接近也不会被选中。"""
+
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1)])
+    speakers = [_Speaker("sp0", "甲", archived=True), _Speaker("sp1", "乙")]
+    q = _query_with_cos_to(c0, 0.9)
+    res = match_one(q, centers, speakers, s)
+    # sp0 归档 → 只剩 sp1；q 与 sp1 基本正交 → NEW
+    assert res.speaker_id != "sp0"
+    assert all(c.speaker_id != "sp0" for c in res.candidates)
+
+
+def test_model_version_mismatch_raises() -> None:
+    """DR3：库由旧模型建立 → ModelVersionMismatch，提示重算而非静默出错。"""
+
+    s = Settings()
+    speakers = [_Speaker("sp0", "甲", model_version="old-model-v0")]
+    with pytest.raises(ModelVersionMismatch):
+        match_one(_unit(0), np.stack([_unit(0)]), speakers, s)
+
+
+def test_tc048_softmax_pct_sums_to_one_and_desc() -> None:
+    """TC-048：Top-K pct 之和 = 1 ± 0.005，且按分数降序。"""
+
+    s = Settings()
+    scores = np.array([0.9, 0.7, 0.5, 0.1], dtype=np.float32)
+    pct = softmax_pct(scores, s.softmax_t)
+    assert abs(float(pct.sum()) - 1.0) < 0.005
+    assert np.all(np.diff(pct) <= 1e-6)  # 降序
+    assert pct.dtype == np.float32
+
+
+def test_softmax_pct_empty_and_extreme() -> None:
+    assert softmax_pct(np.array([]), 0.1).size == 0
+    # 分数差 8 倍仍不溢出（先减 max）
+    pct = softmax_pct(np.array([10.0, 2.0]), 0.1)
+    assert abs(float(pct.sum()) - 1.0) < 1e-5
+    assert pct[0] > pct[1]
+
+
+def test_candidate_pct_rounded_and_json_serializable() -> None:
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1), _unit(2)])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
+    res = match_one(_query_with_cos_to(c0, 0.70), centers, speakers, s)
+    j = res.to_json()
+    assert j["state"] == "candidate"
+    assert len(j["candidates"]) == 3
+    for c in j["candidates"]:
+        assert set(c) == {"speaker_id", "name", "color", "score", "pct"}

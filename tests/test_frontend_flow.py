@@ -1,0 +1,149 @@
+"""前端静态契约测试（《03》§5 T-070~T-073 的离线部分）。
+
+不跑浏览器（MVP 无 Playwright 依赖，H2：不引入额外服务），改为三层静态验证：
+  1. 文件齐全 + node --check 语法过关（有 node 才跑，没有则跳过语法层）；
+  2. JS 里引用的 DOM id 必须真实存在于对应 HTML（wireToolbar 的映射也算引用）；
+  3. 全部前端资源同源：不允许出现任何外部 http(s)/CDN 引用（离线可用，H7）。
+再用 TestClient 验证 FastAPI 静态挂载真的把 4 个页面 + /js + /css /vendor 挂上了。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.config import Settings
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB = REPO_ROOT / "web"
+
+PAGES = ["index.html", "project.html", "settings.html", "speakers.html"]
+JS_FILES = ["api.js", "list.js", "project.js", "settings.js", "speakers.js",
+            "player.js", "progress.js", "transcript.js", "annotate.js"]
+
+
+def test_web_files_exist() -> None:
+    """4 个页面 + 9 个 JS + CSS + vendor 全部在位（交付完整性）。"""
+
+    for page in PAGES:
+        p = WEB / page
+        assert p.is_file(), f"缺少页面 {page}"
+        assert p.stat().st_size > 500, f"{page} 内容可疑地小"
+    for js in JS_FILES:
+        p = WEB / "js" / js
+        assert p.is_file(), f"缺少脚本 js/{js}"
+    assert (WEB / "css" / "style.css").is_file()
+    assert (WEB / "vendor" / "wavesurfer.min.js").is_file()
+    assert (WEB / "vendor" / "wavesurfer-regions.min.js").is_file()
+
+
+def test_js_syntax_with_node() -> None:
+    """node --check：9 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过语法检查")
+    for js in JS_FILES:
+        p = WEB / "js" / js
+        r = subprocess.run([node, "--check", str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, f"{js} 语法错误：\n{r.stderr[:500]}"
+
+
+def test_no_external_urls_in_frontend() -> None:
+    """H7/离线可用：前端不允许任何 http(s):// 或 CDN 引用（同源相对路径 only）。"""
+
+    bad: list[str] = []
+    files = [WEB / p for p in PAGES]
+    files += list((WEB / "js").glob("*.js"))
+    files += [WEB / "css" / "style.css"]
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        for i, line in enumerate(text.splitlines(), 1):
+            if re.search(r"https?://|//cdn\.|cdn\.jsdelivr|unpkg\.com", line):
+                # 注释里说明性提到域名不算引用（如 "详见 docs.volcengine.com"）
+                stripped = line.strip()
+                if stripped.startswith(("//", "/*", "*", "<!--")):
+                    continue
+                bad.append(f"{f.name}:{i} {stripped[:80]}")
+    assert bad == [], f"前端出现外部引用：{bad}"
+
+
+def test_js_dom_ids_exist_in_html() -> None:
+    """JS byId("x") 引用的 id 必须在对应页面 HTML 里真实存在（含 wireToolbar 映射值）。"""
+
+    # 页面 ↔ 脚本的挂载关系（HTML <script src>）
+    html_ids: dict[str, set[str]] = {}
+    for page in PAGES:
+        text = (WEB / page).read_text(encoding="utf-8")
+        html_ids[page] = set(re.findall(r'id="([^"]+)"', text))
+    page_scripts: dict[str, list[str]] = {}
+    for page in PAGES:
+        text = (WEB / page).read_text(encoding="utf-8")
+        page_scripts[page] = re.findall(r'src="/js/([^"]+)"', text)
+
+    # project.js 会 import player/progress/transcript/annotate → 一并纳入工程页
+    extra = {
+        "project.html": ["player.js", "progress.js", "transcript.js", "annotate.js"],
+        "index.html": ["api.js"],
+    }
+
+    # wireToolbar 的「键」是映射名不是 DOM id（player.js: byId("play") → ids.play），
+    # 先全局收集这些键名，从直接引用里剔除；映射的「值」才是真实 id，单独断言。
+    toolbar_keys: set[str] = set()
+    for js in JS_FILES:
+        text = (WEB / "js" / js).read_text(encoding="utf-8")
+        for m in re.finditer(r"wireToolbar\(\{([^}]*)\}", text):
+            toolbar_keys |= set(re.findall(r"(\w+)\s*:", m.group(1)))
+
+    missing: list[str] = []
+    for page, scripts in page_scripts.items():
+        scripts = scripts + extra.get(page, [])
+        for js in scripts:
+            text = (WEB / "js" / js).read_text(encoding="utf-8")
+            # 直接引用：byId("id") / getElementById("id")
+            refs = re.findall(r'(?:byId|getElementById)\("([^"]+)"\)', text)
+            refs = [x for x in refs if x not in toolbar_keys]
+            # wireToolbar 映射值：{play: "btn-play", ...} 里的字符串
+            for m in re.finditer(r"wireToolbar\(\{([^}]*)\}", text):
+                refs += re.findall(r':\s*"([^"]+)"', m.group(1))
+            for rid in refs:
+                if rid not in html_ids[page]:
+                    # 允许 api.js 之类共享脚本里的通用 id（health/health-text 每页都有）
+                    missing.append(f"{page} ← js/{js} 引用了不存在的 #{rid}")
+    assert missing == [], "\n".join(missing)
+
+
+def test_static_mount_serves_pages(tmp_path: Path) -> None:
+    """FastAPI 把 web/ 挂在 /：4 个页面 + JS/CSS/vendor 都能同源取到。"""
+
+    from src.api.app import create_app
+
+    settings = Settings(
+        data_dir=tmp_path,
+        model_path=REPO_ROOT / "data/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        speech_api_key="1111aaaa-2222-bbbb-3333-cccc4444dddd",
+        tos_ak="AKLTaaaa1111bbbb2222cccc3333dddd4444eeee",
+        tos_sk="fake-secret-access-key-value-000000",
+        tos_bucket="test-bucket",
+    )
+    with TestClient(create_app(settings)) as c:
+        for page in PAGES:
+            r = c.get("/" + page)
+            assert r.status_code == 200, f"{page} 应可访问：{r.status_code}"
+            assert "text/html" in r.headers["content-type"]
+        r = c.get("/js/api.js")
+        assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+        r = c.get("/css/style.css")
+        assert r.status_code == 200
+        r = c.get("/vendor/wavesurfer.min.js")
+        assert r.status_code == 200
+        # 目录默认页：/ → index.html
+        r = c.get("/")
+        assert r.status_code == 200 and "VoiceScribe" in r.text
+        # API 路由优先于静态挂载，不被吞掉
+        assert c.get("/api/health").status_code == 200

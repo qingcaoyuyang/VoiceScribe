@@ -1,0 +1,1199 @@
+"""API 冒烟与契约测试（《03》§5：TC-030 / 033 / 036 / 037 / 049 / 056 / 057 / 058 / 059 / 060 / 063 / 064 / 065）。
+
+设计要点（重要）：
+  * **模块级隔离副本**：API 测试会真实改库（标注、改名、合并、导入），
+    所以在 module 夹具里把 golden 工程整体复制到一个临时目录，
+    全局 db 指向副本；session 级 golden 不被污染，其它测试文件不受影响。
+  * **每个用例自建 TestClient**：lifespan 在自己用例的事件循环里起停 worker
+    （TestClient 是 portal 实现，跨用例复用会绑定已关闭的循环）。
+  * **绝不上传真实音频**：POST /api/projects 会自动入队 → 触发付费云端调用。
+    只用一个 300 字节的静音 wav 验证上传路径本身（队列里不排到它，模块结束即销毁）。
+  * 用例有状态先后（先认名再合并再导出导入），因此集中在本文件按书写顺序执行。
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import sqlite3
+import struct
+import time
+import wave
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from src.config import TUNABLE_KEYS, Settings
+from src.storage import db, repo_projects, repo_speakers, repo_utterances
+from src.util.ids import new_id
+from src.voice.centroid import cos, rebuild_centroid
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MODEL_PATH = REPO_ROOT / "data/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
+# 黄金样本的黄金数字（《03》§5.4 TC-019 ~ TC-026 同源）
+UTTERANCES = 352
+WORDS = 8201
+CHARS = 9241
+SPEAKER_GROUPS = 6
+SHORT_SEGS = 112
+ENROLLABLE = 240
+
+# 假凭据：形状与真实值一致（UUID / AKLT 前缀），但绝不等于 .env 里的任何值
+FAKE_KEY = "1111aaaa-2222-bbbb-3333-cccc4444dddd"
+FAKE_AK = "AKLTaaaa1111bbbb2222cccc3333dddd4444eeee"
+FAKE_SK = "fake-secret-access-key-value-000000"
+
+
+def _settings(data_dir: Path) -> Settings:
+    return Settings(
+        data_dir=data_dir,
+        model_path=MODEL_PATH,
+        speech_api_key=FAKE_KEY,
+        tos_ak=FAKE_AK,
+        tos_sk=FAKE_SK,
+        tos_bucket="test-bucket",
+    )
+
+
+def _silent_wav(seconds: float = 0.2) -> bytes:
+    """极小的合法 16k/mono/s16 静音 wav（上传路径验证用，300 字节级别）。"""
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(struct.pack("<" + "h" * int(16000 * seconds), *([0] * int(16000 * seconds))))
+    return buf.getvalue()
+
+
+# ---------------- 模块级隔离副本 ----------------
+
+@pytest.fixture(scope="module")
+def env(golden: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """golden 的隔离副本 + 专用 Settings。
+
+    复制策略：WAL 先 checkpoint(TRUNCATE) 落盘，再只拷主库文件（不拷 -wal/-shm），
+    避免副本带着旧 WAL 出现「库与日志不一致」。
+    """
+
+    from tests.conftest import GOLDEN_PID
+
+    src_dir = Path(golden["data_dir"])
+    work = src_dir.parent / (src_dir.name + "-api")
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    con = sqlite3.connect(src_dir / "voicescribe.db")
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+
+    shutil.copytree(src_dir / "projects", work / "projects")
+    shutil.copyfile(src_dir / "voicescribe.db", work / "voicescribe.db")
+
+    settings = _settings(work)
+    db.close_thread_connection()
+    db.init_db(settings.db_path)
+
+    yield {"pid": GOLDEN_PID, "settings": settings, "data_dir": work}
+
+    db.close_thread_connection()
+    shutil.rmtree(work, ignore_errors=True)
+
+
+@pytest.fixture
+def client(env: dict[str, Any]) -> Iterator[TestClient]:
+    """每个用例一个 TestClient（lifespan 在本用例的事件循环内起停）。"""
+
+    from src.api.app import create_app
+
+    db.close_thread_connection()
+    db.init_db(env["settings"].db_path)
+    with TestClient(create_app(env["settings"])) as c:
+        yield c
+    db.close_thread_connection()
+
+
+@pytest.fixture
+def pid(env: dict[str, Any]) -> str:
+    return str(env["pid"])
+
+
+def _data(resp: Any) -> Any:
+    """统一信封解包（《03》§6：{"ok": true, "data": ...}）。"""
+
+    assert resp.status_code == 200, f"{resp.status_code} {resp.text[:400]}"
+    body = resp.json()
+    assert body["ok"] is True
+    return body["data"]
+
+
+def _err(resp: Any) -> dict[str, Any]:
+    """统一错误信封解包（H8）。"""
+
+    body = resp.json()
+    assert body["ok"] is False
+    assert "error_code" in body and "message" in body
+    return body
+
+
+# ================= P0/P2：健康检查与工程 CRUD =================
+
+def test_health_all_green(client: TestClient) -> None:
+    """TC-003：db/model/ffmpeg/依赖全 true，版本号齐全，凭据只给 bool。"""
+
+    d = client.get("/api/health").json()
+    assert d["status"] == "ok"
+    assert d["db"] is True and d["model"] is True
+    assert d["ffmpeg"], "ffmpeg 缺失"
+    assert d["port"] == 8787, "H7/N6：只占 8787 一个端口"
+    for k in ("version", "model_version", "python", "sherpa_onnx", "numpy", "sqlite", "platform"):
+        assert d[k], f"健康检查缺 {k}"
+    assert isinstance(d["credentials_configured"], bool)
+    assert d["queue"]["queue_size"] == 0
+    # H6：健康检查绝不回凭据明文
+    blob = json.dumps(d, ensure_ascii=False)
+    assert FAKE_KEY not in blob and FAKE_AK not in blob and FAKE_SK not in blob
+
+
+def test_health_never_leaks_credentials(client: TestClient, env: dict[str, Any]) -> None:
+    """H6：任何 API 响应里都不出现 Settings 中的凭据明文。"""
+
+    for path in ("/api/health", "/api/settings", "/api/projects", "/api/speakers"):
+        blob = client.get(path).text
+        assert FAKE_KEY not in blob, path
+        assert FAKE_SK not in blob, path
+        assert FAKE_AK not in blob, path
+
+
+def test_project_list_and_detail(client: TestClient, pid: str) -> None:
+    """工程列表不带 stats（避免 N+1），详情带 stats/match_states/last_task。"""
+
+    d = _data(client.get("/api/projects"))
+    assert d["total"] == 1
+    item = d["items"][0]
+    assert item["id"] == pid
+    assert item["name"] == "黄金样本-月会"
+    assert "stats" not in item, "列表页不应带 stats"
+    assert item["status"] == "completed_need_review"
+
+    full = _data(client.get(f"/api/projects/{pid}"))
+    assert full["stats"]["utterance_count"] == UTTERANCES
+    assert full["stats"]["word_count"] == WORDS
+    assert full["stats"]["char_count"] == CHARS
+    assert full["stats"]["speaker_count"] == SPEAKER_GROUPS
+    assert full["stats"]["short_seg_count"] == SHORT_SEGS
+    assert full["match_states"]["new"] == ENROLLABLE
+    assert full["match_states"]["short_follow"] == SHORT_SEGS
+    assert full["last_task"] is not None and full["last_task"]["status"] == "succeeded"
+    assert full["last_task"]["stage"] == 8
+
+
+def test_project_detail_unknown_is_404(client: TestClient) -> None:
+    r = client.get("/api/projects/does-not-exist")
+    assert r.status_code == 404
+    assert _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_project_rename_and_empty_name_rejected(client: TestClient, pid: str) -> None:
+    """改名只开放 name 字段；空名 → 400 INVALID_REQUEST（用户可纠正）。"""
+
+    d = _data(client.patch(f"/api/projects/{pid}", json={"name": "九月月会（测试改名）"}))
+    assert d["name"] == "九月月会（测试改名）"
+
+    r = client.patch(f"/api/projects/{pid}", json={"name": "   "})
+    assert r.status_code == 400
+    assert _err(r)["error_code"] == "INVALID_REQUEST"
+
+    # 超长名裁剪到 120，不报错
+    long = _data(client.patch(f"/api/projects/{pid}", json={"name": "长" * 300}))
+    assert len(long["name"]) == 120
+
+    _data(client.patch(f"/api/projects/{pid}", json={"name": "黄金样本-月会"}))
+
+
+def test_project_rename_does_not_touch_other_fields(client: TestClient, pid: str) -> None:
+    """只允许改 name：传 status/cost_yuan 等敏感字段一律被忽略。"""
+
+    before = _data(client.get(f"/api/projects/{pid}"))
+    _data(client.patch(f"/api/projects/{pid}",
+                       json={"name": "x", "status": "finalized", "cost_yuan": 999}))
+    after = _data(client.get(f"/api/projects/{pid}"))
+    assert after["name"] == "x"
+    assert after["status"] == before["status"], "status 不可经 PATCH 篡改"
+    assert after["cost_yuan"] == before["cost_yuan"], "成本不可经 PATCH 篡改"
+    _data(client.patch(f"/api/projects/{pid}", json={"name": before["name"]}))
+
+
+def test_upload_rejects_unsupported_extension(client: TestClient) -> None:
+    """TC-039：坏文件在本地被拦，绝不产生云端调用（也不产生一分钱花费）。
+
+    两道关卡：
+      1) 扩展名不在白名单（.txt）→ 上传接口直接 400 AUDIO_UNSUPPORTED，连工程都不建；
+      2) 扩展名合法但内容不是音频（伪 mp3）→ 接口 200 建工程，阶段① ffprobe 拦下，
+         工程标记 failed + AUDIO_UNSUPPORTED，云端调用为 0。
+    """
+
+    r = client.post("/api/projects", files={"file": ("x.txt", b"hello", "text/plain")})
+    assert r.status_code == 400
+    assert _err(r)["error_code"] == "AUDIO_UNSUPPORTED"
+
+    d = _data(client.post("/api/projects",
+                          files={"file": ("fake.mp3", b"not-audio" * 100, "audio/mpeg")}))
+    pid2 = d["project"]["id"]
+    try:
+        # 阶段① 是纯本地 ffprobe，等 worker 把它跑完（最多 20s）
+        proj: dict[str, Any] = {}
+        for _ in range(40):
+            proj = _data(client.get(f"/api/projects/{pid2}"))
+            if proj["status"] == "failed":
+                break
+            time.sleep(0.5)
+        assert proj["status"] == "failed", f"伪 mp3 应被判失败，实得 {proj['status']}"
+        assert "AUDIO_UNSUPPORTED" in (proj.get("error") or "") or "格式" in (proj.get("error") or "")
+        lt = proj.get("last_task") or {}
+        assert lt.get("error_code") == "AUDIO_UNSUPPORTED", f"任务错误码异常：{lt}"
+        assert lt.get("stage") == 1, "应在阶段① 就被拦下，绝不进②③付费阶段"
+    finally:
+        client.delete(f"/api/projects/{pid2}")
+
+    costs = _data(client.get("/api/settings/costs"))
+    assert costs["total_cost_yuan"] == 0.0, "损坏文件不得产生任何云端花费"
+    assert costs["paid_calls"] == 0
+
+
+def test_upload_accepts_chinese_filename_with_spaces(client: TestClient, env: dict[str, Any]) -> None:
+    """TC-038：中文文件名 + 空格 + 括号 → 建工程成功、不阻塞（<1s 返回）。
+
+    ⚠️ 上传只落盘 + 入队即返回，后台 worker 才会真正处理。为了让本用例**绝不触网**
+    （真实入队会让 worker 跑到阶段② TOS 上传），这里把 orchestrator.enqueue 替换成
+    记录型桩函数：既验证「接口确实入了队、带回了 task_id」，又不产生任何云端调用。
+    """
+
+    calls: list[str] = []
+    st = client.app.state.vs
+    real_enqueue = st.orchestrator.enqueue
+
+    async def _stub_enqueue(project_id: str, **kw: Any) -> str:
+        calls.append(project_id)
+        return "stub-task-id"
+
+    st.orchestrator.enqueue = _stub_enqueue  # type: ignore[method-assign]
+    name = "会议 录音(最终版).wav"
+    try:
+        t0 = time.monotonic()
+        d = _data(client.post("/api/projects",
+                              files={"file": (name, _silent_wav(0.3), "audio/wav")}))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"上传接口应立刻返回，实测 {elapsed:.2f}s"
+
+        proj = d["project"]
+        assert proj["name"] == "会议 录音(最终版)", "中文名去扩展名后应原样保留"
+        assert proj["source_kind"] == "audio" and proj["source_ext"] == "wav"
+        assert d["task_id"] == "stub-task-id"
+        assert calls == [proj["id"]], "上传成功后应自动入队（TC-038：不需用户再点一次）"
+
+        new_dir = env["data_dir"] / "projects" / proj["id"]
+        assert (new_dir / "source.wav").exists(), "中文/空格文件名应被安全转义为 source.wav"
+        assert new_dir.stat().st_size > 0
+
+        r = client.delete(f"/api/projects/{proj['id']}")
+        assert r.status_code == 200
+        assert not new_dir.exists(), "hard=True 应物理删除工程目录"
+    finally:
+        st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
+
+
+def test_project_soft_delete_marks_archived(client: TestClient, pid: str) -> None:
+    """TC-027/TC-060：hard=false 只改状态，逐字稿与声纹关联全部保留。"""
+
+    d = _data(client.get(f"/api/projects/{pid}"))
+    assert d["stats"]["utterance_count"] == UTTERANCES
+
+    client.delete(f"/api/projects/{pid}?hard=false")
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    row = repo_projects.get_project(pid)
+    assert row is not None and row.status == "archived", "软删只改状态"
+    assert repo_utterances.project_stats(pid)["utterance_count"] == UTTERANCES
+
+    # 默认列表仍能看到（不做隐式过滤，避免用户以为数据丢了），但可按 status 精确筛
+    assert _data(client.get("/api/projects"))["total"] == 1
+    assert _data(client.get("/api/projects"))["items"][0]["status"] == "archived"
+    assert _data(client.get("/api/projects?status=archived"))["total"] == 1
+    assert _data(client.get("/api/projects?status=completed_need_review"))["total"] == 0
+
+    # 复原，供后续用例使用
+    repo_projects.set_status(pid, "completed_need_review")
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    assert _data(client.get("/api/projects"))["total"] == 1
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
+
+
+# ================= P2：逐字稿读取 =================
+
+def test_transcript_full_and_karaoke(client: TestClient, pid: str) -> None:
+    """TC-030 同源：一次拉全量 352 句 + 词级时间戳 + speaker 汇总。"""
+
+    import time
+
+    t0 = time.monotonic()
+    d = _data(client.get(f"/api/projects/{pid}/transcript"))
+    elapsed = time.monotonic() - t0
+    assert len(d["utterances"]) == UTTERANCES
+    assert elapsed < 1.5, f"TC-030：全量逐字稿应 <1.5s，实测 {elapsed:.2f}s"
+    assert d["karaoke"] is True
+    assert d["project"]["id"] == pid
+    assert d["stats"]["word_count"] == WORDS
+    assert d["speaker_index"] == {}, "尚未认名 → 无 speaker 索引"
+
+    first = d["utterances"][0]
+    assert first["seq"] == 0
+    assert first["words"], "词级时间戳缺失"
+    w = first["words"][0]
+    # 《03》§3.4 契约：紧凑词结构 {"w":字,"s":起,"e":止}（省字段的目的是让 352 句
+    # 一次拉全也 <1.5s；前端 transcript.js 直接读 w.w / w.s）
+    assert {"w", "s", "e"} == set(w), f"词结构应为 w/s/e，实得 {sorted(w)}"
+    assert isinstance(w["w"], str) and w["w"], "词文本为空"
+    assert 0 <= w["s"] <= w["e"] <= first["end_ms"] + 50, f"词时间越界：{w}"
+    # 句内词时间线单调不回跳（卡拉OK跟随高亮的前提）
+    ws = first["words"]
+    assert [x["s"] for x in ws] == sorted(x["s"] for x in ws)
+    assert first["text"].startswith(ws[0]["w"]) or ws[0]["w"] in first["text"], +        "词与句文本应同源"
+    # seq 严格递增（H1：不出现字典序 1,10,2）
+    seqs = [u["seq"] for u in d["utterances"]]
+    assert seqs == sorted(seqs) and len(set(seqs)) == UTTERANCES
+    # 时间线单调（同一 speaker 内不回跳）
+    starts = [u["start_ms"] for u in d["utterances"]]
+    assert starts == sorted(starts), "逐字稿必须按音频时间线排序"
+
+
+def test_transcript_without_words(client: TestClient, pid: str) -> None:
+    """关卡拉OK（words=false）→ 不带词级时间戳，响应更小。"""
+
+    d = _data(client.get(f"/api/projects/{pid}/transcript?words=false"))
+    assert d["karaoke"] is False
+    assert len(d["utterances"]) == UTTERANCES
+    assert "words" not in d["utterances"][0]
+
+
+def test_utterance_pagination_and_filters(client: TestClient, pid: str) -> None:
+    """分页 + speaker_raw / match_state / q 三类筛选；limit 裁剪到 1..1000。"""
+
+    d = _data(client.get(f"/api/projects/{pid}/utterances?offset=10&limit=5"))
+    assert len(d["items"]) == 5
+    assert d["items"][0]["seq"] == 10
+    assert d["limit"] == 5 and d["offset"] == 10
+    assert d["total"] == UTTERANCES
+
+    # limit 越界裁剪
+    assert _data(client.get(f"/api/projects/{pid}/utterances?limit=0"))["limit"] == 1
+    assert _data(client.get(f"/api/projects/{pid}/utterances?limit=99999"))["limit"] == 1000
+    assert _data(client.get(f"/api/projects/{pid}/utterances?offset=-5"))["offset"] == 0
+
+    # 按 speaker_raw 筛（数值序，不是字典序）
+    g1 = _data(client.get(f"/api/projects/{pid}/utterances?speaker_raw=1&limit=1000"))
+    assert g1["items"] and all(u["speaker_raw"] == 1 for u in g1["items"])
+    assert len(g1["items"]) == 146
+
+    # 按 match_state 筛
+    short = _data(client.get(f"/api/projects/{pid}/utterances?match_state=short_follow&limit=1000"))
+    assert len(short["items"]) == SHORT_SEGS
+    assert all(u["match_state"] == "short_follow" for u in short["items"])
+    assert short["total"] == SHORT_SEGS
+
+    # 全文搜索
+    q = _data(client.get(f"/api/projects/{pid}/utterances?q=月会&limit=1000"))
+    assert q["items"], "黄金样本必然含「月会」"
+    assert all("月会" in u["text"] for u in q["items"])
+    assert _data(client.get(f"/api/projects/{pid}/utterances?q=绝不存在的词xyz"))["items"] == []
+
+
+def test_utterance_view_has_no_embedding(client: TestClient, pid: str) -> None:
+    """声纹向量不得随逐字稿出网（体积 + 隐私）：只给 has_segment 标记。"""
+
+    d = _data(client.get(f"/api/projects/{pid}/utterances?limit=3"))
+    for u in d["items"]:
+        assert "embedding" not in u and "embedding_blob" not in u
+        assert isinstance(u["has_segment"], bool)
+    blob = client.get(f"/api/projects/{pid}/transcript").text
+    assert "embedding_b64" not in blob
+
+
+# ================= P3：音频 Range / 波形 / 切片 =================
+
+def test_audio_full_stream(client: TestClient, pid: str) -> None:
+    """无 Range → 200 全量，Accept-Ranges 恒声明（浏览器 seek 依赖它）。"""
+
+    r = client.get(f"/api/projects/{pid}/audio")
+    assert r.status_code == 200
+    assert r.headers["accept-ranges"] == "bytes"
+    assert r.headers["content-type"] == "audio/wav"
+    assert int(r.headers["content-length"]) > 1024 * 1024
+    assert r.content[:4] == b"RIFF" and r.content[8:12] == b"WAVE"
+
+
+def test_audio_range_requests(client: TestClient, pid: str) -> None:
+    """TC-033：Range → 206 + 正确 Content-Range；拖动进度条不断流。"""
+
+    audio_path = Path(str(client.app.state.vs.settings.projects_dir)) / pid / "audio_16k.wav"
+    disk = audio_path.read_bytes()
+    assert len(disk) == 53932110, f"黄金样本音频体积异常：{len(disk)}"
+
+    r0 = client.get(f"/api/projects/{pid}/audio", headers={"Range": "bytes=0-1023"})
+    assert r0.status_code == 206
+    assert len(r0.content) == 1024
+    cr = r0.headers["content-range"]
+    assert cr == f"bytes 0-1023/{len(disk)}"
+    size = int(cr.split("/")[1])
+    assert r0.headers["content-length"] == "1024"
+    assert r0.content[:4] == b"RIFF"
+    assert r0.content == disk[:1024], "Range 字节必须与磁盘文件逐字节一致"
+
+    # 中段 Range：与全量对应字节完全一致（拖动进度条不断流的前提）
+    mid = client.get(f"/api/projects/{pid}/audio", headers={"Range": "bytes=44-4043"})
+    assert mid.status_code == 206
+    assert mid.headers["content-range"] == f"bytes 44-4043/{size}"
+    assert len(mid.content) == 4000
+    assert mid.content == disk[44:4044]
+
+    # 开放式 Range：bytes=100- → 到文件末尾
+    tail_open = client.get(f"/api/projects/{pid}/audio", headers={"Range": f"bytes={size - 50}-"})
+    assert tail_open.status_code == 206
+    assert len(tail_open.content) == 50
+    assert tail_open.headers["content-range"] == f"bytes {size - 50}-{size - 1}/{size}"
+    assert tail_open.content == disk[-50:]
+
+    # 后缀 Range：bytes=-100 → 最后 100 字节
+    suffix = client.get(f"/api/projects/{pid}/audio", headers={"Range": "bytes=-100"})
+    assert suffix.status_code == 206
+    assert suffix.headers["content-range"] == f"bytes {size - 100}-{size - 1}/{size}"
+    assert len(suffix.content) == 100
+    assert suffix.content == disk[-100:], "后缀区间应等于文件尾部"
+    assert suffix.content.endswith(tail_open.content), "两种尾部写法结果必须一致"
+
+
+def test_audio_range_out_of_bounds_is_416(client: TestClient, pid: str) -> None:
+    """越界/畸形 Range → 416 + Content-Range: bytes */size（RFC 7233）。"""
+
+    size = int(client.get(f"/api/projects/{pid}/audio", headers={"Range": "bytes=0-0"})
+               .headers["content-range"].split("/")[1])
+
+    for rng in (f"bytes={size}-{size+10}", f"bytes={size+1}-", "bytes=100-50", "bytes=-", "bytes=abc"):
+        r = client.get(f"/api/projects/{pid}/audio", headers={"Range": rng})
+        assert r.status_code == 416, f"{rng} 应为 416，实得 {r.status_code}"
+        assert r.headers["content-range"] == f"bytes */{size}", rng
+
+
+def test_audio_missing_for_unknown_project(client: TestClient) -> None:
+    r = client.get("/api/projects/nope/audio")
+    assert r.status_code == 404
+    assert _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_peaks_clamped_and_cached(client: TestClient, pid: str, env: dict[str, Any]) -> None:
+    """TC-037：≤4000 点；下限 64；二次请求命中 peaks.json 缓存文件。"""
+
+    import time
+
+    cache = env["data_dir"] / "projects" / pid / "peaks.json"
+    if cache.exists():
+        cache.unlink()
+
+    t0 = time.monotonic()
+    d = _data(client.get(f"/api/projects/{pid}/peaks"))
+    first = time.monotonic() - t0
+    assert d["samples"] == 4000
+    assert len(d["peaks"]) == 4000
+    assert all(0.0 <= p <= 1.0 for p in d["peaks"])
+    assert d["duration_ms"] == 1685376
+    assert cache.exists(), "首次请求应写缓存文件"
+
+    t1 = time.monotonic()
+    d2 = _data(client.get(f"/api/projects/{pid}/peaks"))
+    second = time.monotonic() - t1
+    assert d2["peaks"] == d["peaks"]
+    assert second <= first + 0.2, f"二次请求应走缓存（{first:.3f}s → {second:.3f}s）"
+
+    # 裁剪到 [64, 4000]
+    assert _data(client.get(f"/api/projects/{pid}/peaks?samples=1"))["samples"] == 64
+    assert _data(client.get(f"/api/projects/{pid}/peaks?samples=10"))["samples"] == 64
+    assert _data(client.get(f"/api/projects/{pid}/peaks?samples=99999"))["samples"] == 4000
+    assert len(_data(client.get(f"/api/projects/{pid}/peaks?samples=128"))["peaks"]) == 128
+
+
+def test_segment_slice_fast_and_validated(client: TestClient, pid: str) -> None:
+    """TC-036：即时切片首次 <300ms 出声；区间非法 → 400 INVALID_REQUEST。"""
+
+    import time
+
+    t0 = time.monotonic()
+    r = client.get(f"/api/projects/{pid}/segment?start=60000&end=63000")
+    first = time.monotonic() - t0
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/wav"
+    assert r.content[:4] == b"RIFF"
+    # 3s @16k/mono/s16 ≈ 96KB（含 44 字节头）
+    assert 90_000 < len(r.content) < 110_000, f"切片长度异常：{len(r.content)}"
+    assert first < 0.5, f"TC-036：首次切片应 <300ms（含 HTTP 往返放宽到 500ms），实测 {first:.3f}s"
+
+    t1 = time.monotonic()
+    client.get(f"/api/projects/{pid}/segment?start=60000&end=63000")
+    assert time.monotonic() - t1 < 1.0
+
+    bad = client.get(f"/api/projects/{pid}/segment?start=5000&end=5000")
+    assert bad.status_code == 400
+    assert _err(bad)["error_code"] == "INVALID_REQUEST"
+    rev = client.get(f"/api/projects/{pid}/segment?start=9000&end=1000")
+    assert rev.status_code == 400
+    long = client.get(f"/api/projects/{pid}/segment?start=0&end=200000")
+    assert long.status_code == 400
+    assert "120" in _err(long)["message"]
+
+
+def test_segment_matches_transcript_timeline(client: TestClient, pid: str) -> None:
+    """TC-034 的后端侧：按第 N 句的 start/end 切片，长度与该句时长一致（±100ms）。"""
+
+    d = _data(client.get(f"/api/projects/{pid}/utterances?offset=200&limit=1"))
+    u = d["items"][0]
+    dur_ms = u["end_ms"] - u["start_ms"]
+    r = client.get(f"/api/projects/{pid}/segment", params={"start": u["start_ms"], "end": u["end_ms"]})
+    assert r.status_code == 200
+    pcm_bytes = len(r.content) - 44
+    got_ms = pcm_bytes / (16000 * 2) * 1000
+    assert abs(got_ms - dur_ms) < 120, f"切片时长 {got_ms:.0f}ms 与逐字稿 {dur_ms}ms 偏差过大"
+
+
+def test_events_endpoint_is_sse(client: TestClient, pid: str) -> None:
+    """TC-061/TC-063：SSE 端点 MIME 正确、首帧带 retry、Last-Event-ID 能补发缓冲事件。
+
+    做法：先往事件总线塞两条事件（第二条带 done=True），再以 Last-Event-ID: 0 打开流。
+    路由会先补发缓冲事件，遇到 done 后主动收尾关流 —— 这样断言是**确定性终止**的
+    （否则空流会一直挂着等新事件）。
+    """
+
+    from src.constants import Stage
+    from src.pipeline.events import make_event
+
+    st = client.app.state.vs
+    st.bus.clear(pid)
+    st.bus.publish(make_event(pid, "task-sse", Stage.SEGMENT, 0.5, {"note": "补发帧"}))
+    st.bus.publish(make_event(pid, "task-sse", Stage.CLEANUP, 1.0, {"done": True}))
+
+    with client.stream(
+        "GET", f"/api/projects/{pid}/events", headers={"Last-Event-ID": "0"}
+    ) as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        assert r.headers.get("cache-control") == "no-cache"
+        body = "".join(r.iter_text())
+
+    assert body.startswith("retry:"), f"首帧应为 retry 提示，实得 {body[:60]!r}"
+    assert "event: progress" in body
+    assert '"seq": 1' in body and '"seq": 2' in body, "两条缓冲事件都应被补发"
+    assert '"stage": 5' in body and '"stage": 8' in body
+    assert '"done": true' in body
+    assert body.rstrip().endswith(": stream-end"), "终态后应发收尾帧让前端关连接"
+    # 进度值必须落在该阶段的 STAGE_PROGRESS 区间内（TC-061 的口径一致性）
+    for line in body.splitlines():
+        if line.startswith("data: "):
+            payload = json.loads(line[6:])
+            assert 0.0 <= payload["progress"] <= 1.0
+            assert payload["stage_label"], "阶段中文名缺失"
+
+    # 只补发比 Last-Event-ID 更新的：给 1 → 只剩 seq=2
+    st.bus.clear(pid)
+    st.bus.publish(make_event(pid, "task-sse2", Stage.MATCH, 0.0, {}))
+    st.bus.publish(make_event(pid, "task-sse2", Stage.CLEANUP, 1.0, {"done": True}))
+    with client.stream(
+        "GET", f"/api/projects/{pid}/events", headers={"Last-Event-ID": "1"}
+    ) as r2:
+        body2 = "".join(r2.iter_text())
+    assert '"seq": 1' not in body2 and '"seq": 2' in body2, "Last-Event-ID 续传应跳过旧事件"
+
+    assert client.get("/api/projects/nope/events").status_code == 404
+
+
+# ================= P4/P5：说话人卡片与标注认名 =================
+
+# 本文件的用例是**有状态顺序**的（先认名 → 再改派 → 再合并 → 最后导出导入），
+# 因此用一个模块级字典在用例间传递 speaker_id，避免每个用例重复建档。
+STATE: dict[str, Any] = {}
+
+
+def _cards(client: TestClient, pid: str) -> dict[str, Any]:
+    return _data(client.get(f"/api/projects/{pid}/speakers"))
+
+
+def _card(client: TestClient, pid: str, raw: int) -> dict[str, Any]:
+    got = [c for c in _cards(client, pid)["cards"] if c["speaker_raw"] == raw]
+    assert got, f"卡片里没有 speaker_raw={raw}"
+    return got[0]
+
+
+def test_speaker_cards_are_three_state(client: TestClient, pid: str) -> None:
+    """TC-051/TC-042 后端侧：6 张卡片，空库时全部 new；代表片段 ≤3 且带试听标记。"""
+
+    d = _cards(client, pid)
+    assert d["project_id"] == pid
+    assert len(d["cards"]) == SPEAKER_GROUPS
+    assert d["pending_count"] == ENROLLABLE, "空库首跑：240 个可建库片段全部待标注"
+    assert d["match_states"]["new"] == ENROLLABLE
+    assert d["match_states"]["short_follow"] == SHORT_SEGS
+    assert d["match_states"]["auto"] == 0 and d["match_states"]["candidate"] == 0
+
+    per_raw = {c["speaker_raw"]: c for c in d["cards"]}
+    assert sorted(per_raw) == [1, 2, 3, 4, 5, 6], "speaker_raw 必须数值序"
+    # 黄金样本的分组规模（与 TC-019~TC-026 同源）
+    assert [(r, per_raw[r]["utterance_count"], per_raw[r]["enrollable_count"])
+            for r in sorted(per_raw)] == [
+        (1, 146, 105), (2, 46, 26), (3, 7, 7), (4, 115, 72), (5, 7, 6), (6, 31, 24),
+    ]
+
+    for c in d["cards"]:
+        assert c["match_state"] == "new", "空库时不该出现 auto/candidate"
+        assert c["speaker_id"] is None and c["name"] is None
+        assert c["candidates"] == [] and c["confidence"] is None
+        assert c["color"].startswith("#") and len(c["color"]) == 7
+        assert 0 < len(c["representatives"]) <= 3, "代表片段最多 3 条（T-043）"
+        assert c["duration_ms"] > 0 and c["first_ms"] < c["last_ms"]
+        for rep in c["representatives"]:
+            assert {"utterance_id", "start_ms", "end_ms", "duration_ms", "text",
+                    "has_segment"} <= set(rep)
+
+
+def test_resolve_rejects_bad_input(client: TestClient, pid: str) -> None:
+    """标注接口的入参关卡：缺 name / 缺 speaker_id / 未知编号 / 单句缺 uid → 400。"""
+
+    url = f"/api/projects/{pid}/speakers/1/resolve"
+    r = client.post(url, json={"action": "new"})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+    assert "name" in _err(r)["message"]
+
+    r = client.post(url, json={"action": "new", "name": "   "})
+    assert r.status_code == 400, "全空白姓名等同缺 name"
+
+    r = client.post(url, json={"action": "confirm"})
+    assert r.status_code == 400 and "speaker_id" in _err(r)["message"]
+
+    r = client.post(url, json={"action": "new", "name": "谁", "apply_all": False})
+    assert r.status_code == 400 and "utterance_id" in _err(r)["message"]
+
+    r = client.post(f"/api/projects/{pid}/speakers/99/resolve",
+                    json={"action": "new", "name": "谁"})
+    assert r.status_code == 400 and "99" in _err(r)["message"]
+
+    r = client.post(url, json={"action": "随便"})
+    assert r.status_code == 400, "action 白名单外的值必须被拒"
+
+    # 关卡必须真的挡住：一个人都没建出来
+    assert _data(client.get("/api/speakers"))["total"] == 0
+
+
+def test_resolve_new_enrolls_and_rejects_duplicate_name(client: TestClient, pid: str) -> None:
+    """T-045 + TC-056：建档 → center_version=1、样本 ≤12、整组 146 句同步；同名 409。"""
+
+    d = _data(client.post(f"/api/projects/{pid}/speakers/1/resolve",
+                          json={"action": "new", "name": "张三月会", "note": "月会主讲"}))
+    sid = d["speaker_id"]
+    STATE["zhang"] = sid
+    assert d["action"] == "new" and d["name"] == "张三月会"
+    assert d["applied"] == 146, "整组应用（TC-057：N 段同步更新）"
+    assert d["samples"] == 12, "建库样本封顶 12 段（防止声纹库线性膨胀）"
+
+    sp = _data(client.get(f"/api/speakers/{sid}"))
+    assert sp["center_version"] == 1 and sp["sample_count"] == 12
+    assert sp["total_dur_ms"] > 0 and sp["archived"] is False
+    assert sp["note"] == "月会主讲"
+    assert sp["first_seen_project"] == pid and sp["last_seen_project"] == pid
+    assert len(sp["samples"]) == 12
+    assert all(s["source"] == "user_created" for s in sp["samples"])
+
+    # 组内结论已落库
+    card = _card(client, pid, 1)
+    assert card["match_state"] == "auto" and card["speaker_id"] == sid
+    assert card["named_count"] == 146
+
+    # TC-056：同名活跃档案唯一
+    r = client.post(f"/api/projects/{pid}/speakers/4/resolve",
+                    json={"action": "new", "name": "张三月会"})
+    assert r.status_code == 409
+    e = _err(r)
+    assert e["error_code"] == "DUPLICATE_SPEAKER_NAME"
+    assert "张三月会" in e["message"] and "合并" in e["message"]
+    assert _data(client.get("/api/speakers"))["total"] == 1, "重复建档不得产生第二条"
+
+
+def test_confirm_writes_back_center_incrementally(client: TestClient, pid: str) -> None:
+    """TC-049：确认候选 → 增量平均写回，cos(old,new) ∈ [0.98,1.0]、版本 +1、模长 =1。"""
+
+    sid = str(STATE["zhang"])
+    old = repo_speakers.get_speaker(sid)
+    assert old is not None
+    old_center, old_ver, old_dur = old.center.copy(), old.center_version, old.total_dur_ms
+
+    d = _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
+                          json={"action": "confirm", "speaker_id": sid}))
+    assert d["action"] == "confirm" and d["speaker_id"] == sid and d["name"] == "张三月会"
+    assert d["applied"] == 7 and d["match_state"] == "auto"
+
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    new = repo_speakers.get_speaker(sid)
+    assert new is not None
+    assert new.center_version == old_ver + 1, "TC-049：center_version 必须 +1"
+    assert new.total_dur_ms > old_dur, "TC-049：total_dur_ms 应增加"
+    similarity = cos(old_center, new.center)
+    assert 0.98 <= similarity <= 1.0, f"增量写回不应大幅漂移，实得 cos={similarity:.4f}"
+    assert not bool((old_center == new.center).all()), "中心确实被更新了"
+    norm = float(np.linalg.norm(new.center))
+    assert abs(norm - 1.0) < 1e-6, f"中心必须是单位向量，实得模长 {norm}"
+
+    # raw3 组内 7 段全部转 auto，且短片段口径不变（raw3 无短片段）
+    card = _card(client, pid, 3)
+    assert card["match_state"] == "auto" and card["speaker_id"] == sid
+    assert card["named_count"] == 7
+    STATE["confirm_dur"] = new.total_dur_ms
+
+
+def test_resolve_unassign_revokes_samples(client: TestClient, pid: str) -> None:
+    """TC-050 误判保护：撤销认名 → 组回到 new，误入库样本 revoked，中心重算恢复。"""
+
+    sid = str(STATE["zhang"])
+    before = repo_speakers.get_speaker(sid)
+    assert before is not None
+    polluted = before.center.copy()
+    assert before.sample_count == 19, "confirm 后应为 12（建档）+7（raw3 误入）"
+
+    d = _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
+                          json={"action": "unassign"}))
+    assert d["action"] == "unassign" and d["speaker_raw"] == 3
+    assert d["revoked_samples"] == 7, "误判样本必须被剔除（revoked=1），不是删除"
+
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    after = repo_speakers.get_speaker(sid)
+    assert after is not None
+    assert after.sample_count == 12, "重算只统计 revoked=0"
+    assert after.center_version == before.center_version + 1
+    # 中心从「被污染」状态重算回来：与污染态不同，但仍高度接近（同一个人的声纹）
+    assert not bool((after.center == polluted).all()), "中心必须被重算"
+    assert cos(polluted, after.center) > 0.85, "重算后仍是同一个人的中心，不该跳到别处"
+    assert abs(float(np.linalg.norm(after.center)) - 1.0) < 1e-6
+    # 被 revoke 的样本仍可审计（include_revoked=True 才看得到）
+    assert len(repo_speakers.list_samples(sid, include_revoked=True)) == 19
+
+    card = _card(client, pid, 3)
+    assert card["match_state"] == "new" and card["speaker_id"] is None
+    assert card["named_count"] == 0
+    states = _cards(client, pid)["match_states"]
+    # bulk_update 覆盖整组（含短片段）：raw1 全部 146 句转 auto 后，
+    # new = 240 - 105(raw1 可建库) = 135；raw3 撤销回来仍是这 135（confirm 前后对称）
+    assert states["auto"] == 146 and states["new"] == 135
+    assert _cards(client, pid)["pending_count"] == 135
+
+
+def test_second_speaker_and_single_utterance_reassign(client: TestClient, pid: str) -> None:
+    """TC-057：建第二个人 + 单句改派 → manual/corrected，原主样本 revoked 且中心重算。"""
+
+    d = _data(client.post(f"/api/projects/{pid}/speakers/2/resolve",
+                          json={"action": "new", "name": "李四", "color": "#10B981"}))
+    li = d["speaker_id"]
+    STATE["li"] = li
+    assert d["applied"] == 46 and d["samples"] == 12
+    sp = _data(client.get(f"/api/speakers/{li}"))
+    assert sp["color"] == "#10B981", "建档时可指定配色（跨工程一致）"
+
+    zhang = str(STATE["zhang"])
+    zsp = _data(client.get(f"/api/speakers/{zhang}"))
+    victim = zsp["samples"][0]["utterance_id"]  # 这条曾被自动入库为张三的样本
+    zver = zsp["center_version"]
+
+    u = _data(client.patch(f"/api/projects/{pid}/utterances/{victim}",
+                           json={"speaker_id": li}))
+    assert u["id"] == victim and u["speaker_id"] == li
+    assert u["match_state"] == "manual" and u["corrected"] is True
+
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    zrow = repo_speakers.get_speaker(zhang)
+    assert zrow is not None
+    assert zrow.sample_count == 11, "被改走的句子对应的样本必须 revoked"
+    assert zrow.center_version == zver + 1, "剔除后整体重算中心（不做逆向减法）"
+    assert repo_speakers.revoke_by_utterance(victim) == 0, "同一条不会重复 revoke"
+
+    # 关卡：未知 uid / 空 body / 归档人员
+    r = client.patch(f"/api/projects/{pid}/utterances/nope", json={"speaker_id": li})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+    r = client.patch(f"/api/projects/{pid}/utterances/{victim}", json={})
+    assert r.status_code == 400 and "字段" in _err(r)["message"]
+    r = client.patch(f"/api/projects/{pid}/utterances/{victim}", json={"speaker_id": "gone"})
+    assert r.status_code == 404 and _err(r)["error_code"] == "SPEAKER_NOT_FOUND"
+
+    # 只改文字：不动 match_state（校对场景）
+    u2 = _data(client.patch(f"/api/projects/{pid}/utterances/{victim}",
+                            json={"text": "  改过的文字  "}))
+    assert u2["text"] == "改过的文字"
+    assert u2["match_state"] == "manual"
+
+
+def test_rebuild_speaker_center(client: TestClient, pid: str) -> None:
+    """DR3 漂移修复：从有效样本全量重算，cos(old,new) ≈ 1 且 center_version +1。"""
+
+    zhang = str(STATE["zhang"])
+    before = repo_speakers.get_speaker(zhang)
+    assert before is not None
+    d = _data(client.post(f"/api/speakers/{zhang}/rebuild"))
+    assert d["speaker_id"] == zhang and d["samples"] == 11
+    assert d["center_version"] == before.center_version + 1
+    assert d["cos_old_new"] >= 0.999, "连续两次重算结果应当一致"
+
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    after = repo_speakers.get_speaker(zhang)
+    assert after is not None
+    assert cos(before.center, after.center) >= 0.999
+    assert abs(float(np.linalg.norm(after.center)) - 1.0) < 1e-6
+
+    r = client.post("/api/speakers/nope/rebuild")
+    assert r.status_code == 404 and _err(r)["error_code"] == "SPEAKER_NOT_FOUND"
+
+
+def test_merge_speakers_moves_samples_and_reassigns(client: TestClient, pid: str) -> None:
+    """TC-058 人员合并（R9）：样本迁移 → 整体重算中心 → 全局重指向 → 被并方归档。"""
+
+    zhang, li = str(STATE["zhang"]), str(STATE["li"])
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    expect_moved = repo_speakers.sample_count(li)
+    expect_utts = repo_utterances.count_by_project(pid, speaker_id=li)
+    li_center = rebuild_centroid(repo_speakers.list_samples(li))
+    zhang_samples_before = repo_speakers.list_samples(zhang)
+    li_samples_before = repo_speakers.list_samples(li)
+
+    r = client.post("/api/speakers/merge", json={"source_id": li, "target_id": zhang})
+    assert r.status_code == 200, r.text
+    d = _data(r)
+    assert d["source_id"] == li and d["target_id"] == zhang
+    assert d["moved_samples"] == expect_moved > 0
+    assert d["reassigned_utterances"] == expect_utts
+    assert d["target"]["archived"] is False
+
+    db.close_thread_connection()
+    db.init_db(client.app.state.vs.settings.db_path)
+    # 被并方：归档但保留历史关联（软删除，F6）
+    src = repo_speakers.get_speaker(li)
+    assert src is not None and src.archived is True
+    assert repo_speakers.list_samples(li) == [], "样本已全部迁走"
+    assert repo_utterances.count_by_project(pid, speaker_id=li) == 0
+
+    # 目标方：合并后的中心 ≈ 直接用全样本算的结果（TC-058 的 cos ≥ 0.999）
+    dst = repo_speakers.get_speaker(zhang)
+    assert dst is not None
+    all_samples = zhang_samples_before + li_samples_before
+    assert len(all_samples) == dst.sample_count
+    assert cos(dst.center, rebuild_centroid(all_samples)) >= 0.999
+    assert abs(float(np.linalg.norm(dst.center)) - 1.0) < 1e-6
+    # 李四的中心也应被吸收进来（同人合并 → 中心不该跳远）
+    assert cos(dst.center, li_center) > 0.5
+
+    # 关卡：自并自 / 不存在的人
+    r = client.post("/api/speakers/merge", json={"source_id": zhang, "target_id": zhang})
+    assert r.status_code == 400 and "自己" in _err(r)["message"]
+    r = client.post("/api/speakers/merge", json={"source_id": zhang, "target_id": "gone"})
+    assert r.status_code == 404
+
+
+def test_patch_speaker_and_archive_listing(client: TestClient, pid: str) -> None:
+    """T-049 + TC-056：改名/备注/配色；归档后默认列表不显示，include_archived 可见。"""
+
+    zhang, li = str(STATE["zhang"]), str(STATE["li"])
+    d = _data(client.patch(f"/api/speakers/{zhang}",
+                           json={"name": "张三", "note": "总经理", "color": "#F59E0B"}))
+    assert d["name"] == "张三" and d["note"] == "总经理" and d["color"] == "#F59E0B"
+    assert d["id"] == zhang
+
+    # 同名唯一约束只覆盖「活跃」档案（《01》§6.5）：李四已在合并时归档，
+    # 其名字可以被复用；对活跃档案的 409 已在 resolve-new 用例中验证
+    d2 = _data(client.patch(f"/api/speakers/{zhang}", json={"name": "李四"}))
+    assert d2["name"] == "李四", "归档档案的名字允许被复用"
+    _data(client.patch(f"/api/speakers/{zhang}", json={"name": "张三"}))
+    r = client.patch(f"/api/speakers/{zhang}", json={"name": "  "})
+    assert r.status_code == 400 and "姓名" in _err(r)["message"]
+    r = client.patch("/api/speakers/nope", json={"name": "谁"})
+    assert r.status_code == 404
+
+    # 归档（李四已在合并时归档，这里验证 DELETE 幂等 + 列表口径）
+    d = _data(client.delete(f"/api/speakers/{li}"))
+    assert d["archived"] == li
+    active = _data(client.get("/api/speakers"))
+    assert active["total"] == 1 and active["items"][0]["id"] == zhang
+    assert all(not i["archived"] for i in active["items"])
+    everything = _data(client.get("/api/speakers?include_archived=true"))
+    assert everything["total"] == 2
+    assert {i["name"] for i in everything["items"]} == {"张三", "李四"}
+    r = client.get("/api/speakers/nope")
+    assert r.status_code == 404
+
+
+def test_sample_audio_is_playable_wav(client: TestClient, pid: str) -> None:
+    """T-044 试听对比：样本音频从来源工程即时切片，返回合法 wav。"""
+
+    zhang = str(STATE["zhang"])
+    sp = _data(client.get(f"/api/speakers/{zhang}"))
+    assert sp["samples"], "建档后必须有样本"
+    sample = sp["samples"][0]
+    r = client.get(f"/api/speakers/{zhang}/samples/{sample['id']}/audio")
+    assert r.status_code == 200, r.text[:200]
+    assert r.headers["content-type"].startswith("audio/wav")
+    assert r.content[:4] == b"RIFF" and r.content[8:12] == b"WAVE"
+    # 时长与样本登记时长一致（±150ms，ffmpeg 切片按帧对齐）
+    pcm = len(r.content) - 44
+    got_ms = pcm / (16000 * 2) * 1000
+    assert abs(got_ms - sample["duration_ms"]) < 150, f"{got_ms:.0f} vs {sample['duration_ms']}"
+
+    r = client.get(f"/api/speakers/{zhang}/samples/nope/audio")
+    assert r.status_code == 404
+
+
+def test_merge_hints_not_false_positive(client: TestClient, pid: str) -> None:
+    """TC-059 / TC-046：黄金样本 6 个中心两两 cos ≈0.659 < 0.85 → 合并提示数为 0。"""
+
+    d = _data(client.get(f"/api/projects/{pid}/merge-hints"))
+    assert d["project_id"] == pid and d["count"] == 0 and d["hints"] == []
+    r = client.get("/api/projects/nope/merge-hints")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_project_status_transitions_to_finalized(client: TestClient, pid: str) -> None:
+    """TC-060：标注完（无 candidate/new）→ finalized；改标注后可回到待复核。"""
+
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
+    # 先把早前用例里被撤销的 raw3 认回张三，再处理剩下三组
+    _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
+                      json={"action": "confirm", "speaker_id": str(STATE["zhang"])}))
+    for raw, name in ((4, "王五"), (5, "赵六"), (6, "钱七")):
+        d = _data(client.post(f"/api/projects/{pid}/speakers/{raw}/resolve",
+                              json={"action": "new", "name": name}))
+        assert d["applied"] > 0 and d["samples"] > 0
+        STATE[name] = d["speaker_id"]
+
+    cards = _cards(client, pid)
+    assert cards["pending_count"] == 0, f"仍有待标注：{cards['match_states']}"
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "finalized"
+    assert _data(client.get("/api/projects?status=finalized"))["total"] == 1
+    assert len(_data(client.get("/api/speakers"))["items"]) == 4
+
+    # 撤销一组 → 回到待复核（状态可来回流转，不是单向门）
+    _data(client.post(f"/api/projects/{pid}/speakers/6/resolve", json={"action": "unassign"}))
+    assert _cards(client, pid)["pending_count"] > 0
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
+    # 再认回来 → 重新 finalized
+    _data(client.post(f"/api/projects/{pid}/speakers/6/resolve",
+                      json={"action": "confirm", "speaker_id": str(STATE["钱七"])}))
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "finalized"
+
+
+# ================= P5：任务进度 / 重试 / 取消 =================
+
+def test_progress_snapshot_shape(client: TestClient, pid: str) -> None:
+    """TC-063：进度快照 = 工程状态 + 最近任务 + 最后事件 + 队列长度（重连首屏）。"""
+
+    snap = _data(client.get(f"/api/projects/{pid}/progress"))
+    assert snap["project_id"] == pid
+    assert snap["project_status"] == "finalized"
+    assert {"task", "last_event", "queue_size"} <= set(snap)
+    assert snap["queue_size"] == 0
+    task = snap["task"]
+    assert task is not None and task["status"] == "succeeded"
+    assert {"id", "stage", "stage_label", "progress", "status", "error_code",
+            "error", "poll_count", "started_at"} <= set(task)
+
+    r = client.get("/api/projects/nope/progress")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_retry_reuses_archive_and_never_repays(client: TestClient, pid: str) -> None:
+    """TC-064 省钱规则：stage_3.json + asr_raw.json 都在 → 重试直接从阶段④开始。
+
+    用打桩替换 orchestrator._execute：worker 会立刻消费重试任务，
+    桩保证绝不真跑流水线（真跑会重算 match，污染后续用例的既定状态）。
+    """
+
+    st = client.app.state.vs
+    task = _data(client.get(f"/api/projects/{pid}/progress"))["task"]
+    assert task is not None
+
+    executed: list[str] = []
+    orig = st.orchestrator._execute
+
+    async def stub(task_id: str) -> None:
+        executed.append(task_id)
+
+    st.orchestrator._execute = stub  # type: ignore[method-assign]
+    try:
+        d = _data(client.post(f"/api/tasks/{task['id']}/retry"))
+        assert d["old_task_id"] == task["id"]
+        assert d["project_id"] == pid
+        assert d["task_id"] and d["task_id"] != task["id"]
+        assert d["stage"] == 4, "云端结果已归档 → 跳过 ①②③（P-2：绝不重复付费）"
+        # worker 在 portal 线程的事件循环里消费打桩任务；稍等即可确认被桩吃掉
+        deadline = time.time() + 3.0
+        while not executed and time.time() < deadline:
+            time.sleep(0.05)
+        assert executed == [d["task_id"]], "重试任务必须被桩消费，而非真跑流水线"
+    finally:
+        st.orchestrator._execute = orig  # type: ignore[method-assign]
+
+    r = client.post("/api/tasks/nope/retry")
+    assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
+
+
+def test_cancel_task_marks_cancelled(client: TestClient, pid: str) -> None:
+    """T-064：取消运行中任务 → cancelled；未知任务 → 404。"""
+
+    st = client.app.state.vs
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    row = repo_projects.create_task(tid=new_id(), project_id=pid, stage=5)
+
+    d = _data(client.post(f"/api/tasks/{row.id}/cancel"))
+    assert d["task_id"] == row.id and d["cancelled"] is True
+
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    after = repo_projects.get_task(row.id)
+    assert after is not None and after.status == "cancelled"
+
+    r = client.post("/api/tasks/nope/cancel")
+    assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
+
+
+# ================= P5：设置 / 成本审计 =================
+
+def test_settings_get_masks_credentials(client: TestClient) -> None:
+    """H6/T-066：GET 只回打码摘要，明文绝不出现在响应里。"""
+
+    d = _data(client.get("/api/settings"))
+    assert set(d["tunable_keys"]) == set(TUNABLE_KEYS)
+    assert d["tunable"]["threshold_high"] == pytest.approx(0.80)
+    assert d["tunable"]["threshold_low"] == pytest.approx(0.62)
+    cfg = d["config"]
+    assert cfg["speech_api_key"] == "1111***" and cfg["tos_ak"] == "AKLT***"
+    assert cfg["tos_sk"] == "已配置"
+    body_text = json.dumps(d, ensure_ascii=False)
+    assert FAKE_KEY not in body_text and FAKE_AK not in body_text and FAKE_SK not in body_text
+
+
+def test_settings_put_validates_and_persists(client: TestClient) -> None:
+    """H5/T-066：改阈值 → 校验+落 settings 表+立即生效；非法值拒绝且不落库。"""
+
+    st = client.app.state.vs
+    d = _data(client.put("/api/settings", json={"values": {"threshold_high": 0.85}}))
+    assert d["validated"]["threshold_high"] == pytest.approx(0.85)
+    assert d["tunable"]["threshold_high"] == pytest.approx(0.85)
+    assert d["overrides"]["threshold_high"] == "0.85"
+    assert st.settings.threshold_high == pytest.approx(0.85), "reload_settings 应即时生效"
+
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    row = db.query_one("SELECT value FROM settings WHERE key='threshold_high'")
+    assert row is not None and float(row["value"]) == pytest.approx(0.85)
+
+    # 语义冲突：high < low → 400，且不落库（原值保留）
+    r = client.put("/api/settings", json={"values": {"threshold_high": 0.5}})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+    assert "未保存" in _err(r)["message"]
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    row = db.query_one("SELECT value FROM settings WHERE key='threshold_high'")
+    assert row is not None and float(row["value"]) == pytest.approx(0.85)
+
+    # 白名单外的键（含凭据键）→ 400 + detail.rejected（H5：阈值只此一处可改）
+    r = client.put("/api/settings", json={"values": {"speech_api_key": "x"}})
+    assert r.status_code == 400
+    assert _err(r)["detail"]["rejected"] == ["speech_api_key"]
+    assert st.settings.speech_api_key == FAKE_KEY, "凭据绝不可经 settings 接口改写"
+
+    # 一个可更新键都没有 → 400
+    r = client.put("/api/settings", json={"nope": 1})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+
+    # Pydantic 契约破坏 → 同样走 400 INVALID_REQUEST（H8：不允许裸 422）
+    r = client.put("/api/settings", json={"values": "不是字典"})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+    assert _err(r)["detail"]["invalid_fields"]
+
+    # 恢复默认，避免影响后续用例
+    d = _data(client.put("/api/settings", json={"values": {"threshold_high": 0.8}}))
+    assert d["tunable"]["threshold_high"] == pytest.approx(0.80)
+
+
+def test_costs_summary_counts_reuse_not_payment(client: TestClient) -> None:
+    """成本审计：黄金工程 no-cloud 构建 → 付费 0 次、归档复用 ≥1 次。"""
+
+    d = _data(client.get("/api/settings/costs"))
+    assert d["total_cost_yuan"] == 0.0
+    assert d["paid_calls"] == 0
+    assert d["reused_archive_calls"] >= 1
+    assert isinstance(d["recent"], list)
+
+
+# ================= P5：导出 / 导入（放最后：会新建工程）=================
+
+def test_export_then_import_roundtrip(client: TestClient, pid: str) -> None:
+    """T-055/TC-065：导出 .vsproj → 导入还原 352 句 + 4 个按 name 命中的声纹档案。"""
+
+    golden_proj = _data(client.get(f"/api/projects/{pid}"))
+    r = client.post(f"/api/projects/{pid}/export")
+    assert r.status_code == 200, r.text[:300]
+    assert r.headers["content-type"] == "application/zip"
+    assert ".vsproj" in r.headers.get("content-disposition", "")
+    blob = r.content
+
+    zf = zipfile.ZipFile(io.BytesIO(blob))
+    names = set(zf.namelist())
+    assert {"manifest.json", "meta.json", "utterances.jsonl",
+            "speakers.jsonl", "audio_16k.wav", "asr_raw.json"} <= names
+    manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["kind"] == "voicescribe-project"
+    assert manifest["utterance_count"] == UTTERANCES
+    assert manifest["speaker_count"] == 4
+    speakers = [json.loads(x) for x in
+                zf.read("speakers.jsonl").decode("utf-8").splitlines() if x.strip()]
+    assert {s["name"] for s in speakers} == {"张三", "王五", "赵六", "钱七"}
+    assert all(s["center_b64"] for s in speakers)
+
+    # 导入：全新工程 id，逐字稿全量还原，声纹按 name 命中现有档案（不重复建档）
+    r2 = client.post("/api/projects/import",
+                     files={"file": ("月会导出.vsproj", blob, "application/zip")})
+    d = _data(r2)
+    proj = d["project"]
+    assert proj["id"] != pid
+    assert proj["name"] == golden_proj["name"]
+    assert proj["status"] == "completed_named"
+    assert proj["stats"]["utterance_count"] == UTTERANCES
+    assert proj["duration_ms"] == golden_proj["duration_ms"], "导入后应重新 probe 音频时长"
+    assert d["imported_speakers"] == 4, "4 个档案全部按 name 命中现有活跃档案"
+    assert _data(client.get("/api/speakers"))["total"] == 4, "导入不得重复建档"
+
+    # 关卡：坏包 / 空文件 → 400 AUDIO_UNSUPPORTED
+    r3 = client.post("/api/projects/import",
+                     files={"file": ("bad.vsproj", b"not a zip", "application/zip")})
+    assert r3.status_code == 400 and _err(r3)["error_code"] == "AUDIO_UNSUPPORTED"
+    r4 = client.post("/api/projects/import",
+                     files={"file": ("empty.vsproj", b"", "application/zip")})
+    assert r4.status_code == 400 and _err(r4)["error_code"] == "AUDIO_UNSUPPORTED"
+
+    # 清理：硬删导入工程，模块内工程计数还原
+    _data(client.delete(f"/api/projects/{proj['id']}"))
+    assert _data(client.get("/api/projects"))["total"] == 1
