@@ -750,6 +750,7 @@ def transcribe_progress(elapsed_sec: float, audio_sec: float) -> tuple[float, fl
 | POST | `/api/projects` | 上传音频/视频建工程（multipart）→ 自动入队 | P2 |
 | GET | `/api/projects` | 工程列表（含状态、时长、说话人数、待确认数） | P2 |
 | GET | `/api/projects/{id}` | 工程详情（meta + stats + speaker 汇总） | P2 |
+| PATCH | `/api/projects/{id}` | 工程改名（只允许改 name） | P2 |
 | DELETE | `/api/projects/{id}` | 删除工程（软删/物理删可选） | P2 |
 | GET | `/api/projects/{id}/utterances` | 分页（`?offset&limit&speaker_id&match_state&q`） | P2 |
 | GET | `/api/projects/{id}/transcript` | 整份逐字稿（前端虚拟滚动一次拉取） | P2 |
@@ -778,7 +779,7 @@ def transcribe_progress(elapsed_sec: float, audio_sec: float) -> tuple[float, fl
 | POST | `/api/projects/{id}/export` | 导出 `.vsproj` | P6 |
 | POST | `/api/projects/import` | 导入 `.vsproj` | P6 |
 
-**共 31 条路径 / 32 个方法端点**（`/api/settings` 同时提供 GET 与 PUT）。全部同进程同端口，静态前端由 FastAPI `StaticFiles` 托管（《01》§2.6）。
+**共 27 条路径 / 33 个方法端点**（多条路径同时提供多个方法，如 `/api/settings` GET+PUT、`/api/projects/{id}` GET+PATCH+DELETE）。实现后核对 live OpenAPI（`GET /api/openapi.json`）：27 paths / 33 methods，与代码一致。全部同进程同端口，静态前端由 FastAPI `StaticFiles` 托管（《01》§2.6）。
 
 ### 3.11 CLI（开发与验收的主要入口）
 

@@ -1,84 +1,118 @@
-# VoiceScribe · 录音转写与说话人识别系统
+# VoiceScribe · 录音转写与说话人识别工作台
 
-> 个人工具（后期不排除商业化）。上传录音/视频 → 云端转写出逐字稿 → 自动分离说话人 →
-> 本地声纹库认名建档 → 浏览器中逐字稿与音频双向跟随播放。
+> 上传录音/视频 → 云端转写逐字稿（火山豆包录音文件识别 2.0）→ 本地声纹分离与认名
+> （sherpa-onnx + CAM++，Mac CPU 本地推理）→ 浏览器里逐字稿与音频双向跟随播放。
+> 单进程、单端口（8787）、SQLite 存储，`./start.sh` 起、`./stop.sh` 停，不留任何后台服务。
 
-## 项目根目录
+## 快速开始
 
-所有内容统一放在此文件夹下：
+```bash
+cd VoiceScribe
 
+# 1. 首次使用：配置凭据（.env 已 gitignore，绝不入库）
+cp .env.example .env
+#    编辑 .env，填入 4 项：VS_SPEECH_API_KEY / VS_TOS_AK / VS_TOS_SK / VS_TOS_BUCKET
+
+# 2. 环境自检（ffmpeg / 模型 / 凭据 / 依赖，缺哪项报哪项）
+uv run python -m src.cli selftest
+
+# 3. 启动（后台运行，写 PID 文件，健康探测通过后打印地址）
+./start.sh
+#    浏览器打开 → http://127.0.0.1:8787
+
+# 4. 停止 / 查看状态
+./stop.sh
+./status.sh
 ```
-/Users/juewei/Documents/ClaudeCode/MakePPT/VoiceScribe
+
+依赖：macOS（Apple Silicon 验证）+ [uv](https://docs.astral.sh/uv/) + ffmpeg（`brew install uv ffmpeg`）。
+Python 3.12 与全部依赖由 `uv sync` 自动管理；声纹模型（CAM++ ONNX，28MB）已内置在 `data/models/`，无需下载。
+
+## 使用流程
+
+1. **上传**：首页拖入音频/视频（mp3/m4a/wav/mp4/mov 等；视频自动分离音轨）。支持中文文件名与空格。
+2. **等待处理**：8 阶段流水线实时进度（SSE）——解析 → TOS 中转上传 → 云端转写（付费）→ 入库 →
+   切片 → 本地声纹提取 → 认名比对 → 清理云端副本。20 分钟录音约 3~4 分钟、约 ¥0.26。
+3. **标注**：工程页显示说话人卡片（自动认名 / 候选待确认 / 新说话人 三态，候选附百分比）。
+   试听代表片段 → 确认候选、新建人员（建档进全局声纹库）或单句改派。
+4. **跟随播放**：逐字稿按时间线排列，点任意一句音频跳过去；播放时高亮跟随；可按说话人筛选。
+5. **声纹库**：全局共用（`speakers.html`）。下次任何新录音里出现同一个人 → 自动认名或给出候选百分比。
+   支持重命名/备注/颜色、合并（同人两份档案）、重算中心、归档（软删除）。
+
+## 数据安全与隐私
+
+- **本地优先**：音频、逐字稿、声纹库、DB 全部在 `data/`（已 gitignore）。声纹提取纯本地 CPU，不出网。
+- **云端只有转写**：录音经 TOS 私有桶中转（预签名 URL，1 小时过期），转写完成**立即删除云端副本并确认 404**；
+  TOS 桶另配 1 天生命周期规则兜底。设置页可手动重试清理（`POST /api/settings/tos-cleanup`）。
+- **凭据**：只存 `.env`（0600 权限）；日志与 API 全程脱敏（`1111***` / `AKLT***`），预签名 URL 打码后才进日志。
+- **备份**：拷走 `data/` + `.env` 即完整备份（含声纹库）。工程也可在页面导出 `.vsproj` 单文件。
+
+## 费用
+
+- 云端转写：豆包录音文件识别 2.0，约 **¥0.0133/分钟**（20 分钟会议 ≈ ¥0.27）。声纹部分零费用（本地）。
+- 断点续跑/重跑 ④~⑧ 阶段**不重复付费**（云端结果已归档在工程目录 `asr_raw.json`，自动复用）。
+- 审计：`uv run python -m src.cli costs` 或设置页「费用」卡片，逐笔记录每次云端调用。
+
+## 常用命令
+
+```bash
+./start.sh                          # 启动（幂等：已在跑则提示）
+./stop.sh                           # 停止（优雅退出+端口兜底清理）
+./status.sh                         # 状态：PID/端口/健康/队列/最近日志
+
+uv run python -m src.cli selftest   # 环境自检
+uv run python -m src.cli run <音频>  # 命令行直跑一个文件（等效网页上传）
+uv run python -m src.cli replay <pid>   # 从归档重跑 ④~⑧（零付费）
+uv run python -m src.cli resume <pid>   # 断点续跑
+uv run python -m src.cli costs          # 付费审计
+
+uv run pytest tests -q              # 全量测试（143 条，离线，~25s）
+uv run ruff check src tests scripts # 静态检查
+uv run mypy src                     # 类型检查（strict）
 ```
+
+## Docker 运行（可选）
+
+```bash
+# 前置：Docker Desktop 已启动；.env 已配置；data/models/ 里有 ONNX 模型（随项目自带）
+docker compose up -d        # 构建并启动（单容器，只绑 127.0.0.1:8787）
+docker compose logs -f      # 看日志
+docker compose down         # 停止（数据保留在 ./data 卷）
+```
+
+容器与本地运行共享同一个 `./data` 卷（SQLite + 工程 + 声纹库），二者不要同时跑。
+注意：容器内 ffmpeg 已内置；CAM++ 模型通过卷挂载进容器，无需联网下载。
+
+## 排障
+
+| 症状 | 处理 |
+|---|---|
+| `./start.sh` 报端口占用 | `./status.sh` 看占用者；`./stop.sh` 兜底清理；或改 `.env` 的 `VS_PORT` |
+| 自检报缺凭据 | 按提示补 `.env` 对应键（只报键名，不回显已有值） |
+| 云端转写失败 | 工程页点「重试」：从失败阶段续跑，已有归档不重复付费 |
+| 认名结果不对 | 单句改派 / 撤销认名 / 合并档案 / 设置页调阈值（threshold_high/low） |
+| 日志在哪 | `logs/voicescribe.log`（滚动）；`tail -f` 实时看 |
+| 数据库损坏 | 停服后用 `sqlite3 data/voicescribe.db "PRAGMA integrity_check"` 检查 |
 
 ## 目录结构
 
-| 路径 | 用途 |
-|---|---|
-| `docs/` | 设计与计划文档（三份确认件） |
-| `research/` | 调研资料：官方文档快照 16 份 + 各阶段验证脚本（`v4/` 声纹校准、`e2e_verify.py` 端到端） |
-| `samples/` | 测试样本说明（真实样本在桌面 `voice case`） |
-| `src/` | 源代码（开发阶段填充） |
-| `data/` | 运行数据（**已 gitignore**）：SQLite 库、工程文件、声纹库、CAM++ ONNX 模型、e2e 样本与试听切片 |
+```
+VoiceScribe/
+├── src/            # 后端：api（路由）/ pipeline（8 阶段）/ voice（声纹）/ cloud（火山）/ storage
+├── web/            # 前端：纯 HTML/CSS/JS，无构建步骤，FastAPI 静态托管
+├── tests/          # 143 条测试（离线为主；付费用例打 cloud 标记）
+├── scripts/        # p4_perf.py 性能对标 / recalibrate.py 阈值复校 / check_no_secrets.py
+├── docs/           # 00 凭据验证 / 01 架构设计 / 02 全局计划 / 03 MVP 详细计划
+├── data/           # 运行数据（gitignore）：DB / 工程 / 声纹库 / 模型
+├── start.sh stop.sh status.sh
+├── Dockerfile docker-compose.yml .dockerignore
+└── .env            # 凭据（gitignore；模板见 .env.example）
+```
 
-## 文档清单
+## 技术要点
 
-| 文档 | 状态 |
-|---|---|
-| [00-凭据与云服务验证报告](docs/00-凭据与云服务验证报告.md) | ✅ **V1–V8 全部实测通过**，无遗留阻塞项 |
-| [01-系统架构设计方案](docs/01-系统架构设计方案.md) | ✅ **v1.1 已确认**：C1–C9 全部拍板、V8 修订项已并入、依赖锁定 sherpa-onnx 1.13.7（无 PyTorch） |
-| [02-全局开发计划](docs/02-全局开发计划.md) | ✅ 已产出：P0–P6 七阶段、M0–M6 里程碑、7 条质量门禁、付费预算 ≤5 元 —— **⏳ 待你确认** |
-| [03-MVP详细开发计划](docs/03-MVP详细开发计划.md) | ✅ 已产出：69 个源文件、8 张表 DDL、接口签名、T-001~T-058 任务（≈86h）、66 条测试用例 —— **⏳ 待你确认** |
-
-## 当前进度（2026-09-08）
-
-**✅ 验证与规划阶段已关闭。三份文档全部产出，等你确认 02 与 03 后即进入 P0 编码。**
-
-当前停在文档阶段，**未写任何业务代码**（你的硬要求：02/03 经确认后才开工）。确认方式见《03》§7.5。
-
-| 验证项 | 实测结果 |
-|---|---|
-| V1 语音 API Key 鉴权 | ✅ submit 返回 20000000 |
-| V2 TOS 上传 + 预签名 URL | ✅ 桶 `voicescribe-transit-<random-suffix>`，51MB 上传 14.1s |
-| V3/V5 端到端 + 多人分离 | ✅ 28min 会议检出 **6 说话人**，352 句 / 8201 词，总耗时 4.6min，成本 0.40 元 |
-| V4 本地声纹可行性 + 阈值校准 | ✅ sherpa-onnx + CAM++，**认名准确率 91.8%**，RTF 0.0058 |
-
-**验证阶段得出的两项关键技术修正（详见 00 报告 §V8，已并入《01》v1.1）：**
-
-1. 声纹阈值上调：`T_high` 0.62→**0.80**、`T_low` 0.42→**0.62**（原值误认率偏高）
-2. 声纹库设计：由「多条样本取 max」改为「**时长加权中心 + 增量平均**」（留一法准确率 89.2%→91.3%）
-
-## 测试样本（桌面 `voice case`）
-
-| 文件 | 时长 | 特征 | 用途 |
-|---|---|---|---|
-| 9月月会张总发言 2026-09-08 15_33 记录.mp3 | 19.6 min | 单人 / 16kHz / mono | 基线转写验证 (V3) |
-| 熔炉二期班9月月会.mp3 | 28.1 min | 多人 / 32kHz / stereo | 说话人分离验证 (V5) |
-
-## 核心技术决策（详见 docs/01）
-
-- **转写**：火山引擎 豆包录音文件识别 2.0（`volc.seedasr.auc`），`ssd_version=300`（声纹匹配，多人会议场景）
-- **中转**：云端 ASR 只接受公网 URL → 火山 TOS 预签名 URL，转写完成即删除云端副本
-- **声纹**：阿里 3D-Speaker CAM++（Apache 2.0，ONNX，**192 维**），经 **sherpa-onnx**（macOS ARM 原生 wheel，**无需 PyTorch**）在 Mac CPU 本地推理；RTF≈0.0058，CN-Celeb EER 4.32%；本地声纹库跨工程全局共用
-- **架构**：单进程 + 单端口（8787）+ SQLite，不引入 Redis/Celery/向量库，可快速启停、易容器化
-
-## 环境依赖（验证阶段已全部就位）
-
-| 依赖 | 状态 |
-|---|---|
-| ffmpeg 8.1 | ✅ 已装 `/opt/homebrew/bin/ffmpeg` |
-| Docker 29.6.2 | ✅ 已装（daemon 需用户启动） |
-| uv 0.11.7 | ✅ 已装（Python 3.12 可用） |
-| Python 3.12（uv） | ✅ 已用于全部验证脚本 |
-| tos SDK 2.9.2 | ✅ 建桶 / 上传 / 签名 / 删除全链路验证通过 |
-| sherpa-onnx 1.13.7 | ✅ macOS ARM 原生 wheel，声纹提取 / 建库 / 认名验证通过 |
-| CAM++ ONNX 模型 | ✅ 28.3MB，已存 `data/models/`（随项目内置，用户无需下载） |
-| **语音服务 API Key** | ✅ **已验证可用**（openspeech.bytedance.com） |
-| **永久 AK/SK（TOS）** | ✅ **已验证可用**（IAM 永久密钥，存于 `.env`） |
-| TOS 存储桶 | ✅ 已建 `voicescribe-transit-<random-suffix>`，私有 ACL + 1 天生命周期自动清理 |
-
-## 安全
-
-- 所有凭据存于 `.env`（权限 0600，**已 gitignore，绝不入库**），日志全程脱敏。
-- TOS 中转对象「代码主动删除 + 1 天生命周期兜底」双保险，云端不留副本。
-- 声纹库、原始音频、工程文件全部留在本地 `data/`（已 gitignore）。
+- **转写**：豆包录音文件识别 2.0（`volc.seedasr.auc`，ssd_version=300 多人分离），热词以声纹库人名自动反哺
+  （`request.context`，不设 language 键，避免与热词冲突——C9 决策）。
+- **声纹**：阿里 3D-Speaker CAM++（Apache 2.0，192 维）经 sherpa-onnx 在 Mac CPU 推理；RTF≈0.006；
+  库内采用「时长加权中心 + 确认时增量写回」，认名三档阈值：≥0.80 自动认名，0.62~0.80 候选待确认，<0.62 新说话人。
+- **架构**：单进程单端口 + SQLite（WAL），无 Redis/Celery/向量库/PyTorch——快速启停、易备份、易容器化。

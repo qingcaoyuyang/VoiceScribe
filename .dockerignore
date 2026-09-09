@@ -1,0 +1,31 @@
+# 凭据绝不进镜像（compose 用 env_file 在运行时注入）
+.env
+.env.*
+!.env.example
+
+# 运行数据（卷挂载，不打包）
+data/
+logs/
+*.pid
+
+# 开发缓存
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.git/
+
+# 大体积样本/研究材料
+samples/
+research/
+docs/
+tests/
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.onnx
+.DS_Store
+

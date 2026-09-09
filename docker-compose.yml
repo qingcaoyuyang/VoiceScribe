@@ -1,0 +1,29 @@
+# VoiceScribe —— 单容器编排（用户明确要求：不遗留一堆服务、单端口）
+# 用法：
+#   docker compose up -d      # 启动
+#   docker compose logs -f    # 看日志
+#   docker compose down       # 停止（数据保留在 ./data）
+# 注意：.env 必须在项目根目录存在（与本地运行同一份凭据）。
+services:
+  voicescribe:
+    build: .
+    image: voicescribe:latest
+    container_name: voicescribe
+    ports:
+      - "127.0.0.1:8787:8787"   # 只绑本机回环，不对局域网暴露
+    env_file:
+      - .env
+    environment:
+      VS_HOST: 0.0.0.0
+      VS_DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data          # DB / 工程 / 声纹库 / 模型 全部持久化
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
