@@ -238,6 +238,31 @@ def archive_speaker(sid: str) -> None:
     update_speaker(sid, archived=True)
 
 
+def delete_samples(sid: str) -> int:
+    """物理删除全部样本（含 revoked，purge 专用）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute("DELETE FROM speaker_samples WHERE speaker_id=?", (sid,))
+        return cur.rowcount or 0
+
+
+def delete_speaker(sid: str) -> None:
+    """物理删除档案行（purge 专用）。
+
+    ⚠️ 调用前必须先 repo_utterances.reset_speaker_global(sid)：
+       utterances.speaker_id 的外键没写 ON DELETE（即 NO ACTION），
+       还留着引用就删父行会直接被 SQLite 挡下。
+       speaker_samples 是 ON DELETE CASCADE，其实会跟着走；仍先显式删，
+       是为了拿到「删了几条样本」这个数字回报给用户。
+    """
+
+    from src.storage import db
+
+    db.execute("DELETE FROM speakers WHERE id=?", (sid,))
+
+
 def touch_seen(sid: str, project_id: str) -> None:
 
     sp = get_speaker(sid)

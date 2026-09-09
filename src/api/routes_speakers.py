@@ -503,12 +503,35 @@ async def rebuild_speaker(request: Request, sid: str) -> dict[str, Any]:
 
 
 @router.delete("/api/speakers/{sid}")
-async def archive_speaker(request: Request, sid: str) -> dict[str, Any]:
-    """归档（软删除，保留历史关联）。"""
+async def archive_speaker(
+    request: Request, sid: str, purge: bool = False
+) -> dict[str, Any]:
+    """归档（软删除，保留历史关联）。
+
+    purge=true 时是物理删除（优化点4）：
+      * 全部工程里标为该人的片段回到「未标识」（new），含用户手动改派过的——
+        人没了，标注也就失去指向对象；
+      * 受影响工程逐个刷新终态（会多出 new，退回 completed_need_review）；
+      * 删样本、删档案行，不可恢复。想「只是别再出现」请用归档。
+    """
 
     s = repo_speakers.get_speaker(sid)
     if s is None:
         raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    if purge:
+        reset_n, pids = repo_utterances.reset_speaker_global(sid)
+        for p in pids:
+            _refresh_status(p)
+        deleted_samples = repo_speakers.delete_samples(sid)
+        repo_speakers.delete_speaker(sid)
+        log.info(
+            "物理删除人员 %s(%s) 重置片段=%d 受影响工程=%s 删样本=%d",
+            s.name, sid, reset_n, pids, deleted_samples,
+        )
+        return ok({
+            "purged": sid, "name": s.name, "reset_utterances": reset_n,
+            "affected_projects": pids, "deleted_samples": deleted_samples,
+        })
     repo_speakers.archive_speaker(sid)
     log.info("归档人员 %s(%s)", s.name, sid)
     return ok({"archived": sid, "name": s.name})

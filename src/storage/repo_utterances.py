@@ -300,8 +300,13 @@ def bulk_update_match(
     confidence: float | None = None,
     candidates: list[dict[str, Any]] | None = None,
     only_short: bool = False,
+    skip_corrected: bool = False,
 ) -> int:
-    """整组写回认名结论（⑦ 阶段与批量改派共用，避免逐句 UPDATE）。"""
+    """整组写回认名结论（⑦ 阶段与批量改派共用，避免逐句 UPDATE）。
+
+    skip_corrected=True 时跳过用户手动改派过的句子（corrected=1）——
+    「重新认名」用它保护用户的校准结果，只重认机器判定的部分。
+    """
 
     from src.storage import db
 
@@ -311,6 +316,8 @@ def bulk_update_match(
              WHERE project_id=? AND speaker_raw=?"""
     if only_short:
         sql += " AND enrollable=0"
+    if skip_corrected:
+        sql += " AND corrected=0"
     with db.transaction() as c:
         cur = c.execute(
             sql, (speaker_id, state, confidence, cand_json, project_id, int(speaker_raw))
@@ -342,6 +349,31 @@ def reassign_speaker_global(old_speaker_id: str, new_speaker_id: str) -> int:
             (new_speaker_id, old_speaker_id),
         )
         return cur.rowcount or 0
+
+
+def reset_speaker_global(sid: str) -> tuple[int, list[str]]:
+    """物理删除声纹前置：全部工程里标为该人的句子回到「未标识」（new）。
+
+    人都不存在了，manual 改派也失去指向对象，因此不区分 corrected 一律重置。
+    返回 (重置句数, 受影响工程 id 列表)，调用方据此逐工程刷新终态。
+    """
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        pids = [
+            str(r["project_id"])
+            for r in c.execute(
+                "SELECT DISTINCT project_id FROM utterances WHERE speaker_id=?", (sid,)
+            )
+        ]
+        cur = c.execute(
+            """UPDATE utterances
+               SET speaker_id=NULL, match_state=?, confidence=NULL, candidates_json='[]'
+               WHERE speaker_id=?""",
+            (MatchState.NEW.value, sid),
+        )
+        return cur.rowcount or 0, pids
 
 
 def enrollable_rows(project_id: str) -> list[UttRow]:

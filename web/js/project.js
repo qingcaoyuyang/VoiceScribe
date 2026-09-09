@@ -109,6 +109,7 @@ function renderRows() {
       vpad: byId("vpad"),
       onRowClick: (u) => onRowClick(u),
       onRowDblClick: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
+      onRowEdit: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
     });
   }
   S.list.setRows(rows);
@@ -439,6 +440,54 @@ async function reload() {
 }
 
 function wireHeader() {
+  // 逐字稿导出（优化点2）：txt / pdf，文件名 = 工程名（后端下发 content-disposition）
+  for (const [id, fmt, busy] of [["btn-export-txt", "txt", "导出中…"], ["btn-export-pdf", "pdf", "导出中…"]]) {
+    byId(id).addEventListener("click", async () => {
+      const btn = byId(id);
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = busy;
+      try {
+        const { blob, filename } = await VS.exportTranscript(PID, fmt);
+        const url = URL.createObjectURL(blob);
+        const a = el("a", { href: url, download: filename });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        toast("已导出逐字稿 " + filename, "ok");
+      } catch (err) {
+        toastError(err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    });
+  }
+
+  // 重新认名（优化点3）：库里新增了人之后，回来把整工程重新比一遍
+  byId("btn-rematch").addEventListener("click", async () => {
+    const btn = byId("btn-rematch");
+    btn.disabled = true;
+    btn.textContent = "认名中…";
+    try {
+      const r = await VS.rematch(PID);
+      const states = r.states || {};
+      toast(
+        (r.open_groups
+          ? "重新认名完成：重认 " + r.open_groups + " 组未认领的说话人 → 自动认名 " +
+            r.auto_named_groups + " 组、待你确认 " + r.candidate_groups + " 组"
+          : "所有说话人都已认名，没有需要重认的组") +
+        "（已认名的 " + r.skipped_groups + " 组保持原样）", "ok", 6000);
+      await reload();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "重新认名";
+    }
+  });
+
   byId("btn-export").addEventListener("click", async () => {
     const btn = byId("btn-export");
     btn.disabled = true;

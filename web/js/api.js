@@ -75,6 +75,21 @@ export const VS = {
     const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
     return { blob, filename: m ? decodeURIComponent(m[1]) : "project.vsproj" };
   },
+  /** 导出全篇逐字稿（优化点2）：fmt = "txt" | "pdf"，文件名由后端按工程名下发。 */
+  exportTranscript: async (pid, fmt) => {
+    const res = await request("GET", `/api/projects/${pid}/export/transcript.${fmt}`, { raw: true });
+    if (!res.ok) {
+      let msg = "导出失败";
+      try { msg = (await res.json()).message || msg; } catch { /* 保持默认文案 */ }
+      throw new ApiError({ message: msg }, res.status);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("content-disposition") || "";
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+    return { blob, filename: m ? decodeURIComponent(m[1]) : `transcript.${fmt}` };
+  },
+  /** 重新认名（优化点3）：只重跑声纹比对，库里新增的人认上，不动转写与手动校准。 */
+  rematch: (pid) => api.post(`/api/projects/${pid}/rematch`, {}),
 
   transcript: (pid, words = true) => api.get(`/api/projects/${pid}/transcript?words=${words}`),
   utterances: (pid, params = {}) => {
@@ -104,6 +119,8 @@ export const VS = {
     api.post("/api/speakers/merge", { source_id: sourceId, target_id: targetId }),
   rebuildSpeaker: (sid) => api.post(`/api/speakers/${sid}/rebuild`, {}),
   archiveSpeaker: (sid) => api.del(`/api/speakers/${sid}`),
+  /** 物理删除声纹档案（优化点4）：不可恢复，全部工程里该人的标注回到「未标识」。 */
+  purgeSpeaker: (sid) => api.del(`/api/speakers/${sid}?purge=true`),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),

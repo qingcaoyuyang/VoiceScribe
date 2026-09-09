@@ -7,14 +7,18 @@ TC-030：1760 句全量响应 <1.5s —— 所以这里不逐句查库，只一�
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
+from fastapi.responses import Response
 
-from src.api.schemas import UttPatchBody, ok
+from src.api.schemas import UttPatchBody, ok, vs
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
 from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.util.timefmt import ms_to_clock
+from src.voice import matcher
 
 log = get_logger(__name__)
 
@@ -200,3 +204,153 @@ def _refresh_status(pid: str) -> None:
     target = "completed_need_review" if pending > 0 else "finalized"
     if proj.status != target:
         repo_projects.set_status(pid, target)
+
+
+# ---------------- 逐字稿导出（优化点2：txt / pdf，文件名 = 工程名）----------------
+
+# 与 routes_projects 的工程导出同口径：文件名里不能出现路径/通配字符
+_SAFE_NAME_CHARS = '/\\:*?"<>|'
+
+
+def _safe_filename(base: str, pid: str) -> str:
+    safe = "".join(c for c in base if c not in _SAFE_NAME_CHARS)[:60]
+    return safe or pid
+
+
+def _download(body: bytes, filename: str, media_type: str) -> Response:
+    """中文文件名走 RFC 6266 的 filename*=UTF-8''（前端 api.js 的正则也认它）。"""
+
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"content-disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+def _transcript_lines(pid: str) -> tuple[str, list[str]]:
+    """全篇逐字稿行：「说话人 [起 → 止] 文本」；返回 (工程名, 行列表)。"""
+
+    proj = repo_projects.get_project(pid)
+    if proj is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    rows = repo_utterances.all_by_project(pid)
+    if not rows:
+        raise InvalidRequest("该工程还没有逐字稿，无法导出")
+    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    lines = [
+        f"{names.get(u.speaker_id or '') or f'说话人{u.speaker_raw}'} "
+        f"[{ms_to_clock(u.start_ms)} → {ms_to_clock(u.end_ms)}] {u.text}"
+        for u in rows
+    ]
+    return proj.name, lines
+
+
+@router.get("/api/projects/{pid}/export/transcript.txt")
+async def export_transcript_txt(request: Request, pid: str) -> Response:
+    name, lines = _transcript_lines(pid)
+    body = (name + "\n\n" + "\n".join(lines) + "\n").encode("utf-8")
+    log.info("导出逐字稿 txt project=%s 行=%d", pid, len(lines))
+    return _download(body, f"{_safe_filename(name, pid)}.txt", "text/plain; charset=utf-8")
+
+
+@router.get("/api/projects/{pid}/export/transcript.pdf")
+async def export_transcript_pdf(request: Request, pid: str) -> Response:
+    from src.util.pdfwriter import make_pdf
+
+    name, lines = _transcript_lines(pid)
+    log.info("导出逐字稿 pdf project=%s 行=%d", pid, len(lines))
+    return _download(make_pdf(name, lines), f"{_safe_filename(name, pid)}.pdf",
+                     "application/pdf")
+
+
+# ---------------- 重新认名（优化点3：只重跑比对，不动转写/提取/用户校准）----------------
+
+@router.post("/api/projects/{pid}/rematch")
+async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
+    """拿当前声纹库对整工程重新认名一遍。
+
+    场景：老工程处理完之后声纹库又新增了人，进来点一下「重新认名」，
+    库里能认上的组就直接认上（用户原话：「仅仅是匹配一下声纹情况，
+    将库里有的声纹加载上去，也就是重载」）。
+
+    与阶段⑦（首次认名）的三条区别，都是「不覆盖既有成果」：
+      * 只重认**还没人认领**的组（组内所有句子 speaker_id 为空）。
+        已经认上人的组 —— 无论机器 auto 还是用户手动 —— 一律跳过。
+        否则一次重载可能把 finalized 的工程打回「待确认」，那是倒退；
+      * 跳过 corrected=1 的句子（双保险：只改过文字的校准句也不被机器改状态）；
+      * 不自动入库样本、不动中心 —— 重新认名只改「机器判定」，不往库里塞东西。
+    """
+
+    st = vs(request)
+    proj = repo_projects.get_project(pid)
+    if proj is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    rows = repo_utterances.all_by_project(pid)
+    if not rows:
+        raise InvalidRequest("该工程还没有逐字稿，无法重新认名")
+
+    speakers, centers = repo_speakers.active_centers()
+    by_raw: dict[int, list[repo_utterances.UttRow]] = {}
+    for r in rows:
+        by_raw.setdefault(int(r.speaker_raw), []).append(r)
+
+    if not speakers:
+        raise InvalidRequest("声纹库还是空的，没有可比对的人；先在标注里建个档吧")
+
+    # 只挑「还没人认领」的组：组内任意一句已经指向某个人，就说明这组有主了
+    open_raws = [
+        raw for raw in sorted(by_raw)
+        if all(r.speaker_id is None for r in by_raw[raw])
+    ]
+    skipped = len(by_raw) - len(open_raws)
+    if not open_raws:
+        counts = repo_utterances.match_state_counts(pid)
+        log.info("重新认名：所有组都已认名，无需重认 project=%s 组=%d", pid, len(by_raw))
+        return ok({
+            "groups": len(by_raw), "open_groups": 0, "skipped_groups": skipped,
+            "library_size": len(speakers), "auto_named_groups": 0,
+            "candidate_groups": 0, "states": counts,
+        })
+
+    open_rows = [r for raw in open_raws for r in by_raw[raw]]
+    results = matcher.match_project(open_rows, centers, speakers, st.settings)
+
+    named = 0
+    pending = 0
+    for raw in open_raws:
+        res = results[raw]
+        group = by_raw[raw]
+        # 与 stage_match 同口径：组内一条长片段都没有时不覆盖短片段状态
+        has_long = any(bool(r.enrollable) and r.embedding for r in group)
+        cand = [c.to_json() for c in res.candidates]
+        repo_utterances.bulk_update_match(
+            pid, raw, speaker_id=res.speaker_id, match_state=res.state,
+            confidence=res.confidence, candidates=cand, skip_corrected=True,
+        )
+        if has_long:
+            repo_utterances.bulk_update_match(
+                pid, raw, speaker_id=res.speaker_id,
+                match_state=MatchState.SHORT_FOLLOW, confidence=res.confidence,
+                candidates=cand, only_short=True, skip_corrected=True,
+            )
+        if res.state == MatchState.AUTO and res.speaker_id:
+            named += 1
+            repo_speakers.touch_seen(res.speaker_id, pid)
+        elif res.state == MatchState.CANDIDATE:
+            pending += 1
+
+    _refresh_status(pid)
+    counts = repo_utterances.match_state_counts(pid)
+    log.info(
+        "重新认名完成 project=%s 库内=%d 组=%d 未认名组=%d 跳过=%d 自动认名=%d 待确认=%d 状态=%s",
+        pid, len(speakers), len(by_raw), len(open_raws), skipped, named, pending, counts,
+    )
+    return ok({
+        "groups": len(by_raw),
+        "open_groups": len(open_raws),
+        "skipped_groups": skipped,
+        "library_size": len(speakers),
+        "auto_named_groups": named,
+        "candidate_groups": pending,
+        "states": counts,
+    })

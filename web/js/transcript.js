@@ -33,6 +33,7 @@ function textUnits(s) {
  * @param {HTMLElement} o.vpad      #vpad（高度由本模块撑开）
  * @param {(u:object, ev:MouseEvent)=>void} [o.onRowClick]
  * @param {(u:object)=>void} [o.onRowDblClick]
+ * @param {(u:object)=>void} [o.onRowEdit]  提供时行内出现 ✎ 校准按钮（优化点1）
  */
 export function createTranscript(o) {
   const scroller = o.scroller;
@@ -119,6 +120,19 @@ export function createTranscript(o) {
     if (u.stateTag) head.appendChild(el("span", { class: "tag " + u.match_state, text: u.stateTag }));
     if (u.pctText) head.appendChild(el("span", { class: "utt-pct", text: u.pctText }));
     if (u.durationText) head.appendChild(el("span", { class: "utt-pct", text: u.durationText }));
+    if (o.onRowEdit) {
+      // ✎ 校准入口（优化点1）：STT 会认错字，短句（"是""好的"）也容易被判成别人，
+      // 这里只改这一句的文字 / 说话人，不影响同组其他句子。
+      const btnEdit = el("button", {
+        class: "utt-edit", type: "button", text: "✎",
+        title: "校准这一句（改文字 / 改说话人）",
+      });
+      btnEdit.addEventListener("click", (ev) => {
+        ev.stopPropagation();   // 不触发整行的「点了就播」
+        o.onRowEdit(u);
+      });
+      head.appendChild(btnEdit);
+    }
 
     const textNode = el("div", { class: "utt-text" });
     let wordNodes = [];

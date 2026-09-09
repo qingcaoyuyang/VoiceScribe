@@ -250,6 +250,22 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .utt-text .w.lit { color: #fff; background: rgba(59, 130, 246, 0.42); }
 .utt-flags { display: flex; gap: 5px; margin-top: 4px; flex-wrap: wrap; }
 .utt.hidden-by-filter { display: none; }
+/* ✎ 单句校准入口（优化点1）：悬停整行时才浮现，避免 1760 行满屏铅笔 */
+.utt-edit {
+  margin-left: auto;
+  flex: none;
+  opacity: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.utt:hover .utt-edit, .utt-edit:focus-visible { opacity: 1; }
+.utt-edit:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
 
 /* ---------- 说话人卡片 ---------- */
 .spk-list { display: flex; flex-direction: column; gap: 10px; }
@@ -325,4 +341,3 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .kv > dt { color: var(--muted); }
 .kv > dd { margin: 0; word-break: break-all; }
 .hidden { display: none !important; }
-

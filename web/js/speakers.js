@@ -98,6 +98,9 @@ function card(s) {
     const btnArchive = el("button", { class: "btn xs ghost", text: "归档" });
     btnArchive.addEventListener("click", () => doArchive(s));
     acts.appendChild(btnArchive);
+    const btnPurge = el("button", { class: "btn xs bad", text: "删除" });
+    btnPurge.addEventListener("click", () => doPurge(s));
+    acts.appendChild(btnPurge);
   }
   node.appendChild(acts);
   return node;
@@ -260,6 +263,37 @@ function doArchive(s) {
     } catch (err) {
       toastError(err);
     } finally {
+      btnOk.disabled = false;
+    }
+  });
+}
+
+// ---------------- 物理删除（优化点4）----------------
+
+function doPurge(s) {
+  const btnOk = el("button", { class: "btn bad", text: "确认永久删除" });
+  const d = dialog("删除人员", el("div", {}, [
+    el("p", { text: "永久删除「" + s.name + "」及其 " + (s.sample_count || 0) + " 条声纹样本？" }),
+    el("p", { class: "small muted",
+      text: "物理删除，不可恢复。所有工程里已标为这个人的发言都会回到「未标识」，" +
+            "需要重新认名或手动标注。" }),
+    el("p", { class: "small muted",
+      text: "只是不想让它参与新录音的认名？用「归档」，历史关联会保留。" }),
+  ]), {
+    dismissable: false,
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnOk],
+  });
+  btnOk.addEventListener("click", async () => {
+    btnOk.disabled = true;
+    try {
+      const r = await VS.purgeSpeaker(s.id);
+      S.details.delete(s.id);
+      d.close();
+      toast("已删除「" + r.name + "」：" + r.reset_utterances + " 句发言回到未标识，" +
+            "涉及 " + r.affected_projects.length + " 个工程", "ok", 5200);
+      refresh({ silent: true });
+    } catch (err) {
+      toastError(err);
       btnOk.disabled = false;
     }
   });

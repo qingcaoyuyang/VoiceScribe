@@ -18,12 +18,14 @@ import json
 import shutil
 import sqlite3
 import struct
+import subprocess
 import time
 import wave
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import numpy as np
 import pytest
@@ -1076,6 +1078,148 @@ def test_cancel_task_marks_cancelled(client: TestClient, pid: str) -> None:
 
     r = client.post("/api/tasks/nope/cancel")
     assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
+
+
+# ============ P5：优化点 —— 逐字稿导出 / 重新认名 / 声纹物理删除 ============
+
+def test_export_transcript_txt_and_pdf(client: TestClient, pid: str, tmp_path: Path) -> None:
+    """优化点2：全篇逐字稿导出 txt/pdf，文件名 = 工程名，中文可被提取。
+
+    PDF 走纯标准库写出器（非嵌入 STSong-Light）：这里除字节头外还用
+    pdftotext 验一次「中文真的能被读出来」—— ToUnicode CMap 漏写的话
+    文件照样合法，但复制/搜索全是空白，属于最难发现的哑故障。
+    """
+
+    r = client.get(f"/api/projects/{pid}/export/transcript.txt")
+    assert r.status_code == 200, r.text[:300]
+    assert r.headers["content-type"].startswith("text/plain")
+    disposition = unquote(r.headers["content-disposition"])
+    # 中文文件名走 RFC 6266 的 filename*=UTF-8''（不是带引号的 filename=）
+    assert disposition.startswith("attachment; filename*=UTF-8''"), disposition
+    assert "黄金样本-月会.txt" in disposition, disposition
+    body = r.content.decode("utf-8")
+    assert body.startswith("黄金样本-月会\n\n")
+    # 行格式：「说话人 [起 → 止] 文本」，且含用户校准过的那句
+    assert "改过的文字" in body
+    lines = [x for x in body.splitlines() if x.strip()][1:]
+    assert len(lines) == UTTERANCES, "逐字稿导出必须是全篇，不分页不截断"
+    assert "→" in lines[0] and "[" in lines[0], lines[0]
+
+    r2 = client.get(f"/api/projects/{pid}/export/transcript.pdf")
+    assert r2.status_code == 200, r2.text[:300]
+    assert r2.headers["content-type"] == "application/pdf"
+    assert "黄金样本-月会" in unquote(r2.headers["content-disposition"])
+    assert r2.content.startswith(b"%PDF") and b"%%EOF" in r2.content[-32:]
+
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        pytest.skip("未安装 pdftotext，跳过 PDF 文本提取校验")
+    pdf_path = tmp_path / "out.pdf"
+    pdf_path.write_bytes(r2.content)
+    got = subprocess.run([pdftotext, str(pdf_path), "-"],
+                         capture_output=True, check=True).stdout.decode("utf-8")
+    assert "张三" in got and "改过的文字" in got, got[:400]
+    assert "黄金样本-月会" in got, "标题页眉必须可提取"
+
+    r3 = client.get("/api/projects/nope/export/transcript.txt")
+    assert r3.status_code == 404 and _err(r3)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_rematch_is_noop_when_every_group_named(client: TestClient, pid: str) -> None:
+    """优化点3 的守门语义：所有组都已认名时，重新认名不得改动任何东西。
+
+    这是「重载」而不是「重跑」—— 用户已经确认过的结果一旦被机器翻盘，
+    finalized 的工程会退回待复核，等于把人做过的活推翻，比不做更糟。
+    """
+
+    zhang = str(STATE["zhang"])
+    victim = _data(client.get(f"/api/projects/{pid}/utterances?match_state=manual&limit=10"))
+    assert victim["total"] == 1, f"此刻应只有 1 句手动改派：{victim['items']}"
+    v = victim["items"][0]
+    before = _cards(client, pid)["match_states"]
+    assert before["new"] == 0 and before["candidate"] == 0
+
+    d = _data(client.post(f"/api/projects/{pid}/rematch"))
+    assert d["groups"] == SPEAKER_GROUPS and d["library_size"] == 4
+    assert d["open_groups"] == 0, "6 组全部有主，不该重认任何一组"
+    assert d["skipped_groups"] == SPEAKER_GROUPS
+    assert d["auto_named_groups"] == 0
+    assert d["states"] == before, "状态分布必须一字不变"
+
+    after = _data(client.get(f"/api/projects/{pid}/utterances?match_state=manual&limit=10"))
+    a = after["items"][0]
+    assert a["id"] == v["id"] and a["text"] == "改过的文字" == v["text"]
+    assert a["corrected"] is True and a["speaker_id"] == zhang
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "finalized"
+
+    r = client.post("/api/projects/nope/rematch")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_purge_speaker_resets_utterances_then_rematch_and_restore(
+    client: TestClient, pid: str
+) -> None:
+    """优化点4 + 优化点3 联动：物理删除 → 引用清零 → 重新认名 → 恢复原状。
+
+    删除是**物理**的（连样本一起没），所以外键 RESTRICT 会挡住直接 DELETE，
+    必须先把全部工程里指向它的句子退回「未标识」（utterances.speaker_id 的外键
+    没有 ON DELETE 动作）。这一步的连带影响是：
+    工程会多出 new 而退回 completed_need_review —— 用户必须能看见。
+    """
+
+    sid = str(STATE["赵六"])
+    card5 = _card(client, pid, 5)
+    sp = _data(client.get(f"/api/speakers/{sid}"))
+    expect_samples = len(sp["samples"])
+    assert expect_samples > 0, "建档的人必须有样本，否则删不出东西"
+    zhang = str(STATE["zhang"])
+
+    d = _data(client.delete(f"/api/speakers/{sid}?purge=true"))
+    assert d["purged"] == sid and d["name"] == "赵六"
+    assert d["reset_utterances"] == card5["utterance_count"] == 7
+    assert d["affected_projects"] == [pid]
+    assert d["deleted_samples"] == expect_samples
+
+    # 档案彻底没了：查不到，连 include_archived 也不该出现（那才是归档）
+    assert client.get(f"/api/speakers/{sid}").status_code == 404
+    everything = _data(client.get("/api/speakers?include_archived=true"))
+    assert sid not in {i["id"] for i in everything["items"]}
+    assert _data(client.get("/api/speakers"))["total"] == 3
+
+    # 引用清零：raw5 整组回到 new，工程退回待复核
+    c5 = _card(client, pid, 5)
+    assert c5["match_state"] == "new" and c5["speaker_id"] is None and c5["name"] is None
+    states = _cards(client, pid)["match_states"]
+    assert states["new"] == 7
+    assert (states["auto"] + states["manual"] + states["short_follow"]
+            == UTTERANCES - 7), states
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
+    # 别人的卡片一根汗毛都不该动
+    c1 = _card(client, pid, 1)
+    assert c1["speaker_id"] == zhang and c1["name"] == "张三"
+
+    # 现在 raw5 是唯一的「未认名组」→ 重新认名只认它，且库里已没有赵六
+    d2 = _data(client.post(f"/api/projects/{pid}/rematch"))
+    assert d2["library_size"] == 3 and d2["open_groups"] == 1 and d2["skipped_groups"] == 5
+    # raw5 那 7 句此刻不在库里的人身上：可能认成张三/王五/钱七，也可能仍判 new。
+    # 唯一必须成立的是「已经认名的 345 句一句都不许少」。
+    settled = d2["states"]["auto"] + d2["states"]["manual"] + d2["states"]["short_follow"]
+    assert settled >= UTTERANCES - 7, f"已认名的句子被改少了：{d2['states']}"
+    assert _card(client, pid, 1)["speaker_id"] == zhang, "重认不得动已认名的组"
+
+    # 恢复：重新建档赵六，工程回到 finalized、库里回到 4 人
+    # （后续 test_export_then_import_roundtrip 依赖 {张三,王五,赵六,钱七} 与工程数 1）
+    r = _data(client.post(f"/api/projects/{pid}/speakers/5/resolve",
+                          json={"action": "new", "name": "赵六"}))
+    assert r["applied"] == 7 and r["samples"] == expect_samples
+    STATE["赵六"] = r["speaker_id"]
+    assert r["speaker_id"] != sid, "重建必须是全新档案，不能复活已删的 id"
+    assert _data(client.get(f"/api/projects/{pid}"))["status"] == "finalized"
+    assert _data(client.get("/api/speakers"))["total"] == 4
+
+    # 关卡：不存在的人 / 不带 purge 仍是归档语义（老用例依赖）
+    r404 = client.delete("/api/speakers/nope?purge=true")
+    assert r404.status_code == 404 and _err(r404)["error_code"] == "SPEAKER_NOT_FOUND"
 
 
 # ================= P5：设置 / 成本审计 =================
