@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 设置</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/">工程</a>
+      <a href="/speakers.html">声纹库</a>
+      <a href="/settings.html" class="active">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap">
+    <div class="page-head">
+      <div>
+        <h1>设置</h1>
+        <p class="sub">阈值可在线调整并立即生效（重启不丢）。凭据只在 .env 中，此处仅显示打码摘要。</p>
+      </div>
+    </div>
+
+    <div class="grid grid-2">
+      <section class="card">
+        <h2 style="margin-top:0;">声纹判定阈值</h2>
+        <p class="small muted">
+          三档判定：得分 ≥ 高阈值 → 自动认名；低阈值~高阈值 → 待你确认；&lt; 低阈值 → 新说话人。
+          默认值来自《01》§11.4 实测校准（FAR≈4%），调松会增加误认风险。
+        </p>
+        <form id="form-thresholds"></form>
+      </section>
+
+      <section class="card">
+        <h2 style="margin-top:0;">运行与健康</h2>
+        <div id="health-detail"></div>
+      </section>
+
+      <section class="card">
+        <h2 style="margin-top:0;">云端成本审计</h2>
+        <p class="small muted">
+          只有阶段③「云端转写」计费（0.8 元/小时）。重试已归档的工程不会重复付费。
+        </p>
+        <div id="costs"></div>
+      </section>
+
+      <section class="card">
+        <h2 style="margin-top:0;">云端中转副本</h2>
+        <p class="small muted">
+          录音上传到 TOS 只是给云端 ASR 取用，阶段⑧会自动删除。若某次清理失败，可在这里手动重试。
+        </p>
+        <div class="row">
+          <button class="btn warn" id="btn-cleanup">清理所有未删除的云端副本</button>
+        </div>
+        <div id="cleanup-result" style="margin-top:10px;"></div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="/js/settings.js"></script>
+</body>
+</html>

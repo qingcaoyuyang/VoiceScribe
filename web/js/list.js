@@ -1,0 +1,234 @@
+/**
+ * list.js —— 工程列表页（T-024 上传 / T-025 导出导入 / T-026 卡片）
+ *
+ * 上传即建工程并入队，接口秒回（TC-040：3 个并发上传 <1s）；
+ * 处理中的卡片自带迷你进度条，2s 轮询一次列表 —— 不建 SSE，
+ * 因为列表页只关心「有没有跑完」，轮询足够且不会留下一堆连接（N6 精神）。
+ */
+"use strict";
+
+import { STATUS_LABEL, VS, dialog, el, fmtDate, fmtDur, fmtSize, initChrome, toast, toastError } from "./api.js";
+import { miniBar } from "./progress.js";
+
+const byId = (id) => document.getElementById(id);
+const S = { items: [], status: "", pollTimer: 0, uploading: 0 };
+
+const STATUS_FILTERS = [
+  { key: "", label: "全部" },
+  { key: "processing", label: "处理中" },
+  { key: "completed_need_review", label: "待确认" },
+  { key: "finalized", label: "已定稿" },
+  { key: "failed", label: "失败" },
+];
+
+// ---------------- 列表 ----------------
+
+async function refresh({ silent = false } = {}) {
+  try {
+    const data = await VS.listProjects({ limit: 200, status: S.status || undefined });
+    S.items = data.items || [];
+    render();
+    if (!silent) byId("count").textContent = "共 " + data.total + " 个";
+    schedulePoll();
+  } catch (err) {
+    if (!silent) toastError(err);
+  }
+}
+
+/** 有工程在跑 → 2s 轮询；没有就停（不留常驻定时器）。 */
+function schedulePoll() {
+  const busy = S.items.some((p) => p.status === "processing" || p.status === "created");
+  if (busy && !S.pollTimer) S.pollTimer = setInterval(() => refresh({ silent: true }), 2000);
+  if (!busy && S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = 0; }
+}
+
+function render() {
+  const host = byId("list");
+  if (!S.items.length) {
+    host.replaceChildren(el("div", { class: "empty" }, [
+      el("div", { class: "big", text: "🎙️" }),
+      el("div", { text: S.status ? "没有符合该状态的工程" : "还没有工程 —— 把录音拖到上方，或点「新建工程」" }),
+    ]));
+    return;
+  }
+  const grid = el("div", { class: "proj-grid" });
+  for (const p of S.items) grid.appendChild(card(p));
+  host.replaceChildren(grid);
+}
+
+function card(p) {
+  const node = el("div", { class: "proj" });
+  node.addEventListener("click", () => { location.href = "/project.html?id=" + encodeURIComponent(p.id); });
+
+  const busy = p.status === "processing" || p.status === "created";
+  node.appendChild(el("div", { class: "row", style: { marginBottom: "4px" } }, [
+    el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
+    busy ? el("span", { class: "small muted pulse", text: "阶段 " + (p.last_stage || 1) + "/8" }) : null,
+    p.status === "failed" && p.error ? el("span", { class: "small muted", text: String(p.error).slice(0, 42) }) : null,
+  ]));
+  node.appendChild(el("div", { class: "name", title: p.name, text: p.name }));
+  node.appendChild(el("div", { class: "meta" }, [
+    el("span", { text: fmtDur(p.duration_ms) }),
+    el("span", { text: fmtSize(p.size_bytes) }),
+    el("span", { text: (p.source_ext || "").toUpperCase() || (p.source_kind === "video" ? "视频" : "音频") }),
+    el("span", { text: fmtDate(p.created_at) }),
+    p.cost_yuan ? el("span", { text: "¥" + Number(p.cost_yuan).toFixed(3) }) : null,
+  ]));
+
+  const bar = el("div", {});
+  if (busy || p.status === "failed") {
+    node.appendChild(bar);
+    // 进度从任务快照来（列表接口不带 task，用 last_stage 粗算，详情页才精确）
+    const approx = p.status === "failed" ? (p.last_stage || 1) / 8 : Math.max(0.03, (p.last_stage || 1) / 8 - 0.04);
+    miniBar(bar, approx, p.status === "failed" ? "failed" : "running");
+  }
+
+  const acts = el("div", { class: "actions" });
+  const btnOpen = el("button", { class: "btn xs ghost", text: p.status === "processing" ? "看进度" : "打开" });
+  btnOpen.addEventListener("click", (e) => { e.stopPropagation(); location.href = "/project.html?id=" + p.id; });
+  acts.appendChild(btnOpen);
+  const btnExport = el("button", { class: "btn xs ghost", text: "导出" });
+  btnExport.addEventListener("click", (e) => { e.stopPropagation(); doExport(p); });
+  acts.appendChild(btnExport);
+  const btnDel = el("button", { class: "btn xs ghost", text: "删除" });
+  btnDel.addEventListener("click", (e) => { e.stopPropagation(); confirmDelete(p); });
+  acts.appendChild(btnDel);
+  node.appendChild(acts);
+  return node;
+}
+
+async function doExport(p) {
+  try {
+    const { blob, filename } = await VS.exportProject(p.id);
+    const url = URL.createObjectURL(blob);
+    const a = el("a", { href: url, download: filename });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast("已导出 " + filename, "ok");
+  } catch (err) { toastError(err); }
+}
+
+function confirmDelete(p) {
+  const btnDel = el("button", { class: "btn bad", text: "确认删除" });
+  const d = dialog("删除工程", el("div", {}, [
+    el("p", { text: "删除「" + p.name + "」及其音频与逐字稿？" }),
+    el("p", { class: "small muted", text: "声纹库里的人员档案会保留（跨工程复用）。此操作不可撤销。" }),
+  ]), {
+    dismissable: false,
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnDel],
+  });
+  btnDel.addEventListener("click", async () => {
+    btnDel.disabled = true;
+    try {
+      await VS.deleteProject(p.id, true);
+      d.close();
+      toast("已删除", "ok");
+      await refresh({ silent: true });
+    } catch (err) { toastError(err); btnDel.disabled = false; }
+  });
+}
+
+// ---------------- 上传 / 导入 ----------------
+
+function buildForm(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  return fd;
+}
+
+async function uploadFiles(files) {
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  const note = byId("queue-note");
+  note.classList.remove("hidden");
+  let okN = 0;
+  let failN = 0;
+  for (const f of list) {
+    S.uploading += 1;
+    note.textContent = "正在上传 " + f.name + "（" + fmtSize(f.size) + "）… " +
+      (list.length > 1 ? "[" + S.uploading + "/" + list.length + "]" : "");
+    try {
+      // 并发上传：接口本身不阻塞（TC-040），但进度条更新更友好，所以顺序提交
+      await VS.createProject(buildForm(f));
+      okN += 1;
+    } catch (err) {
+      failN += 1;
+      toastError(new Error((f.name + "：" + (err && err.message ? err.message : err))));
+    } finally {
+      S.uploading -= 1;
+    }
+  }
+  note.textContent = failN
+    ? "上传完成：" + okN + " 个成功、" + failN + " 个失败（失败原因见右下角提示）"
+    : "已创建 " + okN + " 个工程，正在排队处理 —— 点卡片可看 8 阶段实时进度。";
+  toast(failN ? okN + " 个已创建，" + failN + " 个失败" : okN + " 个工程已创建并开始处理", failN ? "error" : "ok");
+  await refresh({ silent: true });
+  setTimeout(() => note.classList.add("hidden"), 9000);
+}
+
+async function importFile(file) {
+  if (!file) return;
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await VS.importProject(fd);
+    const n = res && res.imported_speakers ? res.imported_speakers.length : 0;
+    toast("导入成功" + (n ? "，同时导入 " + n + " 个声纹档案" : ""), "ok");
+    await refresh({ silent: true });
+  } catch (err) { toastError(err); }
+}
+
+function wireUpload() {
+  const fileInput = byId("upload-file");
+  const importInput = byId("import-file");
+  const drop = byId("drop");
+
+  byId("btn-upload").addEventListener("click", () => fileInput.click());
+  byId("btn-import").addEventListener("click", () => importInput.click());
+  fileInput.addEventListener("change", () => { uploadFiles(fileInput.files); fileInput.value = ""; });
+  importInput.addEventListener("change", () => {
+    if (importInput.files && importInput.files[0]) importFile(importInput.files[0]);
+    importInput.value = "";
+  });
+
+  drop.addEventListener("click", () => fileInput.click());
+  for (const evName of ["dragenter", "dragover"]) {
+    drop.addEventListener(evName, (e) => { e.preventDefault(); drop.classList.add("hot"); });
+  }
+  for (const evName of ["dragleave", "drop"]) {
+    drop.addEventListener(evName, (e) => { e.preventDefault(); drop.classList.remove("hot"); });
+  }
+  drop.addEventListener("drop", (e) => {
+    const dt = e.dataTransfer;
+    if (!dt || !dt.files || !dt.files.length) return;
+    // 拖进来的 .vsproj 走导入，其余走上传
+    const all = Array.from(dt.files);
+    const vsproj = all.filter((f) => /\.(vsproj|zip)$/i.test(f.name));
+    const media = all.filter((f) => !/\.(vsproj|zip)$/i.test(f.name));
+    if (media.length) uploadFiles(media);
+    for (const f of vsproj) importFile(f);
+  });
+  // 整页拖拽也不弹浏览器默认预览
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
+}
+
+function wireFilters() {
+  const host = byId("status-filter");
+  host.replaceChildren(...STATUS_FILTERS.map((f) => el("span", {
+    class: "chip" + (S.status === f.key ? " on" : ""),
+    text: f.label,
+    onclick: () => { S.status = f.key; wireFilters(); refresh(); },
+  })));
+}
+
+async function main() {
+  initChrome();
+  wireUpload();
+  wireFilters();
+  await refresh();
+}
+
+main();

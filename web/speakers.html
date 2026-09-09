@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 声纹库</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/">工程</a>
+      <a href="/speakers.html" class="active">声纹库</a>
+      <a href="/settings.html">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap wrap-wide">
+    <div class="page-head">
+      <div>
+        <h1>声纹库</h1>
+        <p class="sub">
+          本地保存的人员声纹档案。跨工程共享：新录音解析时会自动与这里比对并认名（F6）。
+        </p>
+      </div>
+      <span class="spacer"></span>
+      <label class="chip"><input type="checkbox" id="show-archived" style="margin-right:6px;" />显示已归档</label>
+      <button class="btn ghost" id="btn-merge">合并人员</button>
+    </div>
+
+    <div id="summary" class="card tight" style="margin-bottom:14px;"></div>
+    <div id="list"></div>
+  </main>
+
+  <script type="module" src="/js/speakers.js"></script>
+</body>
+</html>

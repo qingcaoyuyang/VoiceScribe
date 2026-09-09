@@ -1,0 +1,403 @@
+/**
+ * annotate.js —— 说话人标注弹窗 + 试听对比（T-044/T-045/T-046，《01》§7.3）
+ *
+ * 你的核心诉求原话：「让用户来试听并从可能声纹里面去选择，标注可能性的百分比」。
+ * 所以这里的体验重心不是百分比数字本身，而是**耳朵能验证**：
+ *   · 每段代表片段可单独试听；
+ *   · 每个候选有「试听对比」——先播当前片段 → 停 300ms → 播该候选的历史样本，
+ *     播到哪一步在 UI 上明示（否则你不知道自己在听谁）。
+ *
+ * 三个入口：
+ *   openSpeakerDialog  整个说话人组（apply_all=true，批量认名/建档）
+ *   openUttDialog      单句改派（→ match_state=manual, corrected=1）
+ *   openTextDialog     单句改文字
+ */
+"use strict";
+
+import { STATE_LABEL, VS, dialog, el, fmtClock, fmtDur, toast, toastError } from "./api.js";
+import { createSegmentPlayer, playCompare } from "./player.js";
+
+export const COLOR_CHOICES = [
+  "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
+  "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1",
+];
+
+/** 弹窗关闭时释放 Audio（否则后台还在响）。 */
+function onDialogGone(root, cleanup) {
+  const mo = new MutationObserver(() => {
+    if (!document.body.contains(root)) {
+      mo.disconnect();
+      try { cleanup(); } catch { /* 已释放 */ }
+    }
+  });
+  mo.observe(document.body, { childList: true, subtree: false });
+}
+
+/** 取某人员第一条可试听样本的 URL（试听对比用）；没有则 null。 */
+async function firstSampleUrl(sid) {
+  try {
+    const s = await VS.speaker(sid);
+    const list = s.samples || [];
+    const sm = list.find((x) => x.project_id && x.utterance_id) || list[0];
+    return sm ? VS.sampleAudioUrl(sid, sm.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 百分比条 + 数字（候选人行的右半部分）。 */
+function pctWidget(pct) {
+  const wrap = el("div", { class: "row", style: { gap: "6px" } });
+  const bar = el("div", { class: "pctbar" });
+  bar.appendChild(el("i", { style: { width: Math.max(2, Math.min(100, Number(pct) || 0)) + "%" } }));
+  wrap.append(bar, el("span", { class: "mono small", text: (Number(pct) || 0).toFixed(0) + "%" }));
+  return wrap;
+}
+
+/**
+ * 说话人组标注弹窗（T-045/T-046）。
+ * @param {object} o
+ * @param {string} o.pid
+ * @param {object} o.card          GET /projects/{pid}/speakers 的一张卡
+ * @param {Array}  o.speakerIndex  全库人员 [{id,name,color}]（用于「选其他人」）
+ * @param {Function} [o.onSaved]   保存成功后刷新页面数据
+ */
+export async function openSpeakerDialog(o) {
+  const pid = o.pid;
+  const card = o.card;
+  const raw = card.speaker_raw;
+  const seg = createSegmentPlayer(pid);
+  const cands = Array.isArray(card.candidates) ? card.candidates : [];
+  const reps = Array.isArray(card.representatives) ? card.representatives : [];
+  const lib = (o.speakerIndex || []).filter((s) => !s.archived);
+
+  // 初始选择：已认名 → 该人；否则取 Top-1 候选；都没有 → 建档
+  let mode = card.speaker_id || cands.length ? "confirm" : "new";
+  let choice = card.speaker_id || (cands[0] ? cands[0].speaker_id : "");
+  const playing = { repId: null, cmpBtn: null };
+
+  const title = card.name
+    ? card.name + " · 说话人 " + raw
+    : "说话人 " + raw + " · " + card.utterance_count + " 段发言";
+
+  const body = el("div");
+
+  // ---- 概览 ----
+  body.appendChild(el("div", { class: "row", style: { marginBottom: "12px" } }, [
+    el("span", { class: "tag " + card.match_state, text: STATE_LABEL[card.match_state] || card.match_state }),
+    el("span", { class: "small muted",
+      text: "共 " + card.utterance_count + " 段 · " + fmtDur(card.duration_ms) + " · 可建库 " + card.enrollable_count + " 段" }),
+    el("span", { class: "small muted mono", text: fmtClock(card.first_ms) + " ~ " + fmtClock(card.last_ms) }),
+  ]));
+
+  // ---- 代表片段试听（共用一个 seg player，同时只播一段）----
+  body.appendChild(el("div", { class: "small muted", text: "代表性片段（时长最长的 3 段）", style: { marginBottom: "6px" } }));
+  const repHost = el("div");
+  const repBtns = new Map();
+  const stopRep = () => {
+    seg.stop();
+    playing.repId = null;
+    for (const [, b] of repBtns) b.textContent = "▶";
+    for (const n of repHost.children) n.classList.remove("playing");
+  };
+  seg.onEnded = stopRep;
+  if (!reps.length) repHost.appendChild(el("div", { class: "small muted", text: "该说话人没有可试听的片段" }));
+  for (const rep of reps) {
+    const btn = el("button", { class: "btn xs", type: "button", text: "▶" });
+    repBtns.set(rep.utterance_id, btn);
+    btn.addEventListener("click", async () => {
+      if (playing.repId === rep.utterance_id) { stopRep(); return; }
+      stopRep();
+      try {
+        await seg.play(rep.start_ms, rep.end_ms);
+        playing.repId = rep.utterance_id;
+        btn.textContent = "⏸";
+        btn.closest(".listen-row").classList.add("playing");
+      } catch (err) { toastError(err); }
+    });
+    repHost.appendChild(el("div", { class: "listen-row" }, [
+      btn,
+      el("span", { class: "mono small muted", text: fmtClock(rep.start_ms) }),
+      el("div", { class: "grow" }, [el("div", { class: "txt", text: rep.text || "（无文本）" })]),
+      el("span", { class: "small muted mono", text: ((rep.duration_ms || 0) / 1000).toFixed(1) + "s" }),
+    ]));
+  }
+  body.appendChild(repHost);
+
+  // ---- 候选人（带百分比 + 试听对比）----
+  body.appendChild(el("div", { class: "divider" }));
+  const radioName = "vs-annotate-" + raw;
+  const candHost = el("div");
+  if (cands.length) {
+    candHost.appendChild(el("div", { class: "small muted", style: { marginBottom: "6px" },
+      text: "系统猜测（百分比 = 声纹相似度经 softmax 归一，Top-" + cands.length + " 合计 100%）" }));
+    for (const c of cands) {
+      const radio = el("input", { type: "radio", name: radioName, value: c.speaker_id });
+      const row = el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
+        radio,
+        el("i", { class: "swatch", style: { background: c.color || "#3b82f6" } }),
+        el("div", { class: "grow" }, [
+          el("strong", { text: c.name || "（未命名）" }),
+          el("div", { class: "txt", text: "声纹相似度 " + (Number(c.score || 0)).toFixed(3) }),
+        ]),
+        pctWidget(c.pct),
+      ]);
+      const cmpBtn = el("button", { class: "btn xs ghost", type: "button", text: "试听对比" });
+      const cmpState = el("span", { class: "small muted", text: "", style: { minWidth: "78px" } });
+      cmpBtn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!reps.length) { toast("没有可对比的当前片段", "info"); return; }
+        stopRep();
+        if (playing.cmpBtn) playing.cmpBtn.disabled = false;
+        cmpBtn.disabled = true;
+        playing.cmpBtn = cmpBtn;
+        try {
+          const sampleUrl = await firstSampleUrl(c.speaker_id);
+          if (!sampleUrl) {
+            toast("「" + (c.name || "该人员") + "」暂无可试听的历史样本", "info");
+            cmpState.textContent = "";
+            return;
+          }
+          // 播放顺序必须在 UI 上明示（TC-055）
+          await playCompare(pid, reps[0], sampleUrl, {
+            onStep: (step) => {
+              cmpState.textContent = step === "current" ? "▶ 当前片段" : step === "candidate" ? "▶ 历史样本" : "✓ 播完";
+              row.classList.toggle("playing", step !== "done");
+              if (step === "done") setTimeout(() => { cmpState.textContent = ""; }, 1600);
+            },
+          });
+        } catch (err) {
+          toastError(err);
+          cmpState.textContent = "";
+        } finally {
+          cmpBtn.disabled = false;
+          if (playing.cmpBtn === cmpBtn) playing.cmpBtn = null;
+        }
+      });
+      row.append(cmpBtn, cmpState);
+      radio.addEventListener("change", () => { mode = "confirm"; choice = c.speaker_id; });
+      if (mode === "confirm" && choice === c.speaker_id) radio.checked = true;
+      candHost.appendChild(row);
+    }
+  } else {
+    candHost.appendChild(el("div", { class: "small muted",
+      text: "声纹库里还没有这个人（首次使用时会这样）—— 请在下方建档。" }));
+  }
+  body.appendChild(candHost);
+
+  // ---- 库里其他人（不在候选里的）----
+  const others = lib.filter((s) => !cands.some((c) => c.speaker_id === s.id));
+  if (others.length) {
+    body.appendChild(el("div", { class: "divider" }));
+    const sel = el("select", {});
+    for (const s of others) sel.appendChild(el("option", { value: s.id, text: s.name }));
+    const otherRadio = el("input", { type: "radio", name: radioName, value: "__other__" });
+    sel.addEventListener("change", () => { mode = "confirm"; choice = sel.value; otherRadio.checked = true; });
+    otherRadio.addEventListener("change", () => { mode = "confirm"; choice = sel.value; });
+    body.appendChild(el("label", { class: "listen-row" }, [
+      otherRadio, el("span", { text: "改判给库里其他人：" }), sel,
+    ]));
+  }
+
+  // ---- 新人建档 ----
+  body.appendChild(el("div", { class: "divider" }));
+  const newRadio = el("input", { type: "radio", name: radioName, value: "__new__" });
+  const nameInput = el("input", { type: "text", placeholder: "姓名（必填）", style: { marginTop: "6px" } });
+  const pickNew = () => { mode = "new"; newRadio.checked = true; };
+  nameInput.addEventListener("input", pickNew);
+  nameInput.addEventListener("focus", pickNew);
+  newRadio.addEventListener("change", () => { mode = "new"; });
+  let chosenColor = card.color || COLOR_CHOICES[(raw - 1) % COLOR_CHOICES.length];
+  const colorRow = el("div", { class: "row", style: { marginTop: "8px", gap: "6px" } });
+  const swatches = [];
+  for (const c of COLOR_CHOICES) {
+    const sw = el("span", {
+      class: "swatch",
+      style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
+               outline: c.toLowerCase() === String(chosenColor).toLowerCase() ? "2px solid #fff" : "none" },
+    });
+    sw.addEventListener("click", () => {
+      chosenColor = c;
+      for (const n of swatches) n.style.outline = "none";
+      sw.style.outline = "2px solid #fff";
+      pickNew();
+    });
+    swatches.push(sw);
+    colorRow.appendChild(sw);
+  }
+  body.appendChild(el("label", { class: "listen-row" }, [
+    newRadio,
+    el("div", { class: "grow" }, [
+      el("div", { text: "这是新的人 → 建档到本地声纹库" }),
+      nameInput,
+      colorRow,
+    ]),
+  ]));
+
+  // ---- 撤销认名 ----
+  const unRadio = el("input", { type: "radio", name: radioName, value: "__unassign__" });
+  unRadio.addEventListener("change", () => { mode = "unassign"; });
+  body.appendChild(el("label", { class: "listen-row" }, [
+    unRadio,
+    el("span", { text: "撤销认名（改回「新说话人」，并剔除已污染的声纹样本）" }),
+  ]));
+
+  // ---- 应用范围 ----
+  const applyBox = el("input", { type: "checkbox", style: { marginRight: "6px" } });
+  applyBox.checked = true;
+  body.appendChild(el("label", { class: "chip", style: { marginTop: "12px" } }, [
+    applyBox, document.createTextNode("应用到该说话人全部 " + card.utterance_count + " 段"),
+  ]));
+  body.appendChild(el("div", { class: "small muted", style: { marginTop: "4px" },
+    text: "取消勾选 → 只改最长的那一句，标记为「手动指定」（不影响整组）。" }));
+
+  const btnSave = el("button", { class: "btn primary", text: "保存" });
+  const d = dialog(title, body, {
+    wide: true,
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
+  });
+  onDialogGone(d.root, () => seg.destroy());
+
+  btnSave.addEventListener("click", async () => {
+    const payload = { apply_all: applyBox.checked };
+    if (!payload.apply_all) {
+      const rep = reps[0];
+      if (!rep) { toast("没有可用于单句改派的片段", "error"); return; }
+      payload.utterance_id = rep.utterance_id;
+    }
+    if (mode === "new") {
+      const nm = nameInput.value.trim();
+      if (!nm) { toast("新建人员请填写姓名", "error"); nameInput.focus(); return; }
+      payload.action = "new";
+      payload.name = nm;
+      payload.color = chosenColor;
+    } else if (mode === "unassign") {
+      payload.action = "unassign";
+    } else {
+      if (!choice) { toast("请选择一个人", "error"); return; }
+      payload.action = "confirm";
+      payload.speaker_id = choice;
+    }
+    btnSave.disabled = true;
+    try {
+      const res = await VS.resolveSpeaker(pid, raw, payload);
+      if (payload.action === "unassign") toast("已撤销认名，剔除样本 " + (res.revoked_samples || 0) + " 条", "ok");
+      else if (!payload.apply_all) toast("已改这一句（手动指定）", "ok");
+      else toast("已应用到 " + (res.applied || card.utterance_count) + " 段", "ok");
+      d.close();
+      if (o.onSaved) await o.onSaved();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnSave.disabled = false;
+    }
+  });
+
+  return d;
+}
+
+/**
+ * 单句改派弹窗：PATCH /utterances/{uid} → match_state=manual + corrected=1（TC-057）。
+ * @param {{pid:string, utt:object, speakerIndex:Array, onSaved?:Function}} o
+ */
+export async function openUttDialog(o) {
+  const pid = o.pid;
+  const utt = o.utt;
+  const seg = createSegmentPlayer(pid);
+  const lib = (o.speakerIndex || []).filter((s) => !s.archived);
+  let chosen = utt.speaker_id || "";
+
+  const body = el("div");
+  body.appendChild(el("div", { class: "listen-row" }, [
+    el("span", { class: "mono small muted", text: fmtClock(utt.start_ms) + " → " + fmtClock(utt.end_ms) }),
+    el("div", { class: "grow" }, [el("div", { class: "txt", style: { whiteSpace: "normal" }, text: utt.text })]),
+  ]));
+  const btnListen = el("button", { class: "btn xs", type: "button", text: "▶ 试听这一句" });
+  const btnText = el("button", { class: "btn xs ghost", type: "button", text: "改文字" });
+  btnListen.addEventListener("click", async () => {
+    if (seg.isPlaying) { seg.stop(); btnListen.textContent = "▶ 试听这一句"; return; }
+    try {
+      await seg.play(utt.start_ms, utt.end_ms);
+      btnListen.textContent = "⏸ 停止";
+    } catch (err) { toastError(err); }
+  });
+  seg.onEnded = () => { btnListen.textContent = "▶ 试听这一句"; };
+  body.appendChild(el("div", { class: "row", style: { margin: "8px 0 12px" } }, [btnListen, btnText]));
+
+  body.appendChild(el("div", { class: "small muted", text: "改判给：", style: { marginBottom: "6px" } }));
+  const listHost = el("div", { style: { maxHeight: "240px", overflowY: "auto" } });
+  if (!lib.length) listHost.appendChild(el("div", { class: "small muted", text: "声纹库为空 —— 请先在说话人卡片里建档。" }));
+  for (const s of lib) {
+    const radio = el("input", { type: "radio", name: "vs-utt-" + utt.id, value: s.id });
+    if (s.id === chosen) radio.checked = true;
+    radio.addEventListener("change", () => { chosen = s.id; });
+    listHost.appendChild(el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
+      radio,
+      el("i", { class: "swatch", style: { background: s.color || "#3b82f6" } }),
+      el("span", { class: "grow", text: s.name }),
+      s.id === utt.speaker_id ? el("span", { class: "tag", text: "当前" }) : null,
+    ]));
+  }
+  body.appendChild(listHost);
+
+  const btnSave = el("button", { class: "btn primary", text: "改判这一句" });
+  const d = dialog("单句改派", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
+  });
+  onDialogGone(d.root, () => seg.destroy());
+
+  btnText.addEventListener("click", () => {
+    d.close();
+    openTextDialog({ pid, utt, onSaved: o.onSaved });
+  });
+
+  btnSave.addEventListener("click", async () => {
+    if (!chosen) { toast("请选择一个人", "error"); return; }
+    btnSave.disabled = true;
+    try {
+      await VS.patchUtterance(pid, utt.id, { speaker_id: chosen });
+      toast("已改判（标记为手动指定）", "ok");
+      d.close();
+      if (o.onSaved) await o.onSaved();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnSave.disabled = false;
+    }
+  });
+  return d;
+}
+
+/** 单句改文字弹窗。 */
+export async function openTextDialog(o) {
+  const pid = o.pid;
+  const utt = o.utt;
+  const ta = el("textarea", { rows: 5, style: { width: "100%" } });
+  ta.value = utt.text || "";
+  const body = el("div", {}, [
+    el("div", { class: "small muted mono", style: { marginBottom: "6px" }, text: fmtClock(utt.start_ms) }),
+    ta,
+  ]);
+  const btnSave = el("button", { class: "btn primary", text: "保存文本" });
+  const d = dialog("修改文字", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
+  });
+  btnSave.addEventListener("click", async () => {
+    const v = ta.value.trim();
+    if (!v) { toast("内容不能为空", "error"); return; }
+    btnSave.disabled = true;
+    try {
+      await VS.patchUtterance(pid, utt.id, { text: v });
+      toast("已保存", "ok");
+      d.close();
+      if (o.onSaved) await o.onSaved();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnSave.disabled = false;
+    }
+  });
+  setTimeout(() => ta.focus(), 60);
+  return d;
+}

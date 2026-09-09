@@ -1,0 +1,342 @@
+/**
+ * api.js —— fetch 封装 + 统一信封拆包 + SSE 客户端 + Toast（H7：同源同端口）
+ *
+ * 后端所有响应都是 {ok:true,data} 或 {ok:false,error_code,message,retryable,detail}。
+ * 这里统一拆包：成功返回 data；失败抛 ApiError（带 error_code），页面只做展示。
+ */
+"use strict";
+
+export class ApiError extends Error {
+  constructor(payload, status) {
+    super(payload.message || "请求失败");
+    this.name = "ApiError";
+    this.code = payload.error_code || "INTERNAL";
+    this.retryable = !!payload.retryable;
+    this.detail = payload.detail || null;
+    this.status = status;
+  }
+}
+
+async function request(method, path, { body, form, raw } = {}) {
+  const init = { method, headers: {} };
+  if (form) {
+    init.body = form; // FormData：不要手动设 Content-Type，浏览器会带 boundary
+  } else if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
+  if (raw) return res;
+  let payload;
+  const text = await res.text();
+  try {
+    payload = text ? JSON.parse(text) : {};
+  } catch {
+    throw new ApiError({ message: `服务端返回非 JSON（HTTP ${res.status}）`, error_code: "INTERNAL" }, res.status);
+  }
+  if (!res.ok || payload.ok === false) {
+    throw new ApiError(payload, res.status);
+  }
+  return payload.data;
+}
+
+export const api = {
+  get: (p, opts) => request("GET", p, opts),
+  post: (p, body, opts) => request("POST", p, { ...opts, body }),
+  postForm: (p, form) => request("POST", p, { form }),
+  patch: (p, body) => request("PATCH", p, { body }),
+  put: (p, body) => request("PUT", p, { body }),
+  del: (p) => request("DELETE", p),
+};
+
+// ---------------- 端点封装（与《03》§3.10 的 32 条一一对应） ----------------
+
+export const VS = {
+  health: () => api.get("/api/health"),
+
+  listProjects: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.limit) q.set("limit", params.limit);
+    if (params.offset) q.set("offset", params.offset);
+    if (params.status) q.set("status", params.status);
+    const s = q.toString();
+    return api.get("/api/projects" + (s ? "?" + s : ""));
+  },
+  createProject: (form) => api.postForm("/api/projects", form),
+  getProject: (pid) => api.get(`/api/projects/${pid}`),
+  renameProject: (pid, name) => api.patch(`/api/projects/${pid}`, { name }),
+  deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
+  importProject: (form) => api.postForm("/api/projects/import", form),
+  exportProject: async (pid) => {
+    const res = await request("POST", `/api/projects/${pid}/export`, { raw: true });
+    if (!res.ok) throw new ApiError({ message: "导出失败" }, res.status);
+    const blob = await res.blob();
+    const cd = res.headers.get("content-disposition") || "";
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+    return { blob, filename: m ? decodeURIComponent(m[1]) : "project.vsproj" };
+  },
+
+  transcript: (pid, words = true) => api.get(`/api/projects/${pid}/transcript?words=${words}`),
+  utterances: (pid, params = {}) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") q.set(k, v);
+    const s = q.toString();
+    return api.get(`/api/projects/${pid}/utterances` + (s ? "?" + s : ""));
+  },
+  patchUtterance: (pid, uid, body) => api.patch(`/api/projects/${pid}/utterances/${uid}`, body),
+
+  audioUrl: (pid) => `/api/projects/${pid}/audio`,
+  peaks: (pid, samples = 4000) => api.get(`/api/projects/${pid}/peaks?samples=${samples}`),
+  segmentUrl: (pid, startMs, endMs) =>
+    `/api/projects/${pid}/segment?start=${Math.round(startMs)}&end=${Math.round(endMs)}`,
+
+  projectSpeakers: (pid) => api.get(`/api/projects/${pid}/speakers`),
+  resolveSpeaker: (pid, raw, body) => api.post(`/api/projects/${pid}/speakers/${raw}/resolve`, body),
+  mergeHints: (pid, onlyOpen = true) => api.get(`/api/projects/${pid}/merge-hints?only_open=${onlyOpen}`),
+  resolveMergeHint: (pid, hid, action) =>
+    api.post(`/api/projects/${pid}/merge-hints/${hid}/resolve`, { action }),
+
+  speakers: (includeArchived = false) => api.get(`/api/speakers?include_archived=${includeArchived}`),
+  speaker: (sid) => api.get(`/api/speakers/${sid}`),
+  sampleAudioUrl: (sid, sampleId) => `/api/speakers/${sid}/samples/${sampleId}/audio`,
+  patchSpeaker: (sid, body) => api.patch(`/api/speakers/${sid}`, body),
+  mergeSpeakers: (sourceId, targetId) =>
+    api.post("/api/speakers/merge", { source_id: sourceId, target_id: targetId }),
+  rebuildSpeaker: (sid) => api.post(`/api/speakers/${sid}/rebuild`, {}),
+  archiveSpeaker: (sid) => api.del(`/api/speakers/${sid}`),
+
+  progress: (pid) => api.get(`/api/projects/${pid}/progress`),
+  retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),
+  cancelTask: (tid) => api.post(`/api/tasks/${tid}/cancel`, {}),
+  eventsUrl: (pid) => `/api/projects/${pid}/events`,
+
+  settings: () => api.get("/api/settings"),
+  putSettings: (values) => api.put("/api/settings", { values }),
+  costs: () => api.get("/api/settings/costs"),
+  tosCleanup: (projectId = null) => {
+    const s = projectId ? `?project_id=${projectId}` : "";
+    return api.post("/api/settings/tos-cleanup" + s, {});
+  },
+};
+
+// ---------------- SSE（断线重连由 EventSource 自身负责，Last-Event-ID 自动带） ----------------
+
+export function subscribeEvents(pid, { onEvent, onError, onEnd } = {}) {
+  let es = null;
+  let closed = false;
+  const connect = () => {
+    if (closed) return;
+    es = new EventSource(VS.eventsUrl(pid));
+    es.addEventListener("progress", (e) => {
+      let ev;
+      try {
+        ev = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (onEvent) onEvent(ev);
+      if (ev.detail && (ev.detail.done || ev.detail.failed)) {
+        if (onEnd) onEnd(ev);
+      }
+    });
+    es.addEventListener("error", (e) => {
+      // 服务端终态后会主动结束流，浏览器把它当 error；此时不再重连
+      if (closed) return;
+      if (es && es.readyState === EventSource.CLOSED) {
+        if (onError) onError(e);
+      }
+    });
+  };
+  connect();
+  return {
+    close() {
+      closed = true;
+      if (es) es.close();
+      es = null;
+    },
+    get raw() {
+      return es;
+    },
+  };
+}
+
+// ---------------- 通用 UI 工具 ----------------
+
+let toastHost = null;
+export function toast(message, kind = "info", ms = 3200) {
+  if (!toastHost) {
+    toastHost = document.createElement("div");
+    toastHost.className = "toast-host";
+    document.body.appendChild(toastHost);
+  }
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  toastHost.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  setTimeout(() => {
+    el.classList.remove("show");
+    setTimeout(() => el.remove(), 260);
+  }, ms);
+}
+
+export function toastError(err) {
+  const msg = err instanceof ApiError
+    ? `${err.message}${err.code ? ` [${err.code}]` : ""}`
+    : String((err && err.message) || err);
+  toast(msg, "error", 5200);
+}
+
+/** ms → mm:ss / h:mm:ss（与后端 util/timefmt 同口径） */
+export function fmtClock(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "--:--";
+  const total = Math.max(0, Math.floor(Number(ms) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+}
+
+export function fmtDur(ms) {
+  if (!ms) return "0 秒";
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m} 分 ${sec % 60} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+export function fmtSize(bytes) {
+  if (!bytes) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = Number(bytes);
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${u[i]}`;
+}
+
+export function fmtDate(sec) {
+  if (!sec) return "—";
+  const d = new Date(Number(sec) * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export const STATUS_LABEL = {
+  created: "已创建",
+  processing: "处理中",
+  completed_named: "已完成",
+  completed_need_review: "待确认",
+  finalized: "已定稿",
+  failed: "失败",
+};
+
+export const STATE_LABEL = {
+  auto: "已认名",
+  candidate: "待确认",
+  new: "新说话人",
+  manual: "手动指定",
+  short_follow: "跟随同组",
+};
+
+export const STAGE_LABELS = {
+  1: "解析音频",
+  2: "上传云端中转",
+  3: "云端转写",
+  4: "解析逐字稿",
+  5: "按说话人切片",
+  6: "提取声纹",
+  7: "声纹认名",
+  8: "清理云端副本",
+};
+
+export function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "html") node.innerHTML = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+    else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+    else node.setAttribute(k, v);
+  }
+  const list = Array.isArray(children) ? children : [children];
+  for (const c of list) {
+    if (c === null || c === undefined || c === false) continue;
+    node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+  }
+  return node;
+}
+
+export function qs(name) {
+  return new URLSearchParams(location.search).get(name);
+}
+
+/**
+ * 顶栏健康指示灯：所有页面共用（H7：同源同端口，只探测 /api/health）。
+ * 顺带把「服务不可达」变成一句人话，而不是让页面各处各自失败。
+ */
+export async function initChrome(opts = {}) {
+  const pill = document.getElementById("health");
+  const txt = document.getElementById("health-text");
+  const paint = (state, label) => {
+    if (!pill || !txt) return;
+    pill.className = "health-pill " + (state === "ok" ? "ok" : state === "bad" ? "bad" : "");
+    txt.textContent = label;
+  };
+  const probe = async () => {
+    try {
+      const res = await fetch("/api/health", { cache: "no-store" });
+      const h = res.ok ? await res.json() : null;
+      // /api/health 直接返回裸对象（非 ok 信封），这是刻意的：容器探针不依赖业务层
+      if (h && h.status === "ok") {
+        paint("ok", `运行中 v${h.version}`);
+        return h;
+      }
+      paint("bad", h ? "降级" : "服务异常");
+      return h;
+    } catch {
+      paint("bad", "服务未启动");
+      return null;
+    }
+  };
+  const h = await probe();
+  if (opts.interval !== 0) setInterval(() => probe(), opts.interval || 30000);
+  return h;
+}
+
+/** 当前 URL 的 ?id= 参数（工程详情页用）。 */
+export function pidFromUrl() {
+  return qs("id") || location.hash.replace(/^#\/?/, "") || "";
+}
+
+/** 弹窗骨架：返回 {root, close}；点击遮罩或 Esc 关闭。 */
+export function dialog(titleText, bodyNode, opts = {}) {
+  const root = el("div", { class: "modal-mask" });
+  const box = el("div", { class: "modal" + (opts.wide ? " modal-wide" : "") });
+  const title = el("div", { class: "modal-title", text: titleText });
+  const closeBtn = el("button", { class: "modal-close", text: "✕", onclick: () => close() });
+  box.append(title, closeBtn, bodyNode);
+  if (opts.footer) box.appendChild(el("div", { class: "modal-footer" }, opts.footer));
+  root.appendChild(box);
+  document.body.appendChild(root);
+  requestAnimationFrame(() => root.classList.add("show"));
+  const onKey = (e) => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", onKey);
+  root.addEventListener("mousedown", (e) => {
+    if (e.target === root && opts.dismissable !== false) close();
+  });
+  function close() {
+    document.removeEventListener("keydown", onKey);
+    root.classList.remove("show");
+    setTimeout(() => root.remove(), 200);
+  }
+  return { root, box, close };
+}

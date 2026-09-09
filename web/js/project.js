@@ -1,0 +1,543 @@
+/**
+ * project.js —— 工程详情页装配（T-028~T-052，页面唯一入口）
+ *
+ * 负责把三个模块拼成一个工作台：
+ *   player.js     波形 + 说话人色块 + 播放控制
+ *   transcript.js 虚拟滚动逐字稿 + 双向跟随 + 卡拉OK
+ *   annotate.js   标注弹窗
+ * 外加：进度面板（处理中/失败可续跑）、筛选、搜索、说话人卡片、合并提示、导出/改名/删除。
+ *
+ * 数据只拉两次：/projects/{pid}（工程+统计）、/transcript（全量逐字稿+人员索引）、
+ * /speakers（说话人卡片）。标注保存后整体重拉，保证视图与库一致（不本地打补丁）。
+ */
+"use strict";
+
+import {
+  STATE_LABEL, STATUS_LABEL, VS, dialog, el, fmtClock, fmtDate, fmtDur, fmtSize,
+  initChrome, pidFromUrl, toast, toastError,
+} from "./api.js";
+import { createPlayer } from "./player.js";
+import { createProgressPanel } from "./progress.js";
+import { createTranscript } from "./transcript.js";
+import { openSpeakerDialog, openTextDialog, openUttDialog } from "./annotate.js";
+
+const PID = pidFromUrl();
+const byId = (id) => document.getElementById(id);
+
+// ---------------- 页面状态（单例，随重拉更新）----------------
+const S = {
+  project: null,
+  transcript: null,
+  spkCards: null,
+  hints: [],
+  library: [],          // 全库人员（标注弹窗用：/transcript 的 speaker_index 不含 archived 标记）
+  player: null,
+  list: null,
+  progressPanel: null,
+  filter: { kind: "all", value: null },   // kind: all | speaker | raw | state
+  query: "",
+};
+
+/** 给一行 utterance 补上展示字段（颜色/姓名/百分比/标记），transcript 直接用。 */
+function decorate(u, speakerIndex) {
+  const sid = u.speaker_id;
+  const info = sid ? speakerIndex[sid] : null;
+  const raw = u.speaker_raw;
+  const color = info ? info.color : rawColor(raw);
+  const name = info ? info.name : null;
+  const top = Array.isArray(u.candidates) && u.candidates.length ? u.candidates[0] : null;
+  const flags = [];
+  if (u.corrected) flags.push({ text: "已改判", cls: "manual" });
+  if (!u.enrollable && u.match_state === "short_follow") flags.push({ text: "短片段·继承上一句", cls: "short_follow" });
+  else if (!u.enrollable) flags.push({ text: "不可建库", cls: "" });
+  if (u.quality !== null && u.quality !== undefined && Number(u.quality) < 0.35) {
+    flags.push({ text: "音质偏低", cls: "candidate" });
+  }
+  return {
+    ...u,
+    color,
+    name: name || "说话人 " + raw,
+    flags,
+    hasFlags: flags.length > 0,
+    stateTag: u.match_state && u.match_state !== "auto" ? (STATE_LABEL[u.match_state] || u.match_state) : "",
+    // 待确认 → 显示 Top-1 候选与百分比；已认名 → 显示认名时的置信度
+    pctText: u.match_state === "candidate" && top
+      ? top.pct.toFixed(0) + "% → " + (top.name || "?")
+      : (u.match_state === "auto" && u.confidence ? (Number(u.confidence) * 100).toFixed(0) + "%" : ""),
+    durationText: u.seg_dur_ms ? (u.seg_dur_ms / 1000).toFixed(1) + "s" : "",
+  };
+}
+
+// raw 编号的稳定配色（与后端 SPEAKER_PALETTE 同序，未认名时用）
+const PALETTE = ["#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
+  "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1"];
+function rawColor(raw) { return PALETTE[((Number(raw) || 1) - 1) % PALETTE.length]; }
+
+// ---------------- 数据加载 ----------------
+
+async function loadAll({ keepScroll = false } = {}) {
+  const prev = keepScroll && S.list ? byId("scroller").scrollTop : 0;
+  const [proj, tr, spk, hints, lib] = await Promise.all([
+    VS.getProject(PID),
+    VS.transcript(PID, true),
+    VS.projectSpeakers(PID),
+    VS.mergeHints(PID, true).catch(() => ({ hints: [] })),
+    VS.speakers(false).catch(() => ({ items: [] })),
+  ]);
+  S.project = proj;
+  S.transcript = tr;
+  S.spkCards = spk;
+  S.hints = hints.hints || [];
+  S.library = (lib.items || []).map((s) => ({ id: s.id, name: s.name, color: s.color, archived: s.archived }));
+  renderHeader();
+  renderFilters();
+  renderRows();
+  renderSpeakerPanel();
+  renderInfo();
+  renderRegions();
+  if (keepScroll && S.list) byId("scroller").scrollTop = prev;
+}
+
+function renderRows() {
+  const tr = S.transcript;
+  if (!tr) return;
+  const idx = tr.speaker_index || {};
+  const rows = tr.utterances.map((u) => decorate(u, idx));
+  if (!S.list) {
+    S.list = createTranscript({
+      scroller: byId("scroller"),
+      vpad: byId("vpad"),
+      onRowClick: (u) => onRowClick(u),
+      onRowDblClick: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
+    });
+  }
+  S.list.setRows(rows);
+  applyFilterTo();
+  const st = S.list.getStats();
+  byId("t-foot").textContent =
+    "共 " + tr.stats.utterance_count + " 句 · " + tr.stats.word_count + " 词 · " +
+    tr.stats.char_count + " 字 · 当前显示 " + st.visible + " 句";
+}
+
+function libSpeakers() {
+  // 优先用全库（跨工程复用）；库里没人时回落到本工程涉及的人员
+  if (S.library.length) return S.library;
+  const tr = S.transcript;
+  if (!tr) return [];
+  const idx = tr.speaker_index || {};
+  return Object.entries(idx).map(([id, v]) => ({ id, name: v.name, color: v.color, archived: false }));
+}
+
+function applyFilterTo() {
+  if (!S.list) return;
+  const f = S.filter;
+  S.list.setFilter((u) => {
+    if (f.kind === "speaker") return u.speaker_id === f.value;
+    if (f.kind === "raw") return u.speaker_raw === f.value;
+    if (f.kind === "state") return u.match_state === f.value;
+    return true;
+  });
+  S.list.setQuery(S.query);
+  const st = S.list.getStats();
+  const q = S.query.trim();
+  byId("q-info").textContent = q
+    ? "命中 " + st.visible + " 句（含「" + q + "」）"
+    : (f.kind === "all" ? "" : "已筛选 " + st.visible + " / " + st.total + " 句");
+}
+
+// ---------------- 头部 ----------------
+
+function renderHeader() {
+  const p = S.project;
+  document.title = "VoiceScribe · " + p.name;
+  byId("p-name").textContent = p.name;
+  const st = S.transcript ? S.transcript.stats : p.stats;
+  byId("p-sub").textContent =
+    fmtDur(p.duration_ms) + " · " + fmtSize(p.size_bytes) + " · " +
+    (p.source_kind === "video" ? "视频（已抽音轨）" : "音频") + " · " +
+    (st ? st.speaker_count + " 个说话人 · " + st.utterance_count + " 句" : "") +
+    " · 创建于 " + fmtDate(p.created_at);
+  const pending = S.spkCards ? S.spkCards.pending_count : 0;
+  byId("p-status").replaceChildren(
+    el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
+    pending ? el("span", { class: "tag candidate", text: pending + " 段待确认" }) : null,
+    p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
+  );
+  // 处理中 / 失败：显示进度面板（可续跑）
+  const panel = byId("progress-panel");
+  const needProgress = p.status === "processing" || p.status === "created" || p.status === "failed";
+  if (needProgress) {
+    panel.classList.remove("hidden");
+    if (!S.progressPanel) {
+      S.progressPanel = createProgressPanel(panel, PID, { onTerminal: () => reload() });
+      S.progressPanel.start().catch((err) => toastError(err));
+    }
+  } else {
+    panel.classList.add("hidden");
+    if (S.progressPanel) { S.progressPanel.destroy(); S.progressPanel = null; }
+  }
+}
+
+// ---------------- 筛选条 ----------------
+
+function renderFilters() {
+  const host = byId("filters");
+  const cards = S.spkCards ? S.spkCards.cards : [];
+  const counts = S.transcript ? S.transcript.match_states : {};
+  const chips = [];
+
+  chips.push(chip("全部", S.filter.kind === "all", () => setFilter({ kind: "all", value: null }),
+    S.transcript ? S.transcript.stats.utterance_count : 0));
+
+  // 按说话人（raw 分组，和右侧卡片一一对应）
+  for (const c of cards) {
+    const on = S.filter.kind === "raw" && S.filter.value === c.speaker_raw;
+    const label = (c.name || "说话人 " + c.speaker_raw);
+    chips.push(chipDot(label, c.color || rawColor(c.speaker_raw), on,
+      () => setFilter({ kind: "raw", value: c.speaker_raw }), c.utterance_count));
+  }
+  // 认名状态
+  for (const key of ["candidate", "new", "manual", "auto", "short_follow"]) {
+    const n = counts[key] || 0;
+    if (!n) continue;
+    const on = S.filter.kind === "state" && S.filter.value === key;
+    chips.push(chipTag(STATE_LABEL[key] || key, key, on, () => setFilter({ kind: "state", value: key }), n));
+  }
+  host.replaceChildren(...chips);
+}
+
+function chip(label, on, onClick, count) {
+  const node = el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+    document.createTextNode(label),
+    count !== undefined && count !== null ? el("span", { class: "cnt", text: String(count) }) : null,
+  ]);
+  return node;
+}
+function chipDot(label, color, on, onClick, count) {
+  return el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+    el("i", { class: "swatch", style: { background: color } }),
+    document.createTextNode(label),
+    el("span", { class: "cnt", text: String(count || 0) }),
+  ]);
+}
+function chipTag(label, cls, on, onClick, count) {
+  return el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+    el("span", { class: "tag " + cls, text: label }),
+    el("span", { class: "cnt", text: String(count || 0) }),
+  ]);
+}
+function setFilter(f) { S.filter = f; renderFilters(); applyFilterTo(); }
+
+// ---------------- 右侧说话人卡片 ----------------
+
+function renderSpeakerPanel() {
+  const host = byId("spk-list");
+  const spk = S.spkCards;
+  byId("spk-pending").textContent = spk && spk.pending_count ? "(" + spk.pending_count + " 段待确认)" : "";
+  const cards = (spk && spk.cards) || [];
+  if (!cards.length) {
+    host.replaceChildren(el("div", { class: "empty small", text: "还没有说话人数据" }));
+  } else {
+    host.replaceChildren(...cards.map((c) => speakerCard(c)));
+  }
+  renderMergeHints();
+}
+
+function speakerCard(c) {
+  const color = c.color || rawColor(c.speaker_raw);
+  const node = el("div", { class: "spk-card", style: { borderLeftColor: color } });
+  const head = el("div", { class: "head" }, [
+    el("i", { class: "swatch", style: { background: color, width: "12px", height: "12px" } }),
+    el("span", { class: "who", text: c.name || "说话人 " + c.speaker_raw }),
+    el("span", { class: "tag " + c.match_state, text: STATE_LABEL[c.match_state] || c.match_state }),
+    el("span", { class: "spacer", style: { flex: "1" } }),
+    c.confidence ? el("span", { class: "mono small muted", text: (Number(c.confidence) * 100).toFixed(0) + "%" }) : null,
+  ]);
+  node.appendChild(head);
+  node.appendChild(el("div", { class: "stats" }, [
+    el("span", { text: c.utterance_count + " 段" }),
+    el("span", { text: fmtDur(c.duration_ms) }),
+    el("span", { text: "可建库 " + c.enrollable_count }),
+    el("span", { text: fmtClock(c.first_ms) + " 起" }),
+  ]));
+
+  // 候选（待确认时最有用的信息）
+  if (Array.isArray(c.candidates) && c.candidates.length && !c.speaker_id) {
+    const box = el("div", { class: "cands" });
+    for (const cand of c.candidates) {
+      const bar = el("div", { class: "pctbar" });
+      bar.appendChild(el("i", { style: { width: Math.max(2, Math.min(100, cand.pct || 0)) + "%" } }));
+      box.appendChild(el("div", { class: "cand-row" }, [
+        el("i", { class: "swatch", style: { background: cand.color || "#3b82f6" } }),
+        el("span", { text: cand.name || "（未命名）" }),
+        el("span", { class: "spacer", style: { flex: "1" } }),
+        bar,
+        el("span", { class: "mono", text: (cand.pct || 0).toFixed(0) + "%" }),
+      ]));
+    }
+    node.appendChild(box);
+  }
+
+  const acts = el("div", { class: "acts" });
+  const btnMain = el("button", {
+    class: "btn sm " + (c.speaker_id ? "ghost" : "primary"),
+    text: c.speaker_id ? "改标注" : (c.candidates && c.candidates.length ? "确认身份" : "建档命名"),
+  });
+  btnMain.addEventListener("click", () =>
+    openSpeakerDialog({ pid: PID, card: c, speakerIndex: libSpeakers(), onSaved: reload }));
+  acts.appendChild(btnMain);
+  const btnJump = el("button", { class: "btn sm ghost", text: "跳到首段" });
+  btnJump.addEventListener("click", () => {
+    if (S.player) S.player.seekMs(c.first_ms, { play: false });
+    setFilter({ kind: "raw", value: c.speaker_raw });
+  });
+  acts.appendChild(btnJump);
+  node.appendChild(acts);
+  node.addEventListener("dblclick", () =>
+    openSpeakerDialog({ pid: PID, card: c, speakerIndex: libSpeakers(), onSaved: reload }));
+  return node;
+}
+
+function renderMergeHints() {
+  const host = byId("merge-hints");
+  if (!S.hints.length) {
+    host.replaceChildren(el("div", { class: "small muted",
+      text: "未检测到「同一个人被拆成两个编号」的情况（相似度阈值 0.85）。" }));
+    return;
+  }
+  const cards = new Map((S.spkCards.cards || []).map((c) => [c.speaker_raw, c]));
+  const nodes = [el("div", { class: "small muted", style: { marginBottom: "6px" },
+    text: "可能是同一个人（声纹高度相似）：" })];
+  for (const h of S.hints) {
+    const a = cards.get(h.speaker_raw_a);
+    const b = cards.get(h.speaker_raw_b);
+    const row = el("div", { class: "card tight", style: { marginBottom: "8px" } }, [
+      el("div", { class: "small" }, [
+        el("strong", { text: (a && a.name) || "说话人 " + h.speaker_raw_a }),
+        document.createTextNode(" ≈ "),
+        el("strong", { text: (b && b.name) || "说话人 " + h.speaker_raw_b }),
+        el("span", { class: "mono muted", text: "  cos " + Number(h.cos).toFixed(3) }),
+      ]),
+      el("div", { class: "row", style: { marginTop: "6px", gap: "6px" } }, [
+        el("button", { class: "btn xs", text: "合并", onclick: () => doHint(h.id, "merge") }),
+        el("button", { class: "btn xs ghost", text: "忽略", onclick: () => doHint(h.id, "dismiss") }),
+      ]),
+    ]);
+    nodes.push(row);
+  }
+  host.replaceChildren(...nodes);
+}
+
+async function doHint(hid, action) {
+  try {
+    await VS.resolveMergeHint(PID, hid, action);
+    toast(action === "merge" ? "已合并两个说话人编号" : "已忽略", "ok");
+    await reload();
+  } catch (err) { toastError(err); }
+}
+
+function renderInfo() {
+  const p = S.project;
+  const st = S.transcript ? S.transcript.stats : p.stats;
+  const ms = S.transcript ? S.transcript.match_states : {};
+  const rows = [
+    ["状态", STATUS_LABEL[p.status] || p.status],
+    ["时长", fmtDur(p.duration_ms)],
+    ["句 / 词 / 字", (st ? st.utterance_count + " / " + st.word_count + " / " + st.char_count : "—")],
+    ["说话人", st ? st.speaker_count + " 个（短片段 " + st.short_seg_count + " 段）" : "—"],
+    ["已认名", (ms.auto || 0) + " 段 · 手动改判 " + (ms.manual || 0) + " 段"],
+    ["待确认", (ms.candidate || 0) + " 段 · 新人 " + (ms.new || 0) + " 段"],
+    ["云端模型", "Doubao-录音文件识别 2.0（ssd_version=" + (p.ssd_version || "300") + "）"],
+    ["云端副本", p.tos_cleaned ? "已清理（处理完即删）" : "仍在中转桶"],
+    ["本工程费用", p.cost_yuan ? "¥" + Number(p.cost_yuan).toFixed(3) : "¥0（本地重算，未调用云端）"],
+    ["热词", (p.hotwords || []).length ? (p.hotwords || []).join("、") : "无（下次处理会自动带上已建档人名）"],
+  ];
+  const kv = el("dl", { class: "kv" });
+  for (const [k, v] of rows) {
+    kv.appendChild(el("dt", { text: k }));
+    kv.appendChild(el("dd", { text: String(v) }));
+  }
+  byId("p-info").replaceChildren(
+    el("h2", { style: { marginTop: "0" }, text: "工程信息" }), kv);
+}
+
+// ---------------- 播放器 + 色块 ----------------
+
+async function initPlayer() {
+  const p = S.project;
+  if (!p.duration_ms) return;
+  let peaks = null;
+  try {
+    const pk = await VS.peaks(PID, 4000);
+    peaks = pk.peaks;
+  } catch { peaks = null; }   // 没 peaks 也让 wavesurfer 自己解码
+
+  S.player = await createPlayer({
+    pid: PID,
+    container: byId("wave"),
+    durationMs: p.duration_ms,
+    peaks,
+  });
+  S.player.wireToolbar({
+    play: "btn-play", back5: "btn-back5", fwd5: "btn-fwd5",
+    tCur: "t-cur", tDur: "t-dur", rate: "sel-rate",
+  });
+  // 音 → 稿：跟随 + 卡拉OK
+  S.player.onTime((sec) => { if (S.list) S.list.onTime(sec); });
+  // 色块点击 → 跳到该说话人下一段
+  S.player.onRegionClick((meta) => {
+    if (!S.list) return;
+    const view = S.list.view;
+    const t = S.player.getTime() * 1000;
+    const next = view.find((u) => u.speaker_raw === meta.speakerRaw && u.start_ms > t + 200) ||
+      view.find((u) => u.speaker_raw === meta.speakerRaw);
+    if (next) { S.player.seekMs(next.start_ms); S.list.scrollToUtt(next.id); }
+  });
+  renderRegions();
+
+  byId("opt-karaoke").addEventListener("change", (e) => S.list && S.list.setKaraoke(e.target.checked));
+  byId("opt-follow").addEventListener("change", (e) => S.list && S.list.setFollow(e.target.checked));
+  byId("opt-regions").addEventListener("change", (e) => S.player && S.player.setRegionsVisible(e.target.checked));
+}
+
+function renderRegions() {
+  if (!S.player || !S.transcript) return;
+  const idx = S.transcript.speaker_index || {};
+  const cards = new Map(((S.spkCards && S.spkCards.cards) || []).map((c) => [c.speaker_raw, c]));
+  const utts = S.transcript.utterances.map((u) => {
+    const c = cards.get(u.speaker_raw);
+    const info = u.speaker_id ? idx[u.speaker_id] : null;
+    return {
+      start_ms: u.start_ms,
+      end_ms: u.end_ms,
+      speaker_raw: u.speaker_raw,
+      color: (info && info.color) || (c && c.color) || rawColor(u.speaker_raw),
+      name: (info && info.name) || (c && c.name) || "说话人 " + u.speaker_raw,
+    };
+  });
+  S.player.renderRegions(utts, { visible: byId("opt-regions").checked });
+}
+
+// ---------------- 行交互：稿 → 音 ----------------
+
+function onRowClick(u, ev) {
+  if (!S.player) return;
+  // 点到标记按钮区域不触发跳转（预留：将来行内加按钮）
+  S.player.seekMs(u.start_ms, { play: true });
+  if (S.list) S.list.scrollToUtt(u.id);
+  if (ev && ev.altKey) {
+    openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload });
+  }
+}
+
+// ---------------- 头部按钮 ----------------
+
+async function reload() {
+  try {
+    await loadAll({ keepScroll: true });
+  } catch (err) { toastError(err); }
+}
+
+function wireHeader() {
+  byId("btn-export").addEventListener("click", async () => {
+    const btn = byId("btn-export");
+    btn.disabled = true;
+    btn.textContent = "打包中…";
+    try {
+      const { blob, filename } = await VS.exportProject(PID);
+      const url = URL.createObjectURL(blob);
+      const a = el("a", { href: url, download: filename });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast("已导出 " + filename, "ok");
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "导出";
+    }
+  });
+
+  byId("btn-rename").addEventListener("click", async () => {
+    const input = el("input", { type: "text", style: { width: "100%" } });
+    input.value = S.project.name;
+    const body = el("div", {}, [el("label", { class: "field" }, [el("span", { text: "工程名" }), input])]);
+    const btnSave = el("button", { class: "btn primary", text: "保存" });
+    const d = dialog("改工程名", body, {
+      footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
+    });
+    const submit = async () => {
+      const v = input.value.trim();
+      if (!v) { toast("名称不能为空", "error"); return; }
+      btnSave.disabled = true;
+      try {
+        await VS.renameProject(PID, v);
+        d.close();
+        toast("已改名", "ok");
+        await reload();
+      } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
+    };
+    btnSave.addEventListener("click", submit);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    setTimeout(() => { input.focus(); input.select(); }, 60);
+  });
+
+  byId("btn-delete").addEventListener("click", async () => {
+    const p = S.project;
+    const body = el("div", {}, [
+      el("p", { text: "将删除工程「" + p.name + "」及其音频、逐字稿、任务记录。" }),
+      el("p", { class: "small muted",
+        text: "声纹库里已建档的人员会保留（全局库，跨工程复用）。此操作不可撤销，建议先导出一份 .vsproj。" }),
+    ]);
+    const btnDel = el("button", { class: "btn bad", text: "确认删除" });
+    const d = dialog("删除工程", body, {
+      dismissable: false,
+      footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnDel],
+    });
+    btnDel.addEventListener("click", async () => {
+      btnDel.disabled = true;
+      try {
+        await VS.deleteProject(PID, true);
+        toast("已删除", "ok");
+        setTimeout(() => { location.href = "/"; }, 500);
+      } catch (err) { toastError(err); btnDel.disabled = false; }
+    });
+  });
+}
+
+function wireSearch() {
+  const q = byId("q");
+  let timer = 0;
+  q.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { S.query = q.value; applyFilterTo(); }, 180);
+  });
+  q.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { q.value = ""; S.query = ""; applyFilterTo(); }
+  });
+}
+
+// ---------------- 启动 ----------------
+
+async function main() {
+  initChrome();
+  if (!PID) { location.href = "/"; return; }
+  wireHeader();
+  wireSearch();
+  window.addEventListener("resize", () => { if (S.list) S.list.resize(); });
+  try {
+    await loadAll();
+    if (S.project.status === "processing" || S.project.status === "created") {
+      // 处理中：逐字稿还没有，等终态后自动重拉（progress 面板的 onTerminal）
+      toast("正在处理，完成后会自动加载逐字稿", "info");
+    }
+    await initPlayer();
+  } catch (err) {
+    toastError(err);
+    byId("p-name").textContent = "加载失败";
+  }
+}
+
+main();

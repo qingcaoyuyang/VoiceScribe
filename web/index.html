@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 工程</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/" class="active">工程</a>
+      <a href="/speakers.html">声纹库</a>
+      <a href="/settings.html">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap wrap-wide">
+    <div class="page-head">
+      <div>
+        <h1>工程</h1>
+        <p class="sub">一段录音 = 一个工程。上传后自动排队处理，全程可在详情页看进度。</p>
+      </div>
+      <span class="spacer"></span>
+      <button class="btn ghost" id="btn-import">导入 .vsproj</button>
+      <input type="file" id="import-file" accept=".vsproj,.zip" class="hidden" />
+      <button class="btn primary" id="btn-upload">＋ 新建工程</button>
+      <input type="file" id="upload-file" class="hidden"
+             accept=".mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.amr,.mp4,.mov,.mkv,.avi,.webm,.flv,.wmv" multiple />
+    </div>
+
+    <div class="drop" id="drop">
+      <div style="font-size:26px;margin-bottom:6px;">🎙️</div>
+      <div><strong>把录音/录像拖进来</strong>，或点右上角「新建工程」选择文件</div>
+      <div class="small" style="margin-top:6px;">
+        支持 mp3 / wav / m4a / flac / mp4 / mov 等；视频会自动分离音轨。单文件 ≤512MB、≤5 小时。
+      </div>
+    </div>
+
+    <div id="queue-note" class="card tight hidden" style="margin-top:14px;"></div>
+
+    <h2>全部工程 <span class="muted small" id="count"></span></h2>
+    <div class="filters" id="status-filter"></div>
+    <div id="list"></div>
+  </main>
+
+  <script type="module" src="/js/list.js"></script>
+</body>
+</html>

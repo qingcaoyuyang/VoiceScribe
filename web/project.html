@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 工程详情</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/">工程</a>
+      <a href="/speakers.html">声纹库</a>
+      <a href="/settings.html">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap wrap-wide">
+    <div class="page-head">
+      <a class="btn ghost sm" href="/">← 返回</a>
+      <div style="min-width:0;">
+        <h1 id="p-name">加载中…</h1>
+        <p class="sub" id="p-sub"></p>
+      </div>
+      <span class="spacer"></span>
+      <span id="p-status"></span>
+      <button class="btn ghost sm" id="btn-export">导出</button>
+      <button class="btn ghost sm" id="btn-rename">改名</button>
+      <button class="btn bad sm" id="btn-delete">删除</button>
+    </div>
+
+    <!-- 处理中：进度面板 -->
+    <section class="card" id="progress-panel" style="margin-bottom:14px;"></section>
+
+    <div class="detail">
+      <!-- 左：播放器 + 逐字稿 -->
+      <div style="min-width:0;">
+        <section class="card player-panel" id="player-panel">
+          <div class="wave-box"><div id="wave"></div></div>
+          <div class="wave-toolbar">
+            <button class="btn primary sm" id="btn-play">▶ 播放</button>
+            <button class="btn ghost sm" id="btn-back5">↺ 5s</button>
+            <button class="btn ghost sm" id="btn-fwd5">5s ↻</button>
+            <span class="time-now"><b id="t-cur">00:00</b> / <span id="t-dur">00:00</span></span>
+            <span class="spacer" style="flex:1;"></span>
+            <label class="chip"><input type="checkbox" id="opt-karaoke" checked style="margin-right:5px;" />逐词跟随</label>
+            <label class="chip"><input type="checkbox" id="opt-follow" checked style="margin-right:5px;" />自动滚动</label>
+            <label class="chip"><input type="checkbox" id="opt-regions" checked style="margin-right:5px;" />说话人色块</label>
+            <select id="sel-rate" title="播放速度">
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="card" style="margin-top:14px;">
+          <div class="filters" id="filters"></div>
+          <div class="row" style="margin-bottom:10px;">
+            <input type="text" id="q" placeholder="搜索逐字稿内容…" style="flex:1;min-width:200px;" />
+            <span class="small muted" id="q-info"></span>
+          </div>
+          <div class="scroller" id="scroller"><div class="vpad" id="vpad"></div></div>
+          <div class="small muted" style="margin-top:8px;" id="t-foot"></div>
+        </section>
+      </div>
+
+      <!-- 右：说话人卡片 -->
+      <aside>
+        <section class="card">
+          <h2 style="margin-top:0;">说话人 <span class="muted small" id="spk-pending"></span></h2>
+          <div class="spk-list" id="spk-list"></div>
+          <div id="merge-hints" style="margin-top:12px;"></div>
+        </section>
+        <section class="card" style="margin-top:14px;" id="p-info"></section>
+      </aside>
+    </div>
+  </main>
+
+  <script src="/vendor/wavesurfer.min.js"></script>
+  <script src="/vendor/wavesurfer-regions.min.js"></script>
+  <script type="module" src="/js/project.js"></script>
+</body>
+</html>
