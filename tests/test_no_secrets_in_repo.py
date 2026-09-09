@@ -5,7 +5,9 @@
   * 工作区所有文本文件不得含 .env 里的真实凭据值；
   * .env.example 只允许占位符；
   * 代码与日志配置里凭据必须打码（mask 行为 + safe_summary 不含明文）。
-git 历史扫描不在这里做（慢且已知有 2 个历史提交含凭据，见交付报告的轮换建议）。
+git 历史扫描不在这里做（git log -p 全量扫描太慢，不适合每次回归都跑）；
+历史侧由 scripts/check_no_secrets.py 承担，交付前已用 git-filter-repo 把
+误入 doctest 的语音 API Key 从全部历史中替换为占位符，扫描现为全绿。
 """
 
 from __future__ import annotations
