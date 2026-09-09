@@ -195,3 +195,43 @@ def test_stop_sh_kills_live_process_recorded_in_pid_file(tmp_path: Path) -> None
         if dummy.poll() is None:
             dummy.kill()
             dummy.wait(timeout=5)
+
+
+@needs_bash
+def test_start_sh_preflights_required_commands() -> None:
+    """start.sh 必须在自检之前先确认 uv/curl/lsof 存在，并补齐常见安装目录到 PATH。
+
+    实测到的误导路径：uv 装在 ~/.local/bin，但从精简 PATH 的环境里跑 start.sh 时
+    找不到 uv，旧版本直接打印「✗ 自检未通过」，用户会误以为是凭据或 ffmpeg 坏了。
+    """
+
+    body = (REPO_ROOT / "start.sh").read_text(encoding="utf-8")
+    for cmd in ("uv", "curl", "lsof"):
+        assert f"require_cmd {cmd}" in body, f"start.sh 未预检 {cmd}"
+    # PATH 补齐要覆盖 uv 的默认安装目录，否则预检在精简 PATH 下仍然找不到 uv
+    assert ".local/bin" in body, "start.sh 未把 ~/.local/bin 补进 PATH（uv 默认装在这里）"
+    # 预检必须发生在 selftest 之前：否则报错误导（先说缺 uv，而不是笼统的自检失败）
+    assert body.index("require_cmd uv") < body.index("src.cli selftest"), \
+        "命令预检必须排在 selftest 之前"
+
+
+@needs_bash
+def test_start_sh_reports_missing_uv_with_actionable_hint(tmp_path: Path) -> None:
+    """动态验证：环境里确实没有 uv 时，start.sh 要 exit 1 且给出安装指引，不启服务。
+
+    用 bogus HOME + 不含 uv 的 PATH 复现「找不到 uv」的场景。脚本会在 require_cmd 处
+    就退出，根本走不到 selftest / 启动，因此这条用例安全、快速、无副作用。
+    """
+
+    bogus_home = tmp_path / "home"
+    bogus_home.mkdir()
+    env = {"HOME": str(bogus_home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    r = subprocess.run([_bash(), str(REPO_ROOT / "start.sh")], cwd=tmp_path,
+                       capture_output=True, text=True, env=env, timeout=60,
+                       errors="replace")
+    combined = r.stdout + r.stderr
+    assert r.returncode == 1, f"缺 uv 时应 exit 1，实得 {r.returncode}：{combined.strip()}"
+    assert "uv" in combined, f"应点名缺失的命令 uv：{combined.strip()}"
+    # 关键：不许再出现笼统的「自检未通过」把用户引向错误方向
+    assert "自检未通过" not in combined, f"报错仍会误导：{combined.strip()}"
+    assert "astral.sh" in combined, f"应给出可执行的安装指引：{combined.strip()}"
