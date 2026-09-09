@@ -1,0 +1,197 @@
+"""启停脚本门禁（N6 + 交付前回归）：start/stop/status.sh 必须在本机 bash 上真能跑。
+
+背景（真实事故，非假想）：macOS 自带 bash 3.2.57 在 UTF-8 locale 下解析「变量名紧跟
+全角标点」的插值（例如 PID 变量后直接接全角右括号）时，会把多字节标点的首字节并进
+变量名，得到一个并不存在的变量；stop.sh 开了 set -u，于是报 unbound variable 直接退出。
+后果是服务停不掉、8787 端口留下残留监听 —— 正好踩中用户「不要遗留一堆服务、
+不知道如何快速关闭和重启」的红线。修复方式：把变量名用花括号包起来再插值。
+
+本文件锁死四层：
+  1. 静态：三个脚本齐备、可执行、有 bash shebang、bash -n 语法通过；
+  2. 静态：PORT 口径一致（三脚本同值且等于默认端口，呼应单端口约束）；
+  3. 静态：任何变量插值后都不得紧跟非 ASCII 字符（根因防回归，注释行也算）；
+  4. 动态：在隔离目录里真实执行 stop.sh / status.sh 的「什么都没跑」路径，必须 exit 0
+     —— 这正是当年崩掉的那条路径；且刻意不清洗 locale，才能真正复现 bash 3.2 的条件。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ("start.sh", "stop.sh", "status.sh")
+DEFAULT_PORT = 8787
+SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+
+# 根因模式：美元符 + 变量名 紧跟非 ASCII 可打印字符之外的东西（全角括号、省略号、
+# 全角逗号、全角空格…）。用 [$] 与 [^ -~] 写法避免反斜杠转义，语义等价于 \$ 与 \x00-\x7F 取反。
+# 排除 ASCII 可打印区间（空格 0x20 ～ ~ 0x7E）与所有空白：剩下的就是会把首字节
+# 并进变量名的非 ASCII 标点，而 tab/换行 这类本来就能正确终止变量名，不该误报。
+BAD_INTERP = re.compile(r"[$]([A-Za-z_][A-Za-z0-9_]*)([^ -~\s])")
+PORT_DECL = re.compile(r'^PORT="(\d+)"$', re.MULTILINE)
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="本机无 bash")
+needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="本机无 lsof")
+
+
+def _bash() -> str:
+    found = shutil.which("bash")
+    assert found, "本机没有 bash，无法验证启停脚本"
+    return found
+
+
+def _free_port() -> int:
+    """取一个当前无人监听的端口，保证动态测试绝不可能碰到真实服务或真实数据。"""
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    assert port != DEFAULT_PORT
+    probe = subprocess.run(
+        ["lsof", "-nP", "-iTCP", f"127.0.0.1:{port}", "-sTCP:LISTEN", "-t"],
+        capture_output=True, text=True,
+    )
+    assert not probe.stdout.strip(), f"端口 {port} 仍有监听者，请重跑本用例"
+    return port
+
+
+def _isolated_script(tmp_path: Path, name: str) -> Path:
+    """把脚本拷进临时目录并把 PORT 改成空闲端口。
+
+    脚本内部都会 cd 到自身所在目录，PID_FILE / logs / data 全是相对路径，
+    因此在 tmp_path 下运行就是完全隔离的：不碰真实 PID 文件，不碰真实端口。
+    """
+
+    src = (REPO_ROOT / name).read_text(encoding="utf-8")
+    patched = src.replace(f'PORT="{DEFAULT_PORT}"', f'PORT="{_free_port()}"')
+    assert patched != src, f"{name} 的 PORT 常量写法变了，请同步本用例"
+    # 只要求「生效的端口常量」被换掉：注释里提到 8787 是文档说明，不参与 lsof，无需改写。
+    assert f'PORT="{DEFAULT_PORT}"' not in patched, f"{name} 的 PORT 常量未被替换"
+    target = tmp_path / name
+    target.write_text(patched, encoding="utf-8")
+    target.chmod(0o755)
+    return target
+
+
+def _run_script(target: Path, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    """按用户实际用法执行脚本：bash 直接跑，沿用本机 locale，不做任何环境清洗。"""
+
+    return subprocess.run(
+        [_bash(), str(target)], cwd=tmp_path, capture_output=True, text=True,
+        # errors="replace"：缺陷复现时 bash 会吐出被截断的多字节字节（如 0xef），
+        # 严格解码会抛 UnicodeDecodeError 把真实原因盖掉；替换后断言信息才干净可读。
+        env=os.environ.copy(), timeout=60, errors="replace",
+    )
+
+
+def test_scripts_present_and_executable() -> None:
+    """三个脚本齐备、可执行、有 shebang —— 用户要求「快速关闭和重启」。"""
+
+    for name in SCRIPTS:
+        p = REPO_ROOT / name
+        assert p.is_file(), f"缺少 {name}"
+        assert os.access(p, os.X_OK), f"{name} 没有可执行权限（需要 chmod +x）"
+        first = p.read_text(encoding="utf-8").splitlines()[0]
+        assert first.startswith("#!") and "bash" in first, f"{name} shebang 异常：{first!r}"
+
+
+@needs_bash
+def test_scripts_parse_under_local_bash() -> None:
+    """bash -n 语法检查：三个脚本都必须能被本机 bash 解析（含 bash 3.2）。"""
+
+    for name in SCRIPTS:
+        r = subprocess.run([_bash(), "-n", str(REPO_ROOT / name)],
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, f"{name} 语法错误：{r.stderr.strip()}"
+
+
+def test_no_var_adjacent_to_non_ascii() -> None:
+    """根因回归：变量插值后不得紧跟非 ASCII 字符，必须改用花括号包变量名。"""
+
+    hits: list[str] = []
+    for p in sorted(REPO_ROOT.rglob("*.sh")):
+        if set(p.parts) & SKIP_PARTS:
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            for m in BAD_INTERP.finditer(line):
+                rel = p.relative_to(REPO_ROOT)
+                hits.append(f"{rel}:{lineno} 变量 {m.group(1)} 后紧跟 {m.group(2)!r}")
+    assert hits == [], (
+        "bash 3.2 + UTF-8 会把全角标点首字节并入变量名，set -u 下直接 unbound variable，"
+        f"导致停服失败/端口残留。请改用花括号插值：{hits}"
+    )
+
+
+def test_all_scripts_share_one_port_constant() -> None:
+    """三个脚本的 PORT 必须一致且等于默认端口（防止改一个忘另一个，守住单端口）。"""
+
+    ports: dict[str, int] = {}
+    for name in SCRIPTS:
+        body = (REPO_ROOT / name).read_text(encoding="utf-8")
+        m = PORT_DECL.search(body)
+        assert m, f"{name} 找不到 PORT 常量声明"
+        ports[name] = int(m.group(1))
+    assert len(set(ports.values())) == 1, f"PORT 口径不一致：{ports}"
+    assert next(iter(ports.values())) == DEFAULT_PORT, f"PORT 应为 {DEFAULT_PORT}：{ports}"
+
+
+@needs_bash
+@needs_lsof
+def test_stop_sh_succeeds_when_nothing_is_running(tmp_path: Path) -> None:
+    """stop.sh 全流程（无 PID 文件 + 端口空闲）必须 exit 0 —— 当年正是这条路径崩的。"""
+
+    target = _isolated_script(tmp_path, "stop.sh")
+    r = _run_script(target, tmp_path)
+    combined = r.stdout + r.stderr
+    assert r.returncode == 0, f"stop.sh 退出码 {r.returncode}：{combined.strip()}"
+    assert "unbound variable" not in combined, f"复现了变量名被全角标点污染的缺陷：{combined}"
+    assert "已释放" in r.stdout, f"未明确回报端口已释放：{r.stdout.strip()}"
+    assert not (tmp_path / "voicescribe.pid").exists(), "不该凭空留下 PID 文件"
+
+
+@needs_bash
+@needs_lsof
+def test_status_sh_succeeds_when_nothing_is_running(tmp_path: Path) -> None:
+    """status.sh 在「从未启动过」的干净目录下也必须 exit 0，并给出明确状态。"""
+
+    target = _isolated_script(tmp_path, "status.sh")
+    r = _run_script(target, tmp_path)
+    assert r.returncode == 0, f"status.sh 退出码 {r.returncode}：{(r.stderr or r.stdout).strip()}"
+    assert "unbound variable" not in r.stderr
+    assert "未运行" in r.stdout, f"应明确告知未运行：{r.stdout.strip()}"
+
+
+@needs_bash
+@needs_lsof
+def test_stop_sh_kills_live_process_recorded_in_pid_file(tmp_path: Path) -> None:
+    """stop.sh 的「有 PID 文件」分支：必须真的把进程停掉、删掉 PID 文件、exit 0。
+
+    这条才是当年的崩溃路径（stop.sh:25 那行带全角括号的 echo 正好在此分支里），
+    「什么都没跑」的空路径不会触发它。用一个我们自己起的 sleep 当替身进程，
+    不碰真实服务；端口已被换成空闲端口，lsof 兜底分支也不会误伤任何东西。
+    """
+
+    dummy = subprocess.Popen(["sleep", "300"])
+    try:
+        pid_file = tmp_path / "voicescribe.pid"
+        pid_file.write_text(str(dummy.pid) + "\n", encoding="utf-8")
+        target = _isolated_script(tmp_path, "stop.sh")
+        r = _run_script(target, tmp_path)
+        combined = r.stdout + r.stderr
+        assert "unbound variable" not in combined, f"变量名被全角标点污染：{combined}"
+        assert r.returncode == 0, f"stop.sh 退出码 {r.returncode}：{combined.strip()}"
+        assert str(dummy.pid) in r.stdout, f"应回报被停止的 PID：{r.stdout.strip()}"
+        assert not pid_file.exists(), "停止后必须删掉 PID 文件，否则 status.sh 会误判"
+        # 关键：替身进程必须真的没了 —— 当年的缺陷会让服务停不掉、端口留残留。
+        dummy.wait(timeout=15)
+    finally:
+        if dummy.poll() is None:
+            dummy.kill()
+            dummy.wait(timeout=5)

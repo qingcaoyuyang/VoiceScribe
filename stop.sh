@@ -22,7 +22,7 @@ stop_pid() {
 
 if [[ -f "$PID_FILE" ]]; then
   pid="$(cat "$PID_FILE")"
-  echo "停止 VoiceScribe（PID $pid）…"
+  echo "停止 VoiceScribe（PID ${pid}）…"
   # uv run 会 fork 出真正的 python 子进程：TERM 父进程后把同组子进程也收掉
   pkill -TERM -P "$pid" 2>/dev/null || true
   stop_pid "$pid"
@@ -34,7 +34,7 @@ fi
 # 兜底：任何仍在监听 8787 的本项目进程（例如手动前台起过）
 strays="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
 if [[ -n "$strays" ]]; then
-  echo "  端口 $PORT 仍有监听进程：$strays，逐一结束" >&2
+  echo "  端口 $PORT 仍有监听进程：${strays}，逐一结束" >&2
   for p in $strays; do stop_pid "$p"; done
 fi
 
