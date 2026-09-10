@@ -108,7 +108,8 @@ function renderRows() {
       scroller: byId("scroller"),
       vpad: byId("vpad"),
       onRowClick: (u) => onRowClick(u),
-      onRowDblClick: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
+      // 优化点3：双击 = 直接改文字（最高频、要最快）；✎ 按钮 = 完整弹窗（改文字/改说话人）。
+      onRowDblClick: (u) => openTextDialog({ pid: PID, utt: u, onSaved: reload }),
       onRowEdit: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
     });
   }
@@ -159,11 +160,20 @@ function renderHeader() {
     (st ? st.speaker_count + " 个说话人 · " + st.utterance_count + " 句" : "") +
     " · 创建于 " + fmtDate(p.created_at);
   const pending = S.spkCards ? S.spkCards.pending_count : 0;
-  byId("p-status").replaceChildren(
+  // 优化点1：原生 replaceChildren(null) 会把 null 字符串化成 "null" 文本节点，
+  // 所以条件项先组数组再 .filter(Boolean)，杜绝「待确认nullnull」这类幽灵字。
+  // 优化点2：状态标签旁加 ❓，弹窗说明七态判定条件（文案来自后端单一事实源）。
+  const btnHelp = el("button", {
+    class: "btn ghost xs", type: "button", text: "❓",
+    title: "工程状态是怎么判定的？", style: { marginLeft: "6px" },
+    onclick: () => openStatusHelp(),
+  });
+  byId("p-status").replaceChildren(...[
     el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
+    btnHelp,
     pending ? el("span", { class: "tag candidate", text: pending + " 段待确认" }) : null,
     p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
-  );
+  ].filter(Boolean));
   // 处理中 / 失败：显示进度面板（可续跑）
   const panel = byId("progress-panel");
   const needProgress = p.status === "processing" || p.status === "created" || p.status === "failed";
@@ -203,6 +213,21 @@ function renderFilters() {
     if (!n) continue;
     const on = S.filter.kind === "state" && S.filter.value === key;
     chips.push(chipTag(STATE_LABEL[key] || key, key, on, () => setFilter({ kind: "state", value: key }), n));
+  }
+  // 优化点6：按说话人组筛选时，给「整组改判」的快速入口 ——
+  // 场景A：整组都被认错人（如 N 段都标了张三，实际是李四）→ 直接开组标注弹窗，
+  //        可选「改判给库里其他人」或「新建李四建档」，apply_all 一次全组生效；
+  // 场景B：组里只有个别句子认错（王五）→ 逐句 ✎/双击处理即可。
+  if (S.filter.kind === "raw" && cards.length) {
+    const card = cards.find((c) => c.speaker_raw === S.filter.value);
+    if (card) {
+      chips.push(el("button", {
+        class: "chip primary", type: "button",
+        text: "✦ 重认这组「" + (card.name || "说话人 " + card.speaker_raw) + "」",
+        title: "整组改判：认给库里其他人，或新建人员（应用到全部 " + card.utterance_count + " 段）",
+        onclick: () => openSpeakerDialog({ pid: PID, card, speakerIndex: libSpeakers(), onSaved: reload }),
+      }));
+    }
   }
   host.replaceChildren(...chips);
 }
@@ -252,7 +277,10 @@ function speakerCard(c) {
     el("span", { class: "who", text: c.name || "说话人 " + c.speaker_raw }),
     el("span", { class: "tag " + c.match_state, text: STATE_LABEL[c.match_state] || c.match_state }),
     el("span", { class: "spacer", style: { flex: "1" } }),
-    c.confidence ? el("span", { class: "mono small muted", text: (Number(c.confidence) * 100).toFixed(0) + "%" }) : null,
+    // confidence 是原始余弦相似度（0~1），与候选行里的相对可能性 pct 是两个口径，
+    // 这里明示文案避免混淆（优化点4）。
+    c.confidence ? el("span", { class: "mono small muted", title: "与声纹库中心的原始余弦相似度",
+      text: "相似度 " + (Number(c.confidence) * 100).toFixed(0) + "%" }) : null,
   ]);
   node.appendChild(head);
   node.appendChild(el("div", { class: "stats" }, [
@@ -439,6 +467,117 @@ async function reload() {
   } catch (err) { toastError(err); }
 }
 
+// ---------------- 状态说明弹窗（优化点2）----------------
+
+async function openStatusHelp() {
+  const host = el("div", {}, [el("div", { class: "small muted", text: "加载中…" })]);
+  const d = dialog("工程状态是怎么判定的", host, { wide: true });
+  try {
+    const r = await VS.statusHelp();
+    const cur = S.project ? S.project.status : null;
+    host.replaceChildren(...(r.items || []).map((it) => el("div", {
+      class: "listen-row" + (it.key === cur ? " playing" : ""),
+      style: { alignItems: "flex-start", gap: "10px" },
+    }, [
+      el("span", { class: "tag " + it.key, text: it.label, style: { minWidth: "64px", textAlign: "center" } }),
+      el("div", { class: "grow" }, [
+        el("div", { class: "txt", style: { whiteSpace: "normal" }, text: it.condition }),
+      ]),
+      it.key === cur ? el("span", { class: "small muted", text: "← 当前" }) : null,
+    ])));
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
+    toastError(err);
+  }
+  return d;
+}
+
+// ---------------- 批量替换文本（优化点3）----------------
+
+/** 在已加载的全量逐字稿里预算命中数，让用户确认前就知道会改多少句。 */
+function previewHits(find, scopeRaw) {
+  const utts = (S.transcript && S.transcript.utterances) || [];
+  let n = 0, occ = 0;
+  for (const u of utts) {
+    if (scopeRaw !== null && u.speaker_raw !== scopeRaw) continue;
+    const t = u.text || "";
+    if (t.includes(find)) { n += 1; occ += t.split(find).length - 1; }
+  }
+  return { utterances: n, occurrences: occ };
+}
+
+function openReplaceDialog() {
+  const scopeAll = el("input", { type: "radio", name: "vs-replace-scope", value: "all" });
+  scopeAll.checked = true;
+  const rawCard = S.filter.kind === "raw" && S.spkCards
+    ? (S.spkCards.cards || []).find((c) => c.speaker_raw === S.filter.value) : null;
+  const scopeRaw = el("input", { type: "radio", name: "vs-replace-scope", value: "raw" });
+  const findIn = el("input", { type: "text", placeholder: "要找的文字，如：尹总", style: { width: "100%" } });
+  const replIn = el("input", { type: "text", placeholder: "替换成，如：颖总", style: { width: "100%" } });
+  const info = el("div", { class: "small muted", style: { minHeight: "20px" } });
+
+  const currentRaw = () => (scopeRaw.checked && rawCard ? rawCard.speaker_raw : null);
+  const refresh = () => {
+    const f = findIn.value;
+    if (!f) { info.textContent = ""; return; }
+    const hit = previewHits(f, currentRaw());
+    info.textContent = hit.utterances
+      ? "将影响 " + hit.utterances + " 句，共 " + hit.occurrences + " 处。"
+      : "当前范围内没有命中。";
+  };
+  findIn.addEventListener("input", refresh);
+  scopeAll.addEventListener("change", refresh);
+  scopeRaw.addEventListener("change", refresh);
+
+  const scopeRow = el("div", { style: { marginTop: "10px" } }, [
+    el("label", { class: "listen-row" }, [scopeAll, el("span", { text: "整个工程" })]),
+    rawCard
+      ? el("label", { class: "listen-row" }, [
+          scopeRaw,
+          el("span", { text: "只改「" + (rawCard.name || "说话人 " + rawCard.speaker_raw) + "」的发言" }),
+        ])
+      : el("div", { class: "small muted", style: { marginTop: "6px" },
+          text: "提示：先在筛选条点某个说话人，就能只替换他/她的发言。" }),
+  ]);
+
+  const body = el("div", {}, [
+    el("label", { class: "field" }, [el("span", { text: "查找" }), findIn]),
+    el("label", { class: "field" }, [el("span", { text: "替换为" }), replIn]),
+    el("div", { class: "small muted", text: "范围" }),
+    scopeRow,
+    info,
+    el("div", { class: "small muted", style: { marginTop: "8px" },
+      text: "按纯文字匹配（不是正则）。被改的句子会失去词级时间戳，那句的逐词跟随降级为整句高亮；说话人与认名结果不受影响。" }),
+  ]);
+
+  const btnSave = el("button", { class: "btn primary", text: "替换" });
+  const d = dialog("批量替换文字", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
+  });
+
+  const submit = async () => {
+    const f = findIn.value;
+    const rep = replIn.value;
+    if (!f.trim()) { toast("请填写要查找的文字", "error"); findIn.focus(); return; }
+    if (f === rep) { toast("查找与替换内容相同", "error"); return; }
+    const raw = currentRaw();
+    btnSave.disabled = true;
+    try {
+      const r = await VS.replaceText(PID, {
+        find: f, replace: rep, scope: raw === null ? "all" : "speaker_raw:" + raw,
+      });
+      toast("已替换 " + r.replaced + " 处（" + r.utterances + " 句）", "ok");
+      d.close();
+      await reload();
+    } catch (err) {
+      toastError(err);
+    } finally { btnSave.disabled = false; }
+  };
+  btnSave.addEventListener("click", submit);
+  replIn.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+  setTimeout(() => findIn.focus(), 60);
+  return d;
+}
 function wireHeader() {
   // 逐字稿导出（优化点2）：txt / pdf，文件名 = 工程名（后端下发 content-disposition）
   for (const [id, fmt, busy] of [["btn-export-txt", "txt", "导出中…"], ["btn-export-pdf", "pdf", "导出中…"]]) {
@@ -553,6 +692,19 @@ function wireHeader() {
         setTimeout(() => { location.href = "/"; }, 500);
       } catch (err) { toastError(err); btnDel.disabled = false; }
     });
+  });
+
+  // 批量替换（优化点3）：全工程或当前筛选说话人范围内，子串批量改字
+  byId("btn-replace").addEventListener("click", () => openReplaceDialog());
+
+  // 打开工程目录（优化点5）：返回路径 + macOS 下在 Finder 中显示
+  byId("btn-open-dir").addEventListener("click", async () => {
+    const btn = byId("btn-open-dir");
+    btn.disabled = true;
+    try {
+      const r = await VS.openFolder(PID, true);
+      toast(r.revealed ? "已在 Finder 中打开：" + r.path : "工程目录：" + r.path, "ok", 6000);
+    } catch (err) { toastError(err); } finally { btn.disabled = false; }
   });
 }
 

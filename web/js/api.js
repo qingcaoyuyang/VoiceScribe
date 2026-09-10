@@ -99,6 +99,11 @@ export const VS = {
     return api.get(`/api/projects/${pid}/utterances` + (s ? "?" + s : ""));
   },
   patchUtterance: (pid, uid, body) => api.patch(`/api/projects/${pid}/utterances/${uid}`, body),
+  /** 批量替换逐字稿文本（优化点3）：scope = "all" | "speaker_raw:N"。 */
+  replaceText: (pid, body) => api.post(`/api/projects/${pid}/utterances/replace-text`, body),
+  /** 工程目录（优化点5）：reveal=true 时后端在 Finder 中显示（仅 macOS）。 */
+  openFolder: (pid, reveal = false) =>
+    api.post(`/api/projects/${pid}/open-folder${reveal ? "?reveal=1" : ""}`, {}),
 
   audioUrl: (pid) => `/api/projects/${pid}/audio`,
   peaks: (pid, samples = 4000) => api.get(`/api/projects/${pid}/peaks?samples=${samples}`),
@@ -130,6 +135,8 @@ export const VS = {
   settings: () => api.get("/api/settings"),
   putSettings: (values) => api.put("/api/settings", { values }),
   costs: () => api.get("/api/settings/costs"),
+  /** 工程状态判定条件（优化点2）：❓ 弹窗的单一事实源。 */
+  statusHelp: () => api.get("/api/meta/status-help"),
   tosCleanup: (projectId = null) => {
     const s = projectId ? `?project_id=${projectId}` : "";
     return api.post("/api/settings/tos-cleanup" + s, {});

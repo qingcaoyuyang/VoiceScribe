@@ -18,9 +18,11 @@ const byId = (id) => document.getElementById(id);
 /** 表单元数据：键 → 标签/说明/控件类型。与后端 TUNABLE_KEYS 一一对应。 */
 const FIELDS = [
   { key: "threshold_high", label: "自动认名阈值（高）", type: "float", step: "0.01", min: 0.01, max: 1,
-    hint: "得分 ≥ 此值 → 直接认名。默认 0.80（实测 FAR≈4%）；调低会更激进，误认风险上升。" },
+    hint: "余弦相似度 ≥ 此值，且相对可能性也达标（见下）→ 才直接认名。默认 0.80；调低会更激进，误认风险上升。" },
   { key: "threshold_low", label: "候选阈值（低）", type: "float", step: "0.01", min: 0.01, max: 1,
-    hint: "低~高之间 → 「待确认」候选；低于此值 → 新说话人。默认 0.62。必须小于高阈值。" },
+    hint: "低~高之间 → 「待确认」交你听判；低于此值 → 新说话人（宁可显示「说话人N」也不乱安人名）。默认 0.62，必须小于高阈值。" },
+  { key: "auto_confirm_pct", label: "自动认名相对可能性", type: "float", step: "0.05", min: 0.05, max: 1,
+    hint: "相似度达标后还要 Top-1 相对可能性 ≥ 此值才自动认名，否则降级「待确认」让你听判（库里多人相似时防乱认）。默认 0.60。相对可能性已计入「库外」参照：分数低时百分比自然趋 0，低于 30% 弹窗不会替你预选。" },
   { key: "merge_hint_cos", label: "过度分离提示阈值", type: "float", step: "0.01", min: 0.01, max: 1,
     hint: "同工程两个编号的中心余弦 > 此值 → 提示可能是同一人被拆开。默认 0.85。" },
   { key: "min_seg_sec", label: "可建库最短时长（秒）", type: "float", step: "0.1", min: 0.5, max: 10,

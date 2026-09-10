@@ -12,7 +12,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from src.api.schemas import UttPatchBody, ok, vs
+from src.api.schemas import ReplaceTextBody, UttPatchBody, ok, vs
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
@@ -144,6 +144,10 @@ async def patch_utterance(
     fields: dict[str, Any] = {}
     if body.text is not None and body.text != u.text:
         fields["text"] = body.text.strip()
+        # 改文字必须清词级时间戳：旧词切分与新文本不对应，
+        # 否则前端 buildRow 优先显示 words（旧文），改动看起来"没生效"。
+        # 清空后该句卡拉OK降级为整句高亮（诚实降级）。
+        fields["words_json"] = "[]"
     if body.speaker_id is not None:
         sp = repo_speakers.get_speaker(body.speaker_id)
         if sp is None or sp.archived:
@@ -171,6 +175,60 @@ async def patch_utterance(
         raise InvalidRequest("没有需要更新的字段")
     repo_utterances.update_utt(uid, **fields)
     return ok(_utt_view(repo_utterances.get(uid) or u))
+
+
+@router.post("/api/projects/{pid}/utterances/replace-text")
+async def replace_text(request: Request, pid: str, body: ReplaceTextBody) -> dict[str, Any]:
+    """批量替换逐字稿文本（优化点3）：如「尹总」整篇被识别错，一次改回「颖总」。
+
+    纯子串替换（str.replace，非正则），scope="all" 或 "speaker_raw:N"（只替换
+    当前筛选说话人组的句子）。⚠️ 被改句子词级时间戳清空（words_json="[]"）：
+    旧词切分与新文本不再对应，该句卡拉OK降级为整句高亮。
+    只改文字，不动说话人/认名状态/corrected（那是改派的职责）。
+    """
+
+    find = body.find
+    if not find.strip():
+        raise InvalidRequest("查找内容不能为空")
+    if body.replace == find:
+        raise InvalidRequest("替换内容与查找内容相同，无需替换")
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+
+    scope_raw: int | None = None
+    if body.scope != "all":
+        scope_raw = int(body.scope.split(":", 1)[1])
+
+    rows = repo_utterances.all_by_project(pid)
+    occurrences = 0
+    touched = 0
+    for u in rows:
+        if scope_raw is not None and u.speaker_raw != scope_raw:
+            continue
+        if find not in u.text:
+            continue
+        occurrences += u.text.count(find)
+        repo_utterances.update_utt(
+            u.id, text=u.text.replace(find, body.replace), words_json="[]"
+        )
+        touched += 1
+
+    if touched == 0:
+        raise InvalidRequest(
+            f"没有找到包含「{find}」的句子"
+            + (f"（说话人 {scope_raw} 范围内）" if scope_raw is not None else "")
+        )
+    log.info(
+        "批量替换文本 project=%s scope=%s %r→%r 句=%d 次=%d",
+        pid, body.scope, find, body.replace, touched, occurrences,
+    )
+    return ok({
+        "replaced": occurrences,
+        "utterances": touched,
+        "scope": body.scope,
+        "find": find,
+        "replace": body.replace,
+    })
 
 
 def _rebuild_center(sid: str) -> None:

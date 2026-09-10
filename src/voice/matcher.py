@@ -23,13 +23,13 @@ if TYPE_CHECKING:
 
 @dataclass
 class Candidate:
-    """一个候选人员：原始余弦 + softmax 百分比（TC-048：Top-K pct 和 = 100%±0.5）。"""
+    """一个候选人员：原始余弦 + 相对概率（含「库外」基线，见 softmax_pct 注释）。"""
 
     speaker_id: str
     name: str
     color: str
     score: float  # 原始余弦 ∈ [-1,1]（入库 utterances.confidence 的也是它）
-    pct: float    # softmax 后相对可能性 ∈ [0,1]
+    pct: float    # 含库外基线的相对概率 ∈ [0,1]
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -53,19 +53,33 @@ class MatchResult:
         }
 
 
-def softmax_pct(scores: np.ndarray, temperature: float) -> np.ndarray:
-    """→ 相对可能性，和为 1。T=0.1（实测校准，来自 Settings.softmax_t，H5）。
+def softmax_pct(
+    scores: np.ndarray, temperature: float, outside_ref: float | None = None
+) -> np.ndarray:
+    """→ 相对可能性，和为 1（含「库外」基线）。T=0.1（实测校准，来自 Settings.softmax_t，H5）。
 
     ⚠️ 数值稳定：先减 max 再 exp（分数差 8 倍时 exp 直接溢出）。
+
+    outside_ref=None（旧口径，回归测试用）：K 个候选 pct 之和 = 100%。
+    outside_ref=阈值参照分（生产路径）：分母里额外加一项 exp((ref-max)/T)，
+    代表「这个人不在库里」的参照分。没有它时，库里只有 1 人或分数极低时
+    Top-1 会显示 100%/96% 这类误导性百分比（用户实测吐槽「1%、0% 都认一个人」
+    的观感来源之一）；有了它，分数远低于 low 时 Top-1 百分比自然趋近 0，
+    与「低于 30% 宁可显示说话人N」的三档契约自洽。
     """
 
     arr = np.asarray(scores, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         return arr.astype(np.float32)
     t = max(float(temperature), 1e-6)
-    z = (arr - arr.max()) / t
-    e = np.exp(z)
-    return np.asarray(e / e.sum(), dtype=np.float32)
+    mx = float(arr.max())
+    z = (arr - mx) / t
+    if outside_ref is None:
+        e = np.exp(z)
+        return np.asarray(e / e.sum(), dtype=np.float32)
+    outside = (float(outside_ref) - mx) / t
+    e = np.exp(np.concatenate([z, [outside]]))
+    return np.asarray(e[: arr.size] / e.sum(), dtype=np.float32)
 
 
 def _check_versions(speakers: list[Any], s: Settings) -> None:
@@ -86,9 +100,11 @@ def match_one(
     """单 query（某 speaker_raw 组的加权中心）对全库比对 → 三档判定。
 
     scores = center_matrix @ query（两侧均已 L2 归一化，点积即余弦）
-    best >= threshold_high        → AUTO      （pct = softmax([best]/T)[0]）
-    threshold_low <= best < high  → CANDIDATE （Top-K + softmax 百分比）
-    best <  threshold_low         → NEW
+    best >= threshold_high 且 Top-1 相对概率 >= auto_confirm_pct
+                                    → AUTO      （相似度与相对概率双达标才自动认名）
+    threshold_low <= best < high，或 best >= high 但相对概率不足
+                                    → CANDIDATE （Top-K + 相对概率，交用户听判）
+    best <  threshold_low         → NEW         （宁可显示「说话人N」，不乱安人名）
     """
 
     _check_versions(speakers, s)
@@ -104,7 +120,8 @@ def match_one(
 
     k = max(1, int(s.topk))
     top_idx = np.argsort(scores)[::-1][: min(k, len(rows))]
-    pcts = softmax_pct(scores[top_idx], s.softmax_t)
+    # 生产口径：带「库外」基线（参照分 = threshold_low - 0.05）
+    pcts = softmax_pct(scores[top_idx], s.softmax_t, outside_ref=s.threshold_low - 0.05)
     cands = [
         Candidate(
             speaker_id=str(rows[i].id),
@@ -117,12 +134,20 @@ def match_one(
     ]
 
     if best >= s.threshold_high:
-        # AUTO：pct 用 best 单独 softmax（单人 → 100%），confidence 存原始余弦
+        # 相似度达标但相对概率不足（库里有多个相近的人）→ 降级待确认，
+        # 交给用户试听决定（2026-09 优化点4：「低于 60% 都应该让用户确认」）。
+        if cands[0].pct >= s.auto_confirm_pct:
+            return MatchResult(
+                state=MatchState.AUTO,
+                speaker_id=cands[0].speaker_id,
+                confidence=round(best, 4),
+                candidates=cands[:1],
+            )
         return MatchResult(
-            state=MatchState.AUTO,
+            state=MatchState.CANDIDATE,
             speaker_id=cands[0].speaker_id,
             confidence=round(best, 4),
-            candidates=cands[:1],
+            candidates=cands,
         )
     if best >= s.threshold_low:
         return MatchResult(

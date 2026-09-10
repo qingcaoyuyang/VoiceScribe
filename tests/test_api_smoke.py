@@ -1380,3 +1380,82 @@ def test_export_then_import_roundtrip(client: TestClient, pid: str) -> None:
     # 清理：硬删导入工程，模块内工程计数还原
     _data(client.delete(f"/api/projects/{proj['id']}"))
     assert _data(client.get("/api/projects"))["total"] == 1
+
+
+# ================= P6：优化点新增端点（放最末：replace-text 会改 golden 副本数据）=================
+
+def test_status_help_lists_all_states(client: TestClient) -> None:
+    """优化点2：/api/meta/status-help 覆盖全部七态，前端 ❓ 弹窗的单一事实源。"""
+
+    d = _data(client.get("/api/meta/status-help"))
+    items = d["items"]
+    keys = {it["key"] for it in items}
+    assert keys == {
+        "created", "processing", "completed_named", "completed_need_review",
+        "finalized", "failed", "archived",
+    }
+    for it in items:
+        assert it["label"] and it["condition"]
+
+
+def test_open_folder_returns_path(client: TestClient, pid: str) -> None:
+    """优化点5：返回工程目录绝对路径；不传 reveal 不唤起 Finder（测试环境安全）。"""
+
+    d = _data(client.post(f"/api/projects/{pid}/open-folder"))
+    assert Path(d["path"]).is_dir()
+    assert d["revealed"] is False
+    r = client.post("/api/projects/nope/open-folder")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_replace_text_all_and_scoped(client: TestClient, pid: str) -> None:
+    """优化点3：批量替换（全工程 / 单说话人组），被改句清空词级时间戳。"""
+
+    tr = _data(client.get(f"/api/projects/{pid}/transcript"))
+    utts = tr["utterances"]
+    before_wc = tr["stats"]["word_count"]
+    before_cc = tr["stats"]["char_count"]
+    counts: dict[str, int] = {}
+    for u in utts:
+        counts[u["text"]] = counts.get(u["text"], 0) + 1
+
+    def pick_unique(exclude: str | None) -> dict[str, Any]:
+        return next(
+            u for u in utts
+            if u.get("words") and len(u["text"]) >= 6
+            and counts[u["text"]] == 1 and u["id"] != exclude
+        )
+
+    # ① 全工程替换：find 唯一 → replaced=1；char +1；该句 words 清空 → word -N
+    t1 = pick_unique(None)
+    find1, n1 = t1["text"], len(t1["words"])
+    d1 = _data(client.post(
+        f"/api/projects/{pid}/utterances/replace-text",
+        json={"find": find1, "replace": find1 + "校", "scope": "all"},
+    ))
+    assert d1["replaced"] == 1 and d1["utterances"] == 1
+    after = _data(client.get(f"/api/projects/{pid}/transcript"))
+    got = next(u for u in after["utterances"] if u["id"] == t1["id"])
+    assert got["text"] == find1 + "校"
+    assert got["words"] == []
+    assert after["stats"]["char_count"] == before_cc + 1
+    assert after["stats"]["word_count"] == before_wc - n1
+
+    # ② 单说话人组替换：scope=speaker_raw:N，find 全工程唯一 → 组内也唯一
+    t2 = pick_unique(t1["id"])
+    raw2 = t2["speaker_raw"]
+    scope2 = f"speaker_raw:{raw2}"
+    d2 = _data(client.post(
+        f"/api/projects/{pid}/utterances/replace-text",
+        json={"find": t2["text"], "replace": t2["text"] + "验", "scope": scope2},
+    ))
+    assert d2["replaced"] == 1 and d2["scope"] == scope2
+
+    # ③ 关卡：空 find / 未命中 / find==replace / 工程不存在
+    base = f"/api/projects/{pid}/utterances/replace-text"
+    assert client.post(base, json={"find": "  ", "replace": "x"}).status_code == 400
+    assert client.post(base, json={"find": "zz不存在zz", "replace": "y"}).status_code == 400
+    assert client.post(base, json={"find": "同", "replace": "同"}).status_code == 400
+    r = client.post("/api/projects/nope/utterances/replace-text",
+                    json={"find": "x", "replace": "y"})
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"

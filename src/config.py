@@ -35,6 +35,7 @@ for _alias, _canon in ALIASES.items():
 TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "threshold_high",
     "threshold_low",
+    "auto_confirm_pct",
     "merge_hint_cos",
     "min_seg_sec",
     "emb_update_w",
@@ -80,6 +81,9 @@ class Settings:
     # 声纹（全部来自《01》§11.4 实测校准，H5：不得在业务代码里写裸数字）
     threshold_high: float = 0.80
     threshold_low: float = 0.62
+    # 自动认名的「相对概率」下限（2026-09 优化点4）：即使相似度够高，
+    # Top-1 相对概率（含库外基线）低于此值也转待确认，交给用户听判。
+    auto_confirm_pct: float = 0.60
     merge_hint_cos: float = 0.85
     min_seg_sec: float = 1.5
     emb_update_w: float = 0.2
@@ -130,6 +134,7 @@ class Settings:
             "ssd_version": self.ssd_version,
             "threshold_high": self.threshold_high,
             "threshold_low": self.threshold_low,
+            "auto_confirm_pct": self.auto_confirm_pct,
             "merge_hint_cos": self.merge_hint_cos,
             "min_seg_sec": self.min_seg_sec,
             "emb_update_w": self.emb_update_w,
@@ -195,6 +200,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         cloud_timeout_factor=_as_float(_env("VS_CLOUD_TIMEOUT_FACTOR", "3"), 3.0),
         threshold_high=_as_float(_env("VS_THRESHOLD_HIGH", "0.80"), 0.80),
         threshold_low=_as_float(_env("VS_THRESHOLD_LOW", "0.62"), 0.62),
+        auto_confirm_pct=_as_float(_env("VS_AUTO_CONFIRM_PCT", "0.60"), 0.60),
         merge_hint_cos=_as_float(_env("VS_MERGE_HINT_COS", "0.85"), 0.85),
         min_seg_sec=_as_float(_env("VS_MIN_SEG_SEC", "1.5"), 1.5),
         emb_update_w=_as_float(_env("VS_EMB_UPDATE_W", "0.2"), 0.2),
@@ -231,6 +237,10 @@ def _validate(s: Settings) -> None:
         raise ConfigError(
             "阈值配置非法：需满足 0 < VS_THRESHOLD_LOW < VS_THRESHOLD_HIGH <= 1 "
             f"（当前 low={s.threshold_low} high={s.threshold_high}）"
+        )
+    if not (0.0 < s.auto_confirm_pct <= 1.0):
+        raise ConfigError(
+            f"VS_AUTO_CONFIRM_PCT 需在 (0,1] 内（当前 {s.auto_confirm_pct}）"
         )
     if not (0.0 < s.emb_update_w < 1.0):
         raise ConfigError(f"VS_EMB_UPDATE_W 需在 (0,1) 内（当前 {s.emb_update_w}）")

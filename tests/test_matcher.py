@@ -148,3 +148,57 @@ def test_candidate_pct_rounded_and_json_serializable() -> None:
     assert len(j["candidates"]) == 3
     for c in j["candidates"]:
         assert set(c) == {"speaker_id", "name", "color", "score", "pct"}
+
+
+def test_new_below_low_has_pct_far_under_preselect() -> None:
+    """优化点4 新契约：best < threshold_low(0.62) → NEW，且 Top-1 相对概率
+
+    明显低于前端预选线（30%）。旧口径下库内仅 1 人时 softmax 归一必给
+    Top-1=100%（用户吐槽「1%、0% 都认一个人」的来源）；加「库外」基线后，
+    低分 0.30 的相对概率只剩 ~6%，与「宁可显示说话人N也不乱安人名」自洽。
+    """
+
+    s = Settings()
+    c0 = _unit(0)
+    res = match_one(_query_with_cos_to(c0, 0.30), np.stack([c0]), [_Speaker("sp0", "甲")], s)
+    assert res.state == MatchState.NEW
+    assert res.speaker_id is None
+    assert len(res.candidates) == 1
+    assert res.candidates[0].pct < 0.30, "Top-1 相对概率应低于前端预选线"
+
+
+def test_auto_downgraded_when_top_candidates_indistinguishable() -> None:
+    """优化点4 新契约：best ≥ high 但 Top-1 相对概率 < auto_confirm_pct → 降级 CANDIDATE。
+
+    「双达标才 AUTO」的反例：库里两个近乎相同的中心（score≈1.0），softmax 后
+    各自相对概率 ~50%，都够不到 60% → 不自动认名，交用户听判（防库里多人相似时乱认）。
+    """
+
+    s = Settings()
+    c0 = _unit(0)
+    c1 = 0.999 * c0 + 0.0447 * _unit(5)
+    c1 = c1 / np.linalg.norm(c1)
+    centers = np.stack([c0, c1])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙")]
+    res = match_one(c0, centers, speakers, s)
+    assert res.state == MatchState.CANDIDATE, "相似度达标但相对概率不足 → 不自动"
+    assert res.confidence is not None and res.confidence >= s.threshold_high
+    assert len(res.candidates) == 2
+    assert res.candidates[0].pct < s.auto_confirm_pct
+
+
+def test_softmax_pct_with_outside_ref() -> None:
+    """softmax_pct 带 outside_ref（生产口径）：K 项和 < 1；分数远低于参照趋 0，远高于趋 1。
+
+    不带 outside_ref（回归测试口径）：K 项和 = 1，保持旧行为不变。
+    """
+
+    s = Settings()
+    ref = s.threshold_low - 0.05
+    low = softmax_pct(np.array([0.30]), s.softmax_t, outside_ref=ref)
+    high = softmax_pct(np.array([0.95]), s.softmax_t, outside_ref=ref)
+    assert float(low.sum()) < 1.0, "加库外基线后 K 项和 < 1"
+    assert float(low[0]) < 0.30, "分数远低于参照 → 相对概率趋 0"
+    assert float(high[0]) > 0.90, "分数远高于参照 → 相对概率趋 1"
+    plain = softmax_pct(np.array([0.30, 0.20]), s.softmax_t)
+    assert abs(float(plain.sum()) - 1.0) < 0.005, "不带 outside_ref 时仍归一到 1"

@@ -90,6 +90,38 @@ async def get_costs(request: Request) -> dict[str, Any]:
     return ok(repo_projects.costs_summary())
 
 
+# ---------------- 工程状态说明（优化点2：状态判定条件的单一事实源）----------------
+
+# ⚠️ 与真实流转逻辑一一对应：
+#   created/processing/failed → orchestrator（创建→created；跑→processing；阶段失败→failed）
+#   completed_* → orchestrator._finalize（有 candidate/new 或无认名结果 → need_review）
+#   finalized  → routes_speakers/_routes_transcript 的 _refresh_status（标注完，无待确认）
+#   archived   → repo_projects.delete_project(hard=False) 软删
+STATUS_HELP: list[dict[str, str]] = [
+    {"key": "created", "label": "已创建",
+     "condition": "刚上传建好工程，还没开始处理（等待后台队列调度）。"},
+    {"key": "processing", "label": "处理中",
+     "condition": "流水线正在跑：解析音频 → 云端转写 → 切片 → 声纹提取 → 认名。"},
+    {"key": "completed_named", "label": "已完成",
+     "condition": "处理完成，所有说话人组都自动认上了名（或库里本来就没人需要认）。"},
+    {"key": "completed_need_review", "label": "待确认",
+     "condition": "处理完成，但有说话人组是「待确认」或「新说话人」——需要你听判认名或建档。"},
+    {"key": "finalized", "label": "已定稿",
+     "condition": "所有待确认的组都认名/建档完毕，工程里没有「待确认」「新说话人」了。"},
+    {"key": "failed", "label": "失败",
+     "condition": "某个阶段出错（网络/凭据/音频问题），工程页会显示失败原因，可点「重试」续跑。"},
+    {"key": "archived", "label": "已归档",
+     "condition": "工程被软删除（文件还在，列表默认不显示）。当前界面不提供软删入口，保留兼容。"},
+]
+
+
+@router.get("/api/meta/status-help")
+async def status_help(request: Request) -> dict[str, Any]:
+    """工程状态判定条件（优化点2）：前端 ❓ 弹窗展示，避免各页面复制文案。"""
+
+    return ok({"items": STATUS_HELP})
+
+
 @router.post("/api/settings/tos-cleanup")
 async def tos_cleanup(request: Request, project_id: str | None = None) -> dict[str, Any]:
     """手动重试删除云端中转副本（R8）。project_id 为空 → 清理所有未清理工程。"""

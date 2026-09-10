@@ -219,6 +219,9 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chip:hover { border-color: #3d4757; color: var(--text); }
 .chip.on { background: var(--panel-2); color: var(--text); border-color: var(--accent); }
 .chip .cnt { font-variant-numeric: tabular-nums; opacity: 0.75; }
+button.chip { font-family: inherit; }
+.chip.primary { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
+.chip.primary:hover { filter: brightness(1.1); color: #fff; }
 
 /* ---------- 逐字稿（虚拟滚动） ---------- */
 .scroller {

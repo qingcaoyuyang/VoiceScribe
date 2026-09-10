@@ -71,9 +71,18 @@ export async function openSpeakerDialog(o) {
   const reps = Array.isArray(card.representatives) ? card.representatives : [];
   const lib = (o.speakerIndex || []).filter((s) => !s.archived);
 
-  // 初始选择：已认名 → 该人；否则取 Top-1 候选；都没有 → 建档
-  let mode = card.speaker_id || cands.length ? "confirm" : "new";
-  let choice = card.speaker_id || (cands[0] ? cands[0].speaker_id : "");
+  // 初始选择（优化点4：<30% 不替你猜）：
+  //   已认名 → 预选该人；
+  //   Top-1 相对概率 ≥30% → 预选候选人（听一遍确认即可）；
+  //   <30% → 不预选，宁可让你听完代表片段再决定（确认某人 / 建档新人）。
+  const MIN_PRESELECT_PCT = 30;
+  const topPct = cands.length ? (Number(cands[0].pct) || 0) * 100 : 0;
+  let mode = null;          // null=未选择；confirm | new | unassign
+  let choice = "";
+  if (card.speaker_id) { mode = "confirm"; choice = card.speaker_id; }
+  else if (cands.length && topPct >= MIN_PRESELECT_PCT) {
+    mode = "confirm"; choice = cands[0].speaker_id;
+  }
   const playing = { repId: null, cmpBtn: null };
 
   const title = card.name
@@ -130,7 +139,13 @@ export async function openSpeakerDialog(o) {
   const candHost = el("div");
   if (cands.length) {
     candHost.appendChild(el("div", { class: "small muted", style: { marginBottom: "6px" },
-      text: "系统猜测（百分比 = 声纹相似度经 softmax 归一，Top-" + cands.length + " 合计 100%）" }));
+      text: "系统猜测（百分比 = 相对可能性，已计入「这个人不在库里」的参照；越低越可能是新人）" }));
+    if (!mode) {
+      candHost.appendChild(el("div", { class: "small", style: {
+        marginBottom: "8px", padding: "6px 10px", borderRadius: "6px",
+        background: "rgba(245,158,11,0.12)", color: "#f5c14e",
+      }, text: "相似度太低（Top-1 仅 " + topPct.toFixed(0) + "%），系统不替你猜。请先听上面的代表片段，再决定是下面某个人还是新建档。" }));
+    }
     for (const c of cands) {
       const radio = el("input", { type: "radio", name: radioName, value: c.speaker_id });
       const row = el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
@@ -275,7 +290,10 @@ export async function openSpeakerDialog(o) {
     } else if (mode === "unassign") {
       payload.action = "unassign";
     } else {
-      if (!choice) { toast("请选择一个人", "error"); return; }
+      if (mode !== "confirm" || !choice) {
+        toast("请先选择处理方式：确认是某个人，或在下方填姓名建档", "error");
+        return;
+      }
       payload.action = "confirm";
       payload.speaker_id = choice;
     }
@@ -328,15 +346,55 @@ export async function openUttDialog(o) {
   body.appendChild(el("div", { class: "small muted", text: "改判给：", style: { marginBottom: "6px" } }));
   const listHost = el("div", { style: { maxHeight: "240px", overflowY: "auto" } });
   if (!lib.length) listHost.appendChild(el("div", { class: "small muted", text: "声纹库为空 —— 请先在说话人卡片里建档。" }));
+  // 优化点6：每个库内人员带 ▶ 历史样本试听 —— 「这句其实是王五」时，
+  // 不用关弹窗去声纹库页翻样本，直接点播对比再改判。
+  const playingPerson = { btn: null, audio: null };
   for (const s of lib) {
     const radio = el("input", { type: "radio", name: "vs-utt-" + utt.id, value: s.id });
     if (s.id === chosen) radio.checked = true;
     radio.addEventListener("change", () => { chosen = s.id; });
+    const playBtn = el("button", { class: "btn xs ghost", type: "button", text: "▶",
+      title: "试听「" + s.name + "」的历史样本" });
+    playBtn.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (playingPerson.btn === playBtn && playingPerson.audio) {
+        playingPerson.audio.pause();
+        playingPerson.audio = null;
+        playingPerson.btn.textContent = "▶";
+        playingPerson.btn = null;
+        return;
+      }
+      if (playingPerson.audio) { playingPerson.audio.pause(); playingPerson.audio = null; }
+      if (playingPerson.btn) { playingPerson.btn.textContent = "▶"; }
+      playBtn.textContent = "…";
+      try {
+        const url = await firstSampleUrl(s.id);
+        if (!url) {
+          toast("「" + s.name + "」暂无可试听的历史样本", "info");
+          playBtn.textContent = "▶";
+          return;
+        }
+        const audio = new Audio(url);
+        playingPerson.audio = audio;
+        playingPerson.btn = playBtn;
+        audio.onended = () => {
+          playBtn.textContent = "▶";
+          if (playingPerson.audio === audio) { playingPerson.audio = null; playingPerson.btn = null; }
+        };
+        await audio.play();
+        playBtn.textContent = "⏸";
+      } catch (err) {
+        toastError(err);
+        playBtn.textContent = "▶";
+      }
+    });
     listHost.appendChild(el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
       radio,
       el("i", { class: "swatch", style: { background: s.color || "#3b82f6" } }),
       el("span", { class: "grow", text: s.name }),
       s.id === utt.speaker_id ? el("span", { class: "tag", text: "当前" }) : null,
+      playBtn,
     ]));
   }
   body.appendChild(listHost);
@@ -345,7 +403,10 @@ export async function openUttDialog(o) {
   const d = dialog("单句改派", body, {
     footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
   });
-  onDialogGone(d.root, () => seg.destroy());
+  onDialogGone(d.root, () => {
+    if (playingPerson.audio) { try { playingPerson.audio.pause(); } catch { /* 已停 */ } }
+    seg.destroy();
+  });
 
   btnText.addEventListener("click", () => {
     d.close();

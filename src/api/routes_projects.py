@@ -179,6 +179,41 @@ async def delete_project(request: Request, pid: str, hard: bool = True) -> dict[
     return ok({"deleted": pid, "hard": hard})
 
 
+@router.post("/api/projects/{pid}/open-folder")
+async def open_project_folder(
+    request: Request, pid: str, reveal: bool = False
+) -> dict[str, Any]:
+    """返回工程目录绝对路径（优化点5）；reveal=1 时在 Finder 中显示该目录。
+
+    ⚠️ 只读操作 + 可选的本地 Finder 唤起（subprocess.Popen 不等待结果）；
+    仅 macOS 支持 reveal（用户环境是 Mac；Linux/Windows 静默跳过，路径照常返回）。
+    """
+
+    _proj(pid)
+    st = vs(request)
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    if not pf.exists():
+        raise ProjectNotFound(f"工程目录不存在：{pid}")
+    path = str(pf.dir.resolve())
+    revealed = False
+    if reveal:
+        import platform
+        import subprocess
+
+        if platform.system() == "Darwin":
+            try:
+                # open -R 是 macOS 唤起 Finder 并选中目标的官方方式；不等待结果
+                subprocess.Popen(
+                    ["open", "-R", path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                revealed = True
+            except OSError as exc:
+                log.warning("唤起 Finder 失败 project=%s err=%s", pid, exc)
+    log.info("打开工程目录 project=%s path=%s reveal=%s", pid, path, revealed)
+    return ok({"path": path, "revealed": revealed})
+
+
 # ---------------- .vsproj 导出 / 导入（T-055 / TC-065）----------------
 
 def _utt_line(u: repo_utterances.UttRow) -> dict[str, Any]:

@@ -89,7 +89,14 @@ def test_start_stop_scripts_single_pid() -> None:
 def test_no_extra_server_processes() -> None:
     """架构约束复核：没有 subprocess 起常驻服务（ffmpeg 切片是短命令，允许）。"""
 
-    allowed_cmds = {"ffmpeg", "ffprobe"}
+    # 白名单都是「一次性短命令」，不是常驻服务：
+    #   ffmpeg/ffprobe 音频切片与探测（ffmpeg.py 用 FFMPEG 常量，窗口内有字面量）；
+    #   git 版本信息；
+    #   "open" macOS 唤起 Finder 显示工程目录（优化点5，["open","-R",path]，不等待、不占端口）。
+    # ⚠️ open 必须按「带引号的命令字面量」匹配：裸子串 "open" 会被 open( / folder_open
+    # 之类误命中，那会让门禁形同虚设。ffmpeg/ffprobe 维持原裸匹配（其调用点注释含字面量）。
+    allowed_substr = {"ffmpeg", "ffprobe"}
+    allowed_literals = {'"open"'}
     for p in _iter_py():
         text = p.read_text(encoding="utf-8")
         for m in re.finditer(
@@ -98,5 +105,9 @@ def test_no_extra_server_processes() -> None:
         ):
             # 调用前后 400 字符内应出现白名单命令名（cmd 列表通常构造在调用之前）
             window = text[max(0, m.start() - 400):m.start() + 400].lower()
-            assert any(c in window for c in allowed_cmds) or "git" in window, \
+            assert (
+                any(c in window for c in allowed_substr)
+                or any(lit in window for lit in allowed_literals)
+                or "git" in window
+            ), \
                 f"{p.name} 有非白名单子进程调用，请人工复核是否起了常驻服务"

@@ -54,6 +54,21 @@ class UttPatchBody(BaseModel):
     text: str | None = None
 
 
+class ReplaceTextBody(BaseModel):
+    """POST /api/projects/{id}/utterances/replace-text：批量替换逐字稿文本。
+
+    场景：STT 把「颖总」整篇识别成「尹总」，用户一次性改回来。
+    scope="all" → 全工程；scope={"speaker_raw": N} → 只替换该说话人组的句子。
+    纯子串替换（str.replace，非正则），与用户直觉一致。
+    ⚠️ 被改的句子词级时间戳清空（words_json="[]"）：旧词切分与新文本不再对应，
+    该句卡拉OK降级为整句高亮（诚实降级，见 transcript.js buildRow 的空 words 回落）。
+    """
+
+    find: str
+    replace: str
+    scope: str = Field(default="all", pattern="^(all|speaker_raw:\\d+)$")
+
+
 class MergeHintResolveBody(BaseModel):
     action: str = Field(pattern="^(merge|dismiss)$")
 
