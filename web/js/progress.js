@@ -65,6 +65,15 @@ export function createProgressPanel(host, pid, { onTerminal } = {}) {
     return `已用 ${usedTxt} · 预计剩余 ${fmtDur(left * 1000)}`;
   }
 
+  // 阶段③的 ETA 不能用「已用/进度」反推：进度被 TRANSCRIBE_CAP 封顶后，
+  // 反推出来的剩余时间会随着等待一起变大（越长越像卡死）。超过预估就换个诚实的说法。
+  function transcribeEtaText(shown) {
+    const used = elapsedSec();
+    const usedTxt = used < 60 ? `${Math.round(used)} 秒` : fmtDur(used * 1000);
+    if (shown < TRANSCRIBE_CAP) return etaText(shown);
+    return `已用 ${usedTxt} · 已超出预估时长，云端仍在转写`;
+  }
+
   function paint(v) {
     const st = Math.max(1, Math.min(TOTAL_STAGES, Number(v.stage) || 1));
     const raw = Math.max(0, Math.min(1, Number(v.progress) || 0));
@@ -92,7 +101,7 @@ export function createProgressPanel(host, pid, { onTerminal } = {}) {
       eta.textContent = "";
     } else {
       titleText.textContent = `处理中 · ${STAGE_LABELS[st] || st}`;
-      let e = etaText(shown);
+      let e = st === 3 ? transcribeEtaText(shown) : etaText(shown);
       if (st === 3) {
         const polls = v.pollCount ?? 0;
         e += polls ? ` · 云端已轮询 ${polls} 次` : " · 云端转写中";

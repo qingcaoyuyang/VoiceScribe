@@ -15,7 +15,9 @@ CHANNELS: Final[int] = 1
 MAX_AUDIO_MS: Final[int] = 5 * 3600_000         # 云端上限 5 小时
 MAX_UPLOAD_BYTES: Final[int] = 512 * 1024**2    # 云端上限 512MB
 ASR_PRICE_YUAN_PER_HOUR: Final[float] = 0.8     # 《00》§V7 实测计费
-CLOUD_SPEED_RATIO: Final[float] = 6.0           # 云端耗时 ≈ 音频时长/6（实测 257s/1685s）
+CLOUD_SPEED_RATIO: Final[float] = 5.0           # 云端耗时 ≈ 音频时长/5
+#                                                 实测：28min→257s(1/6.55)、75.7min→924s(1/4.91)。
+#                                                 长音频更慢，取 5.0 宁可高估时长（进度条走得慢、不提前封顶）。
 WORD_BOUNDARY_TOLERANCE_MS: Final[int] = 50     # TC-026 词级时间戳落界容差
 SCHEMA_VERSION: Final[int] = 1
 
