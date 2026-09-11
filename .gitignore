@@ -40,6 +40,10 @@ samples/*.flac
 # ===== Node（前端若引入）=====
 node_modules/
 
+# ===== 探针产物（体积大、可随时重跑生成，只留占位文件）=====
+research/out/*
+!research/out/.gitkeep
+
 # ===== 系统 =====
 .DS_Store
 Thumbs.db

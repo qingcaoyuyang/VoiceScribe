@@ -44,7 +44,7 @@ def _utt_view(u: repo_utterances.UttRow, *, with_words: bool = True) -> dict[str
         "quality": u.quality,
         "enrollable": u.enrollable,
         "corrected": u.corrected,
-        "has_segment": bool(u.seg_path),
+        "has_segment": True,  # S0：不再落盘切片，任意片段都可即时试听（/segment）
     }
     if with_words:
         d["words"] = u.words

@@ -167,7 +167,7 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
             "representatives": [
                 {"utterance_id": r.id, "start_ms": r.start_ms, "end_ms": r.end_ms,
                  "duration_ms": r.seg_dur_ms or (r.end_ms - r.start_ms),
-                 "text": r.text[:40], "has_segment": bool(r.seg_path)}
+                 "text": r.text[:40], "has_segment": True}  # S0：即时切片，恒可试听
                 for r in reps
             ],
         })
@@ -410,7 +410,7 @@ async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
 
 @router.get("/api/speakers/{sid}/samples/{sample_id}/audio")
 async def sample_audio(request: Request, sid: str, sample_id: str) -> StreamingResponse:
-    """样本试听（T-044 试听对比）：从样本来源工程的 audio_16k.wav 即时切片。"""
+    """样本试听（T-044 试听对比）：从样本来源工程的时间轴基准音频即时切片。"""
 
     st = vs(request)
     sm = repo_speakers.get_sample(sample_id)
@@ -424,10 +424,11 @@ async def sample_audio(request: Request, sid: str, sample_id: str) -> StreamingR
     from src.storage import files as files_mod
 
     pf = files_mod.ProjectFiles(st.settings.projects_dir, sm.project_id)
-    if not pf.audio_16k.exists():
+    path = pf.play_audio()
+    if path is None or not path.exists():
         raise VoiceScribeError("来源工程音频缺失")
     return StreamingResponse(
-        ffmpeg.slice_to_stream(pf.audio_16k, u.start_ms, u.end_ms),
+        ffmpeg.slice_to_stream(path, u.start_ms, u.end_ms),
         media_type="audio/wav",
         headers={"Cache-Control": "private, max-age=600"},
     )

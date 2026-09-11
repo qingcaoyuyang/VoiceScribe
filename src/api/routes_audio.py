@@ -1,12 +1,14 @@
 """音频 Range 流、波形峰值、即时切片试听（T-031~T-037，《03》§3.10）。
 
-播放走 audio_16k.wav（16k/mono/s16，恒定格式 → Range 计算简单可靠）。
+S0：工程目录里不再有 audio_16k.wav。播放/上传共用同一个「时间轴基准」文件
+（源文件，或容器不可直用时派生的 audio_play.mp3），见 ProjectFiles.play_audio。
 切片试听不落盘：ffmpeg 管道 → StreamingResponse（TC-036 首次 <300ms）。
 """
 
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -28,14 +30,15 @@ PEAK_SAMPLES = 4000  # TC-037：2h 音频也 ≤4000 点
 CHUNK = 256 * 1024
 
 
-def _files(request: Request, pid: str) -> files_mod.ProjectFiles:
+def _files(request: Request, pid: str) -> tuple[files_mod.ProjectFiles, Path]:
     st = vs(request)
     if repo_projects.get_project(pid) is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
-    if not pf.audio_16k.exists():
+    path = pf.play_audio()
+    if path is None or not path.exists():
         raise AudioUnsupported("该工程还没有可播放的音频（处理未完成）")
-    return pf
+    return pf, path
 
 
 @router.get("/api/projects/{pid}/audio")
@@ -46,10 +49,9 @@ async def get_audio(request: Request, pid: str) -> Response:
     Accept-Ranges 恒声明，浏览器 audio 元素靠它做 seek。
     """
 
-    pf = _files(request, pid)
-    path = pf.audio_16k
+    _pf, path = _files(request, pid)
     size = path.stat().st_size
-    media = "audio/wav"
+    media = ffmpeg.media_type_for(path)
 
     rng = request.headers.get("range")
     if not rng:
@@ -123,14 +125,16 @@ def _read_at(path: Any, offset: int, n: int) -> bytes:
 async def get_peaks(request: Request, pid: str, samples: int = PEAK_SAMPLES) -> dict[str, Any]:
     """波形峰值缓存（TC-037：≤4000 点；二次请求走 peaks.json 缓存文件）。"""
 
-    pf = _files(request, pid)
+    pf, path = _files(request, pid)
     n = max(64, min(samples, PEAK_SAMPLES))
     cache = pf.peaks
     cached = pf.read_json(cache)
     if isinstance(cached, dict) and cached.get("samples") == n and cached.get("peaks"):
         return ok(cached)
-    peaks = await ffmpeg.compute_peaks(pf.audio_16k, samples=n)
     proj = repo_projects.get_project(pid)
+    peaks = await ffmpeg.compute_peaks(
+        path, samples=n, duration_ms=(proj.duration_ms if proj else None)
+    )
     payload = {
         "samples": n,
         "duration_ms": (proj.duration_ms if proj else None),
@@ -147,13 +151,13 @@ async def get_segment(request: Request, pid: str, start: int, end: int) -> Strea
     start/end 单位毫秒。候选试听、代表片段试听都走这里。
     """
 
-    pf = _files(request, pid)
+    _pf, path = _files(request, pid)
     if end <= start:
         raise InvalidRequest("切片区间非法：end 必须大于 start")
     if end - start > 120_000:
         raise InvalidRequest("单次切片不超过 120 秒")
     return StreamingResponse(
-        ffmpeg.slice_to_stream(pf.audio_16k, start, end),
+        ffmpeg.slice_to_stream(path, start, end),
         media_type="audio/wav",
         headers={"Cache-Control": "private, max-age=600", "Accept-Ranges": "none"},
     )

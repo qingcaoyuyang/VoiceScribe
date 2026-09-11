@@ -40,6 +40,11 @@ log = get_logger(__name__)
 # on_tick(elapsed_sec, poll_count, eta_sec)
 PollCb = Callable[[float, int, float], Awaitable[None] | None] | None
 
+# 网络层抖动的重试策略（实测教训：轮询撞上一次 ConnectError，旧实现直接判整任务失败，
+# 75 分钟录音白花一次调用费）——「连不上」与「云端说不行」必须区别对待。
+NETWORK_STATUS_CODE: Final[str] = "00000000"
+NET_RETRIES: Final[int] = 5
+
 
 @dataclass
 class SubmitResult:
@@ -94,10 +99,34 @@ class AsrClient:
             "X-Api-Sequence": "-1",
         }
 
-    def build_body(self, audio_url: str, hotwords: list[str], s: Settings | None = None) -> dict[str, Any]:
-        """§3.3 body 契约。⚠️ 不含 language / enable_auto_lang（TC-018）。"""
+    def build_body(
+        self,
+        audio_url: str,
+        hotwords: list[str],
+        s: Settings | None = None,
+        *,
+        fmt: str = "wav",
+        rate: int | None = 16000,
+        bits: int | None = 16,
+        channel: int | None = 1,
+    ) -> dict[str, Any]:
+        """§3.3 body 契约。⚠️ 不含 language / enable_auto_lang（TC-018）。
+
+        S0：上传的是用户原文件，format 必须如实声明。codec/rate/bits/channel 只对
+        wav 容器里的 raw PCM 有意义（文档给的是默认值），压缩容器一律不下发，
+        交给云端自行解码 —— 对 mp3 声索 16k/raw 只会让云端解析失败。
+        """
 
         st = s or self._s
+        audio: dict[str, Any] = {"url": audio_url, "format": fmt}
+        if fmt == "wav":
+            audio["codec"] = "raw"
+            if rate:
+                audio["rate"] = int(rate)
+            if bits:
+                audio["bits"] = int(bits)
+            if channel:
+                audio["channel"] = int(channel)
         request: dict[str, Any] = {
             "model_name": "bigmodel",
             "enable_speaker_info": True,
@@ -111,17 +140,7 @@ class AsrClient:
             request["context"] = json.dumps(
                 {"hotwords": [{"word": w} for w in hotwords]}, ensure_ascii=False
             )
-        return {
-            "audio": {
-                "url": audio_url,
-                "format": "wav",
-                "codec": "raw",
-                "rate": 16000,
-                "bits": 16,
-                "channel": 1,
-            },
-            "request": request,
-        }
+        return {"audio": audio, "request": request}
 
     async def _post(self, url: str, task_id: str, body: dict[str, Any]) -> tuple[str, str, Any]:
         """→ (status_code, message, payload)。HTTP 恒 200，只看响应头（约定 1）。"""
@@ -140,11 +159,23 @@ class AsrClient:
                 payload = None
         return sc, msg, payload
 
-    async def submit(self, audio_url: str, task_id: str, hotwords: list[str]) -> SubmitResult:
+    async def submit(
+        self,
+        audio_url: str,
+        task_id: str,
+        hotwords: list[str],
+        *,
+        fmt: str = "wav",
+        rate: int | None = 16000,
+        bits: int | None = 16,
+        channel: int | None = 1,
+    ) -> SubmitResult:
         """⚠️ 响应体为空 {}，task_id 不在 body → 必须用传入的 task_id 落库（TC-009）。"""
 
-        body = self.build_body(audio_url, hotwords)
-        sc, msg, _ = await self._post(f"{self.BASE}/submit", task_id, body)
+        body = self.build_body(
+            audio_url, hotwords, fmt=fmt, rate=rate, bits=bits, channel=channel
+        )
+        sc, msg, _ = await self._post_retry(f"{self.BASE}/submit", task_id, body)
         # 日志脱敏：URL 含签名（H6）
         log.info("ASR submit task_id=%s status=%s url=%s hotwords=%d",
                  task_id, sc, mask_url(audio_url), len(hotwords))
@@ -156,10 +187,33 @@ class AsrClient:
             raise PresignedUrlExpired(msg)
         raise CloudError(sc, msg)
 
+    async def _post_retry(
+        self, url: str, task_id: str, body: dict[str, Any], *, retries: int = NET_RETRIES
+    ) -> tuple[str, str, Any]:
+        """包一层网络抖动重试：DNS/连接失败/读超时 → 指数退避（2s→30s 上限）。
+
+        只重试「网络异常」这一类（status_code=00000000）；业务状态码原样抛出，
+        由调用方按 45000006/45000005 等语义处理。
+        """
+
+        delay = 2.0
+        for attempt in range(retries + 1):
+            try:
+                return await self._post(url, task_id, body)
+            except CloudError as exc:
+                if exc.detail.get("status_code") != NETWORK_STATUS_CODE or attempt == retries:
+                    raise
+                log.warning(
+                    "ASR 网络抖动 %d/%d，%.0fs 后重试：%s", attempt + 1, retries, delay, exc.message
+                )
+                await asyncio.sleep(delay)
+                delay = min(30.0, delay * 2)
+        raise CloudError(NETWORK_STATUS_CODE, "网络重试次数耗尽")  # 不可达，仅为类型完整
+
     async def query(self, task_id: str) -> QueryResult:
         """body 为空；同一 task_id（约定 2）。"""
 
-        sc, msg, payload = await self._post(f"{self.BASE}/query", task_id, {})
+        sc, msg, payload = await self._post_retry(f"{self.BASE}/query", task_id, {})
         if sc == ASR_CODE_ACCEPTED:
             if not isinstance(payload, dict) or not payload.get("result"):
                 # 状态码成功但没有 result —— 极罕见，按结构异常处理（可重试）

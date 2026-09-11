@@ -448,7 +448,7 @@ def test_audio_full_stream(client: TestClient, pid: str) -> None:
 def test_audio_range_requests(client: TestClient, pid: str) -> None:
     """TC-033：Range → 206 + 正确 Content-Range；拖动进度条不断流。"""
 
-    audio_path = Path(str(client.app.state.vs.settings.projects_dir)) / pid / "audio_16k.wav"
+    audio_path = Path(str(client.app.state.vs.settings.projects_dir)) / pid / "source.wav"
     disk = audio_path.read_bytes()
     assert len(disk) == 53932110, f"黄金样本音频体积异常：{len(disk)}"
 
@@ -1333,7 +1333,9 @@ def test_costs_summary_counts_reuse_not_payment(client: TestClient) -> None:
 
 # ================= P5：导出 / 导入（放最后：会新建工程）=================
 
-def test_export_then_import_roundtrip(client: TestClient, pid: str) -> None:
+def test_export_then_import_roundtrip(
+    client: TestClient, pid: str, env: dict[str, Any]
+) -> None:
     """T-055/TC-065：导出 .vsproj → 导入还原 352 句 + 4 个按 name 命中的声纹档案。"""
 
     golden_proj = _data(client.get(f"/api/projects/{pid}"))
@@ -1343,10 +1345,17 @@ def test_export_then_import_roundtrip(client: TestClient, pid: str) -> None:
     assert ".vsproj" in r.headers.get("content-disposition", "")
     blob = r.content
 
+    # S0 附带修复：导出包大小 ≈ 整个工程，绝不能留在工程目录内 ——
+    # 否则用户每导出一次，工程体积就翻一倍（旧版写的是 <工程>/export.vsproj）。
+    proj_dir = Path(env["data_dir"]) / "projects" / pid
+    assert not (proj_dir / "export.vsproj").exists(), "导出包不得落在工程目录内"
+    assert not list(proj_dir.glob("*.vsproj")), "工程目录内不应有任何导出残留"
+
     zf = zipfile.ZipFile(io.BytesIO(blob))
     names = set(zf.namelist())
     assert {"manifest.json", "meta.json", "utterances.jsonl",
-            "speakers.jsonl", "audio_16k.wav", "asr_raw.json"} <= names
+            "speakers.jsonl", "asr_raw.json"} <= names
+    assert [n for n in names if n.startswith("audio.")], f"导出包缺少音频：{sorted(names)}"
     manifest = json.loads(zf.read("manifest.json"))
     assert manifest["kind"] == "voicescribe-project"
     assert manifest["utterance_count"] == UTTERANCES
@@ -1362,6 +1371,8 @@ def test_export_then_import_roundtrip(client: TestClient, pid: str) -> None:
     d = _data(r2)
     proj = d["project"]
     assert proj["id"] != pid
+    # S0：导入也还原成 source.<ext>，元信息必须指向真实音频而不是 imported.vsproj
+    assert proj["source_ext"] == "wav", proj
     assert proj["name"] == golden_proj["name"]
     assert proj["status"] == "completed_named"
     assert proj["stats"]["utterance_count"] == UTTERANCES

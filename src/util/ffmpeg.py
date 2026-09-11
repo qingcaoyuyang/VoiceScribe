@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 import wave
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -36,6 +37,41 @@ VIDEO_EXTS: Final[frozenset[str]] = frozenset(
     {"mp4", "mov", "mkv", "avi", "webm", "flv", "wmv", "m4v", "ts"}
 )
 
+# 未命中（aac/ogg/opus/flac/wma/aiff/amr/mka 以及全部视频）→ 派生一份紧凑 mp3
+DERIVE_BITRATE: Final[str] = "64k"
+
+MEDIA_TYPES: Final[dict[str, str]] = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "flac": "audio/flac",
+}
+
+# 豆包录音文件识别 2.0 的 format 白名单（文档 md_2606791 §format）
+ASR_FORMATS: Final[frozenset[str]] = frozenset(
+    {"wav", "mp3", "ogg", "pcm", "spx", "amr", "aac", "m4a"}
+)
+
+
+def asr_format_for(path: Path) -> str:
+    """上传给云端的 format 声明 —— 必须与上传文件的真实容器一致。
+
+    S0 起上传的是用户原文件（mp3/m4a/wav），不能再像旧版那样写死 wav/raw，
+    否则云端会拿 wav 解析器去读 mp3，结果必然是乱码或空稿。
+    """
+
+    ext = Path(path).suffix.lstrip(".").lower()
+    return ext if ext in ASR_FORMATS else "mp3"  # 未知容器由 ① 阶段兜底派生为 mp3
+
+
+def media_type_for(path: Path) -> str:
+    """播放 / 试听流的 Content-Type（按真实容器给，mp3 不能再报 audio/wav）。"""
+
+    return MEDIA_TYPES.get(Path(path).suffix.lstrip(".").lower(), "application/octet-stream")
+
 
 @dataclass
 class AudioInfo:
@@ -47,6 +83,7 @@ class AudioInfo:
     size_bytes: int
     codec: str
     kind: Literal["audio", "video"]
+    bits: int = 16
 
 
 async def probe(path: Path) -> AudioInfo:
@@ -97,28 +134,31 @@ async def probe(path: Path) -> AudioInfo:
         size_bytes=size,
         codec=str(astream.get("codec_name") or ""),
         kind="video" if vstream is not None else "audio",
+        bits=int(astream.get("bits_per_sample") or astream.get("bits_per_raw_sample") or 16),
     )
 
 
-async def normalize(
+async def to_playback(
     src: Path,
     dst: Path,
     *,
     on_progress: ProgressCb = None,
     total_ms: int | None = None,
 ) -> AudioInfo:
-    """① Ingest 核心：抽音轨（视频自动分离）+ 转 16kHz/mono/pcm_s16le wav。
+    """① Ingest 兜底：源容器不可直用时，抽音轨（视频自动分离）+ 转 16k/mono mp3。
 
+    ⚠️ 只在源不是 PLAY_EXTS 时才被调用。产出是 64kbps 的 mp3（约 8KB/s），
+    不再是 pcm_s16le wav（32KB/s）——后者会把工程目录撑到源的 2~5 倍。
     -progress pipe:1 的 out_time_ms 驱动进度回调（TC-010：单调递增到 1.0）。
-    实测基准：28min 音频约 10s。
     """
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-y", "-i", str(src),
-        "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le",
-        "-f", "wav", "-progress", "pipe:1",
+        "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+        "-c:a", "libmp3lame", "-b:a", DERIVE_BITRATE, "-f", "mp3",
+        "-progress", "pipe:1",
         str(dst),
     ]
     proc = await asyncio.create_subprocess_exec(
@@ -156,50 +196,6 @@ async def normalize(
     return await probe(dst)
 
 
-async def slice_wav(src: Path, dst: Path, start_ms: int, end_ms: int) -> None:
-    """⑤ Segment：切单段为 16kHz mono wav（-ss/-to 精确到 ms）。"""
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dur_ms = max(1, int(end_ms) - int(start_ms))
-    cmd = [
-        FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-ss", f"{start_ms / 1000.0:.3f}", "-t", f"{dur_ms / 1000.0:.3f}",
-        "-i", str(src),
-        "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le",
-        str(dst),
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    _, err = await proc.communicate()
-    if proc.returncode != 0 or not dst.exists():
-        raise AudioUnsupported(
-            f"切片失败 {start_ms}-{end_ms}ms：{err.decode('utf-8', 'replace').strip()[:200]}"
-        )
-
-
-async def slice_bytes(src: Path, start_ms: int, end_ms: int) -> bytes:
-    """P3 试听用：即时切片不落盘（避免 segments/ 文件爆炸），返回 wav 字节。"""
-
-    dur_ms = max(1, int(end_ms) - int(start_ms))
-    cmd = [
-        FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-ss", f"{start_ms / 1000.0:.3f}", "-t", f"{dur_ms / 1000.0:.3f}",
-        "-i", str(src),
-        "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le",
-        "-f", "wav", "pipe:1",
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    assert proc.stdout is not None
-    data = await proc.stdout.read()
-    await proc.wait()
-    if proc.returncode != 0 or len(data) < 64:
-        raise AudioUnsupported(f"即时切片失败 {start_ms}-{end_ms}ms")
-    return data
-
-
 async def slice_to_stream(src: Path, start_ms: int, end_ms: int, chunk: int = 64 * 1024):  # type: ignore[no-untyped-def]
     """流式返回切片 wav 字节（AsyncIterator，§3.1）。"""
 
@@ -222,29 +218,103 @@ async def slice_to_stream(src: Path, start_ms: int, end_ms: int, chunk: int = 64
         await proc.wait()
 
 
-async def compute_peaks(src: Path, samples: int = 4000) -> list[float]:
-    """P3 波形预生成：读 wav → 分桶取绝对值峰值（TC-037：≤4000 点）。
+def decode_pcm16(path: Path, *, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """任意容器 → 16k/mono int16 PCM（声纹提取 / 质量分用，不落盘）。
 
-    audio_16k.wav 恒为 16k/mono/s16，直接 wave 模块读取，比 ffmpeg 管道快。
+    快路径：文件本身就是 16k/mono/s16 的 wav 时直接 wave 读，省一次 ffmpeg 进程。
+    其余（mp3/m4a/…) 走 ffmpeg 管道解码。int16 而非 float32：
+    1h 音频常驻 115MB（float32 要 230MB），转换按需在切片时做。
     """
 
-    def _peaks() -> list[float]:
-        with wave.open(str(src), "rb") as w:
-            n = w.getnframes()
-            raw = w.readframes(n)
-        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        if pcm.size == 0:
-            return []
-        k = max(1, min(samples, pcm.size))
-        # 尾部补零到整桶，reshape 后每桶取 max|·|
-        pad = (-pcm.size) % k
-        if pad:
-            pcm = np.concatenate([pcm, np.zeros(pad, dtype=np.float32)])
-        buckets = pcm.reshape(k, -1)
-        peak = np.abs(buckets).max(axis=1)
-        return [round(float(v), 4) for v in peak]
+    try:
+        with wave.open(str(path), "rb") as w:
+            if (
+                w.getframerate() == sample_rate
+                and w.getnchannels() == 1
+                and w.getsampwidth() == 2
+                and w.getcomptype() == "NONE"
+            ):
+                return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    except (OSError, wave.Error):
+        pass
 
-    return await asyncio.get_running_loop().run_in_executor(None, _peaks)
+    proc = subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path),
+         "-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "-"],
+        capture_output=True, check=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 3200:
+        raise AudioUnsupported(f"音频解码失败：{Path(path).name}")
+    raw = proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)]
+    return np.frombuffer(raw, dtype=np.int16)
+
+
+def compute_peaks_sync(
+    src: Path, samples: int = 4000, duration_ms: int | None = None
+) -> list[float]:
+    """波形峰值：任意容器 → ffmpeg 解码 s16le 流，按时间分桶取 max|·|。
+
+    流式读取、常量内存（不再整段读进内存）。桶数恒定 = samples（TC-037）。
+    """
+
+    if not duration_ms:
+        p = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(src)],
+            capture_output=True, text=True, check=False,
+        )
+        try:
+            duration_ms = int(float((p.stdout or "0").strip()) * 1000)
+        except ValueError:
+            duration_ms = 0
+
+    total = max(1, int(max(0, duration_ms) / 1000.0 * SAMPLE_RATE))
+    bucket = max(1, (total + samples - 1) // samples)
+    out = np.zeros(samples, dtype=np.float32)
+
+    proc = subprocess.Popen(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(src),
+         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    idx = 0
+    try:
+        while True:
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            chunk = chunk[: len(chunk) - (len(chunk) % 2)]
+            if not chunk:
+                continue
+            arr = np.abs(
+                np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            )
+            n = arr.size
+            first = min(idx // bucket, samples - 1)
+            last = min((idx + n - 1) // bucket, samples - 1)
+            for b in range(first, last + 1):
+                lo = max(0, b * bucket - idx)
+                hi = min(n, (b + 1) * bucket - idx)
+                if hi > lo:
+                    v = float(arr[lo:hi].max())
+                    if v > out[b]:
+                        out[b] = v
+            idx += n
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    return [round(float(v), 4) for v in out]
+
+
+async def compute_peaks(
+    src: Path, samples: int = 4000, duration_ms: int | None = None
+) -> list[float]:
+    """compute_peaks_sync 的异步壳（解码是 CPU+IO 密集，丢 executor）。"""
+
+    return await asyncio.get_running_loop().run_in_executor(
+        None, compute_peaks_sync, src, samples, duration_ms
+    )
 
 
 def validate_limits(info: AudioInfo) -> None:

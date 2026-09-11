@@ -19,6 +19,11 @@ CLOUD_SPEED_RATIO: Final[float] = 6.0           # 云端耗时 ≈ 音频时长/
 WORD_BOUNDARY_TOLERANCE_MS: Final[int] = 50     # TC-026 词级时间戳落界容差
 SCHEMA_VERSION: Final[int] = 1
 
+# 可「原件直用」的容器：浏览器 <audio> 放得动，云端录音文件识别 2.0 也吃得下
+# （docs/6561/2606791：format 支持 raw/wav/mp3/ogg/pcm/spx/amr/aac/m4a）。
+# 命中这里 → 播放与云端上传都直接用 source.*，工程目录不再膨胀出派生音频。
+PLAY_EXTS: Final[frozenset[str]] = frozenset({"mp3", "wav", "m4a"})
+
 
 class Stage(IntEnum):
     """8 个流水线阶段，编号即断点续跑依据（tasks.stage / stage_<n>.json）。"""

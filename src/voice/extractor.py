@@ -84,13 +84,20 @@ class EmbeddingExtractor:
         return self.embed_pcm(read_wav_pcm(Path(path)))
 
     def embed_slice(self, full_pcm: np.ndarray, start_ms: int, end_ms: int) -> np.ndarray:
-        """从整段 PCM 里按 ms 切片提取（⑤⑥ 阶段免落盘路径）。"""
+        """从整段 PCM 里按 ms 切片提取（⑤⑥ 阶段免落盘路径）。
 
+        full_pcm 允许是 int16（S0：整段解码后按需转 float）或 float32。
+        只在切片后转 float32 —— 不为几秒的片段把整段 1h 音频复制成 float32。
+        """
+
+        int16_in = full_pcm.dtype == np.int16
         s0 = max(0, int(start_ms / 1000.0 * SAMPLE_RATE))
         s1 = min(len(full_pcm), int(end_ms / 1000.0 * SAMPLE_RATE))
         if s1 - s0 < SAMPLE_RATE // 10:  # <100ms 无法提取
             raise ValueError(f"片段过短 {start_ms}-{end_ms}ms")
-        return self.embed_pcm(full_pcm[s0:s1])
+        seg = full_pcm[s0:s1]
+        pcm = seg.astype(np.float32) / 32768.0 if int16_in else seg
+        return self.embed_pcm(pcm)
 
     def embed_batch(self, paths: list[Path], *, on_progress: ProgressCb = None) -> np.ndarray:
         """→ shape (N,192)。同步版（供 executor 调用）。"""

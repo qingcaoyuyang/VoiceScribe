@@ -1,4 +1,6 @@
-"""② Upload：audio_16k.wav → TOS 中转 + 预签名 GET URL（T-017）。
+"""② Upload：时间轴基准音频 → TOS 中转 + 预签名 GET URL（T-017）。
+
+S0：上传的就是工程里唯一的那个音频（源文件或派生 audio_play.*），不再有 audio_16k.wav。
 
 H9：付费/外网调用只发生在 cloud/*；本阶段只是发起者。
 H6：预签名 URL 含签名，任何落盘/日志/事件里只出现 mask_url() 后的形式。
@@ -15,6 +17,7 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import AudioUnsupported
 from src.pipeline.events import make_event
 from src.storage import repo_projects
+from src.util import ffmpeg
 from src.util.secret import mask_url
 
 if TYPE_CHECKING:  # 运行时不导入 orchestrator：避免 orchestrator ↔ stage 的循环依赖
@@ -30,12 +33,12 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         log.info("no-cloud 模式：跳过云端上传 project=%s", ctx.project_id)
         return {"skipped": True, "reason": "no_cloud"}
 
-    audio = ctx.audio_path or ctx.files.audio_16k
-    if not audio.exists():
-        raise AudioUnsupported(f"缺少归一化音频 {audio.name}，请先完成「解析音频」阶段")
+    audio = ctx.audio_path or ctx.files.play_audio()
+    if audio is None or not audio.exists():
+        raise AudioUnsupported("缺少可上传的音频，请先完成「解析音频」阶段")
 
     tos = TosClient(ctx.settings)
-    key = ctx.tos_key or TosClient.make_key(ctx.project_id)
+    key = ctx.tos_key or TosClient.make_key(ctx.project_id, ffmpeg.asr_format_for(audio))
     ctx.tos_key = key
 
     def _cb(ratio: float) -> None:

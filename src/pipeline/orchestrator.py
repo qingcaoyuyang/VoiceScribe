@@ -68,7 +68,7 @@ class TaskContext:
     settings: Settings
     files: files_mod.ProjectFiles
     bus: EventBus
-    audio_path: Any = None            # 归一化后的 audio_16k.wav
+    audio_path: Any = None            # 时间轴基准音频（源文件，或派生 audio_play.*）
     audio_info: dict[str, Any] = field(default_factory=dict)
     tos_key: str | None = None
     audio_url: str | None = None
@@ -87,6 +87,34 @@ class TaskContext:
         return int(self.audio_info.get("duration_ms") or 0)
 
 
+def hydrate_resume_ctx(ctx: TaskContext, row: Any, proj: Any) -> None:
+    """断点续跑（from_stage>1）时 ctx 是全新的，把两样东西补回来 —— 都不能省：
+
+    * 音频元信息（duration_ms）：不补则 est_cost_yuan(0)=0 —— 真花了钱却记 ¥0，
+      且 transcribe_progress 的 ETA 退化成「1 秒跑完」，进度条瞬间封顶 0.95。
+    * 计费凭证（asr_task_id / tos_key）：不补则 ③ 的续查（query 免费）读不到
+      request id，直接放弃并重新 submit —— 同一段音频付两次钱。
+    """
+
+    ctx.asr_task_id = row.asr_task_id
+    ctx.tos_key = row.tos_key
+    prev_detail = (ctx.files.read_stage(Stage.INGEST) or {}).get("detail")
+    if isinstance(prev_detail, dict):
+        ctx.audio_info = dict(prev_detail)
+    audio = ctx.files.play_audio()
+    if audio is not None and audio.exists():
+        ctx.audio_path = audio
+    if ctx.duration_ms <= 0 and getattr(proj, "duration_ms", None):
+        ctx.audio_info["duration_ms"] = int(proj.duration_ms)
+    log.info(
+        "断点续跑补水 duration=%.1fs audio=%s asr_task_id=%s tos_key=%s",
+        ctx.duration_ms / 1000.0,
+        getattr(ctx.audio_path, "name", None),
+        ctx.asr_task_id or "（无）",
+        ctx.tos_key or "（无）",
+    )
+
+
 class TaskOrchestrator:
     def __init__(self, settings: Settings, bus: EventBus, app_state: Any) -> None:
         self.settings = settings
@@ -100,9 +128,21 @@ class TaskOrchestrator:
     # ---------------- 对外 API ----------------
 
     async def enqueue(
-        self, project_id: str, *, from_stage: int = 1, no_cloud: bool = False
+        self,
+        project_id: str,
+        *,
+        from_stage: int = 1,
+        no_cloud: bool = False,
+        asr_task_id: str | None = None,
+        tos_key: str | None = None,
     ) -> str:
-        """入队 → 返回 task_id。from_stage>1 即断点续跑（读 stage_*.json）。"""
+        """入队 → 返回 task_id。from_stage>1 即断点续跑（读 stage_*.json）。
+
+        ⚠️ 竞态守卫：asr_task_id / tos_key 必须在 `queue.put()` **之前**写库。
+        worker 一收到队列消息就会立刻读这一行任务；若像早期实现那样在 enqueue
+        返回之后才补写凭证，续跑会读到 asr_task_id=None → 续查（免费）失效 →
+        重新 submit 再付一次钱。put 才是对 worker 的可见点，交接必须早于它。
+        """
 
         tid = new_id()
         repo_projects.create_task(
@@ -112,6 +152,8 @@ class TaskOrchestrator:
             stage_label=None,
         )
         repo_projects.update_project(project_id, last_stage=max(0, from_stage - 1))
+        if asr_task_id or tos_key:
+            repo_projects.update_task(tid, asr_task_id=asr_task_id, tos_key=tos_key)
         if no_cloud:
             self._no_cloud.add(tid)
         await self._queue.put(tid)
@@ -139,7 +181,17 @@ class TaskOrchestrator:
             start = Stage.PARSE
             log.info("检测到已归档云端结果，重试从阶段④开始（零付费）task=%s", task_id)
         self._cancelled.discard(task_id)
-        return await self.enqueue(old.project_id, from_stage=start)
+        # 「不重复付费」凭证随任务交接：若上次已在云端受理、只是轮询失败，
+        # 续跑用同一 request id 续查（query 免费），而不是重新 submit 再付一次钱。
+        # 必须随入队一次性写入（见 enqueue 的竞态守卫说明）。
+        handoff = start <= Stage.TRANSCRIBE
+        new_tid = await self.enqueue(
+            old.project_id,
+            from_stage=start,
+            asr_task_id=(old.asr_task_id if handoff else None),
+            tos_key=(old.tos_key if handoff else None),
+        )
+        return new_tid
 
     async def cancel(self, task_id: str) -> bool:
         self._cancelled.add(task_id)
@@ -266,6 +318,9 @@ class TaskOrchestrator:
         repo_projects.set_status(project_id, "processing", error=None)
 
         start_stage = max(1, int(row.stage or 1))
+        # 断点续跑：ctx 是全新的，音频元信息与计费凭证都要从库里补回来（见函数注释）。
+        if start_stage > Stage.INGEST:
+            hydrate_resume_ctx(ctx, row, proj)
         # 已有云端归档 → 自动免付费（TC-064 的零付费保证）
         if files.read_stage(Stage.TRANSCRIBE) and files.asr_raw.exists() and start_stage <= Stage.TRANSCRIBE:
             start_stage = Stage.PARSE

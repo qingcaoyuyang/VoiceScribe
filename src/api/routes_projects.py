@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from src.api.schemas import ok, vs
 from src.logging_setup import get_logger
@@ -237,6 +238,23 @@ def _spk_line(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
     }
 
 
+def _audio_entry_name(audio: Any) -> str | None:
+    """导出包里音频成员名：统一叫 audio.<ext>（导入时还原成 source.<ext>）。"""
+
+    if audio is None or not Path(str(audio)).exists():
+        return None
+    return f"audio.{Path(str(audio)).suffix.lstrip('.').lower()}"
+
+
+def _pick_audio_entry(names: set[str]) -> str | None:
+    """从 zip 成员里挑音频：新版 audio.* 优先，兼容旧包的 audio_16k.wav。"""
+
+    new = sorted(n for n in names if n.startswith("audio.") and not n.startswith("audio_16k"))
+    if new:
+        return new[0]
+    return "audio_16k.wav" if "audio_16k.wav" in names else None
+
+
 def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
     """打包自包含 zip：manifest + meta + transcript + audio + asr_raw + 两张 jsonl。"""
 
@@ -244,6 +262,12 @@ def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
     utts = repo_utterances.all_by_project(pid)
     spk_ids = sorted({u.speaker_id for u in utts if u.speaker_id})
     out = pf.export_path
+    audio = pf.play_audio()
+    audio_entry = _audio_entry_name(audio)
+    names = ([audio_entry] if audio_entry else []) + [
+        "meta.json", "transcript.json", "asr_raw.json",
+        "utterances.jsonl", "speakers.jsonl",
+    ]
 
     manifest = {
         "schema_version": 1,
@@ -252,8 +276,7 @@ def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
         "name": proj.name,
         "utterance_count": len(utts),
         "speaker_count": len(spk_ids),
-        "files": ["meta.json", "transcript.json", "audio_16k.wav",
-                  "asr_raw.json", "utterances.jsonl", "speakers.jsonl"],
+        "files": names,
     }
 
     meta = pf.read_json(pf.meta) or {"project": _project_view(proj, with_stats=True)}
@@ -264,8 +287,8 @@ def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
         z.writestr("meta.json", json.dumps(meta, ensure_ascii=False))
         if transcript is not None:
             z.writestr("transcript.json", json.dumps(transcript, ensure_ascii=False))
-        if pf.audio_16k.exists():
-            z.write(pf.audio_16k, "audio_16k.wav")
+        if audio_entry and audio is not None:
+            z.write(audio, audio_entry)
         if pf.asr_raw.exists():
             z.write(pf.asr_raw, "asr_raw.json")
         z.writestr(
@@ -294,7 +317,22 @@ async def export_project(request: Request, pid: str) -> Any:
     safe = "".join(c for c in base if c not in _SAFE_NAME_CHARS)[:60] or pid
     filename = f"{safe}.vsproj"
     log.info("导出工程 project=%s → %s (%.1fKB)", pid, filename, out.stat().st_size / 1024)
-    return FileResponse(str(out), filename=filename, media_type="application/zip")
+    # 导出包落在 data/tmp（不在工程目录内），发送完即删：否则每导出一次工程就翻倍。
+    return FileResponse(
+        str(out),
+        filename=filename,
+        media_type="application/zip",
+        background=BackgroundTask(_unlink_quietly, out),
+    )
+
+
+def _unlink_quietly(path: Path) -> None:
+    """发送完成后清掉临时导出包；失败只记日志，不影响已经发出的响应。"""
+
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:  # 极端情况（权限/占用）不该让用户看到 500
+        log.warning("临时导出包清理失败 path=%s err=%s", path, exc)
 
 
 @router.post("/api/projects/import")
@@ -320,8 +358,12 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     pf.ensure()
 
-    if "audio_16k.wav" in names:
-        pf.audio_16k.write_bytes(zf.read("audio_16k.wav"))
+    audio_entry = _pick_audio_entry(names)
+    restored: Path | None = None
+    if audio_entry:
+        # 一律还原成 source.<ext>：mp3/wav/m4a 会被 ingest 判定为「原件直用」
+        restored = pf.source_path(audio_entry.rsplit(".", 1)[-1])
+        restored.write_bytes(zf.read(audio_entry))
     if "asr_raw.json" in names:
         pf.asr_raw.write_bytes(zf.read("asr_raw.json"))
     if "transcript.json" in names:
@@ -353,9 +395,15 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
         name_to_id[str(s["id"])] = sid
 
     proj_name = str(manifest.get("name") or pid)
+    # source_path/source_ext 记录「真正的那个音频」：S0 起导入也还原成 source.<ext>，
+    # 再写 imported.vsproj 会让 UI 显示一个不存在的扩展名。
+    if restored is not None:
+        src_path, src_ext = f"{pid}/{restored.name}", restored.suffix.lstrip(".").lower()
+    else:
+        src_path, src_ext = f"{pid}/imported.vsproj", "vsproj"
     repo_projects.create_project(
-        pid=pid, name=proj_name, source_path=f"{pid}/imported.vsproj",
-        source_kind="audio", source_ext="vsproj",
+        pid=pid, name=proj_name, source_path=src_path,
+        source_kind="audio", source_ext=src_ext,
     )
     new_rows: list[repo_utterances.UttRow] = []
     for line in zf.read("utterances.jsonl").decode("utf-8").splitlines():
@@ -377,8 +425,9 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
         ))
     repo_utterances.bulk_upsert(new_rows)
     repo_projects.set_status(pid, "completed_named")
-    if pf.audio_16k.exists():
-        info = await ffmpeg.probe(pf.audio_16k)
+    play_path = pf.play_audio()
+    if play_path is not None and play_path.exists():
+        info = await ffmpeg.probe(play_path)
         repo_projects.update_project(
             pid, duration_ms=info.duration_ms,
             sample_rate=info.sample_rate, channels=info.channels,

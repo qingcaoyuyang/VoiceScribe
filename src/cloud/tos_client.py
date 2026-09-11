@@ -117,6 +117,18 @@ class TosClient:
         return bool(await asyncio.get_running_loop().run_in_executor(None, _do))
 
     @staticmethod
-    def make_key(project_id: str) -> str:
-        return object_key(project_id, "wav")
+    def make_key(project_id: str, ext: str = "wav") -> str:
+        """中转对象键：transit/<pid>/<utc_ms>.<ext>。
 
+        S0：扩展名即「内容声明」—— 上传的是用户原文件（mp3/m4a/wav），
+        重跑时靠它判断 TOS 里那份是不是本次要用的音频。
+        """
+
+        return object_key(project_id, (ext or "wav").lstrip(".").lower())
+
+    @staticmethod
+    def ext_of(key: str) -> str:
+        """从 key 反推容器（无扩展名按 wav 处理，兼容旧键）。"""
+
+        name = key.rsplit("/", 1)[-1]
+        return name.rsplit(".", 1)[-1].lower() if "." in name else "wav"

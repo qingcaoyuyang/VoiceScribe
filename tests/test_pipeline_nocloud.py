@@ -63,7 +63,10 @@ def test_project_status_and_match_states(golden_db: dict[str, Any]) -> None:
 
 
 def test_enrollable_rows_have_embedding_and_segment(golden_db: dict[str, Any]) -> None:
-    """TC-031/032：240 条可建库行 → 192 维 embedding(768B) + segments/*.wav 实存 + quality∈(0,1]。"""
+    """TC-031/032：240 条可建库行 → 192 维 embedding(768B) + quality∈(0,1]。
+
+    S0：不再落盘切片 —— seg_path 恒为 None，试听一律走 /segment 即时切片。
+    """
 
     pid = golden_db["pid"]
     d = _files(golden_db)
@@ -74,13 +77,12 @@ def test_enrollable_rows_have_embedding_and_segment(golden_db: dict[str, Any]) -
         assert r.embedding is not None and len(r.embedding) == 192 * 4
         vec = np.frombuffer(r.embedding, dtype=np.float32)
         assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-3  # L2 归一化入库
-        assert r.seg_path is not None
-        seg = d / r.seg_path
-        assert seg.exists() and seg.stat().st_size > 1000
+        assert r.seg_path is None
         assert r.quality is not None and 0.0 < float(r.quality) <= 1.0
         assert (r.end_ms - r.start_ms) >= 1500
         n_seg += 1
     assert n_seg == 240
+    assert not (d / "segments").exists(), "S0：不得再产出逐句切片目录"
 
 
 def test_short_rows_not_enrollable(golden_db: dict[str, Any]) -> None:
@@ -134,12 +136,14 @@ def test_tos_cleaned_flag(golden_db: dict[str, Any]) -> None:
     assert proj is not None and bool(proj.tos_cleaned)
 
 
-def test_segments_dir_only_enrollable(golden_db: dict[str, Any]) -> None:
-    """segments/ 目录恰好 240 个 wav（短片段不落盘，省磁盘）。"""
+def test_project_dir_holds_no_derived_audio(golden_db: dict[str, Any]) -> None:
+    """S0 瘦身：工程目录只留源文件，音频占用 ≈ 源文件本身（无切片、无 16k wav 副本）。"""
 
     d = _files(golden_db)
-    wavs = list((d / "segments").glob("*.wav"))
-    assert len(wavs) == 240
+    audios = [p for p in d.iterdir() if p.suffix.lower() in {".wav", ".mp3", ".m4a"}]
+    assert len(audios) == 1 and audios[0].name == "source.wav"
+    assert not (d / "audio_16k.wav").exists()
+    assert not (d / "segments").exists()
 
 
 def test_idempotent_resume_from_stage3(golden_db: dict[str, Any]) -> None:
@@ -182,3 +186,91 @@ def test_idempotent_resume_from_stage3(golden_db: dict[str, Any]) -> None:
     assert repo_utterances.count_by_project(pid) == n_before == 352
     proj = repo_projects.get_project(pid)
     assert proj is not None and proj.status == "completed_need_review"
+
+
+def test_resume_carries_asr_credentials(golden_db: dict[str, Any]) -> None:
+    """续跑必须把「不重复付费」凭证水合进 ctx。
+
+    回归背景（真金白银）：早期 `_execute` 只补 duration_ms，没补 asr_task_id/tos_key，
+    于是 ③ 的续查（query 免费）读到 None 直接放弃 → 重新 submit → 同一段 75.7 分钟
+    音频又付了一次 ¥1.0097。这里把「凭证必须带进去」钉成断言。
+    """
+
+    from types import SimpleNamespace
+
+    from src.pipeline.events import EventBus
+    from src.pipeline.orchestrator import TaskContext, hydrate_resume_ctx
+    from src.storage.files import ProjectFiles
+
+    golden = golden_db
+    pid = golden["pid"]
+    settings = golden["settings"]
+    pf = ProjectFiles(settings.projects_dir, pid)
+    ctx = TaskContext(
+        project_id=pid, task_id="resume-probe", settings=settings, files=pf, bus=EventBus(),
+    )
+    proj = repo_projects.get_project(pid)
+    assert proj is not None
+
+    hydrate_resume_ctx(
+        ctx,
+        SimpleNamespace(asr_task_id="prev-request-id", tos_key="transit/prev.wav"),
+        proj,
+    )
+
+    assert ctx.asr_task_id == "prev-request-id"
+    assert ctx.tos_key == "transit/prev.wav"
+    # 时间轴基准音频也要接回来，否则 ④⑤ 切片会没有源可切
+    assert ctx.audio_path is not None and ctx.audio_path.exists()
+
+
+def test_resume_hydrates_audio_meta(golden_db: dict[str, Any]) -> None:
+    """S0 补水：from_stage>1 时把 ① 已探测的 duration_ms 从 stage_1.json 补回 ctx。
+
+    不补的后果：est_cost_yuan(0)=0 → 真花了钱却记 ¥0；transcribe_progress 的 ETA
+    退化成「1 秒跑完」，进度条瞬间封顶 0.95。断言方式选「归档 asr_calls 里的
+    audio_dur_ms」——它是 ctx.duration_ms 直接落库的可见结果。
+    """
+
+    import asyncio
+
+    from src.pipeline.events import EventBus
+    from src.pipeline.orchestrator import TaskOrchestrator, est_cost_yuan
+    from src.state import AppState
+    from src.storage.files import ProjectFiles
+
+    golden = golden_db
+    pid = golden["pid"]
+    dur_ms = 4_543_488  # 75.7min：真实 b7149e17 的 ① 产物
+    pf = ProjectFiles(golden["settings"].projects_dir, pid)
+    stage1 = pf.stage_file(Stage.INGEST)
+    stage3 = pf.stage_file(Stage.TRANSCRIBE)
+    bak1 = stage1.read_bytes() if stage1.exists() else None
+    bak3 = stage3.read_bytes() if stage3.exists() else None
+    # ③ 必须真的跑一遍才能观察到 ctx.duration_ms：stage_3.json 在的话会被
+    # 「零付费续跑」直接跳到 ④，记录不到 asr_calls 行。asr_raw.json 保留 → 走归档复用，仍零付费。
+    stage3.unlink(missing_ok=True)
+    pf.write_stage(Stage.INGEST, ok=True, detail={
+        "duration_ms": dur_ms, "sample_rate": 16000, "channels": 1,
+    })
+    try:
+        async def _run() -> None:
+            state = AppState(settings=golden["settings"])
+            orch = TaskOrchestrator(golden["settings"], EventBus(), state)
+            tid = await orch.enqueue(pid, from_stage=3, no_cloud=True)
+            await orch.run_one(tid)
+            assert repo_projects.get_task(tid).status == "succeeded"  # type: ignore[union-attr]
+
+        asyncio.run(_run())
+        db.close_thread_connection()
+        db.init_db(golden["db_path"])
+        recent = repo_projects.costs_summary()["recent"]
+        # 不依赖排序：补水失败则所有行都是 0，没有任何一行能命中 dur_ms
+        assert any(r["audio_dur_ms"] == dur_ms for r in recent), recent
+        assert est_cost_yuan(dur_ms) == 1.0097  # 与线上日志口径一致
+    finally:
+        for path, bak in ((stage1, bak1), (stage3, bak3)):
+            if bak is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(bak)

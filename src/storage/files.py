@@ -1,14 +1,16 @@
 """工程目录布局与路径解析（T-006，F11：一段音频 = 一个工程目录）。
 
 projects/<id>/
-├── source.<ext>        原始上传文件（保留，便于复核）
-├── audio_16k.wav       归一化音频：播放器、切片、波形全靠它（自包含）
+├── source.<ext>        原始上传文件：既是播放源，也是云端上传源（时间轴基准）
+├── audio_play.mp3      仅在源容器不可直用（flac/ogg/视频…）时才派生的紧凑音频
 ├── asr_raw.json        云端原始返回归档 → 零付费重跑的依据（P-2 原则）
 ├── transcript.json     规范化逐字稿（Parse 产物）
 ├── meta.json           工程元数据快照（.vsproj 导出用）
-├── peaks.json          波形峰值缓存（P3）
-├── segments/           ≥1.5s 的可建库切片（相对路径入 utterances.seg_path）
 └── stage_<n>.json      断点续跑凭证，每阶段完成即写
+
+S0 音频层瘦身：工程目录里**没有逐句音频切片**。
+片段试听一律走 /segment 即时切片（ffmpeg 管道，不落盘），
+标注靠 start_ms/end_ms 时间轴定位 —— 磁盘占用 ≈ 源文件本身（此前是源的 2~5 倍）。
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from src.constants import SCHEMA_VERSION, STAGE_LABELS
+from src.constants import PLAY_EXTS, SCHEMA_VERSION, STAGE_LABELS
 from src.util.ids import now_sec
 
 
@@ -33,7 +35,6 @@ class ProjectFiles:
     # ---------- 生命周期 ----------
     def ensure(self) -> Path:
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.segments_dir.mkdir(parents=True, exist_ok=True)
         return self.dir
 
     def exists(self) -> bool:
@@ -47,12 +48,34 @@ class ProjectFiles:
 
     # ---------- 固定文件 ----------
     @property
-    def segments_dir(self) -> Path:
-        return self.dir / "segments"
+    def legacy_audio_16k(self) -> Path:
+        """⚠️ 旧版归一化 PCM（v0.1 遗留）。不再产出，仅供迁移脚本清理。"""
 
-    @property
-    def audio_16k(self) -> Path:
         return self.dir / "audio_16k.wav"
+
+    def play_derived(self, ext: str = "mp3") -> Path:
+        """派生播放/上传音频（只在源容器不可直用时才存在）。"""
+
+        return self.dir / f"audio_play.{sanitize_ext(ext)}"
+
+    def source_file(self) -> Path | None:
+        cands = sorted(self.dir.glob("source.*"))
+        return cands[0] if cands else None
+
+    def play_audio(self) -> Path | None:
+        """播放与云端上传共用的那一个音频文件 —— 全程唯一的「时间轴基准」。
+
+        判定规则必须与 stage_ingest 完全一致，否则播放位置会与云端时间轴错位：
+          源容器 ∈ PLAY_EXTS → 原件直用；否则用派生的 audio_play.*；再不行兜底源文件。
+        """
+
+        src = self.source_file()
+        if src is not None and src.suffix.lstrip(".").lower() in PLAY_EXTS:
+            return src
+        derived = sorted(self.dir.glob("audio_play.*"))
+        if derived:
+            return derived[0]
+        return src
 
     @property
     def asr_raw(self) -> Path:
@@ -72,7 +95,16 @@ class ProjectFiles:
 
     @property
     def export_path(self) -> Path:
-        return self.dir / "export.vsproj"
+        """导出包落地的**临时**文件：data/tmp/exports/<pid>-<ts>.vsproj。
+
+        ⚠️ 刻意放在工程目录之外。导出包大小 ≈ 整个工程（含音频），早期直接写在
+        data/projects/<pid>/export.vsproj → 用户每导出一次，工程体积就翻一倍，
+        与「工程目录不该膨胀」的 S0 原则直接冲突。调用方负责发送完即删除。
+        """
+
+        d = self.root.parent / "tmp" / "exports"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{self.project_id}-{now_sec()}.vsproj"
 
     def source_path(self, ext: str) -> Path:
         """source.<ext>：ext 不含点，已做白名单校验（见 sanitize_ext）。"""
@@ -81,14 +113,6 @@ class ProjectFiles:
 
     def stage_file(self, stage: int) -> Path:
         return self.dir / f"stage_{stage}.json"
-
-    def segment_path(self, utterance_id: str) -> Path:
-        return self.segments_dir / f"{utterance_id}.wav"
-
-    def segment_rel(self, utterance_id: str) -> str:
-        """入库用的相对路径（相对工程目录），保证工程目录整体可迁移。"""
-
-        return f"segments/{utterance_id}.wav"
 
     def resolve_rel(self, rel: str) -> Path:
         """把库里的相对路径解析回绝对路径。防止越界（../）访问。"""

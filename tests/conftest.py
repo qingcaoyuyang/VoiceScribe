@@ -72,7 +72,6 @@ def _build_golden(root: Path) -> None:
     pf = ProjectFiles(settings.projects_dir, GOLDEN_PID)
     pf.ensure()
     shutil.copyfile(GOLDEN_ASR, pf.asr_raw)
-    shutil.copyfile(GOLDEN_WAV, pf.audio_16k)
     shutil.copyfile(GOLDEN_WAV, pf.source_path("wav"))
 
     repo_projects.create_project(
@@ -81,7 +80,7 @@ def _build_golden(root: Path) -> None:
         source_path=f"{GOLDEN_PID}/source.wav",
         source_kind="audio",
         source_ext="wav",
-        size_bytes=pf.audio_16k.stat().st_size,
+        size_bytes=pf.source_path("wav").stat().st_size,
     )
 
     async def _run() -> str:

@@ -305,8 +305,6 @@ async def _import_sample_async(
     if wav.exists():
         dst = files.source_path("wav")
         shutil.copyfile(wav, dst)
-        # 直接产出 audio_16k.wav（归档样本已是 16k/mono/s16，复制即可，① 会幂等复用）
-        shutil.copyfile(wav, files.audio_16k)
         source_rel = f"{pid}/source.wav"
         info = await ffmpeg.probe(dst)
         dur_ms = info.duration_ms
