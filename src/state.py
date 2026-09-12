@@ -13,7 +13,8 @@ from typing import Any
 from src.config import Settings, apply_db_overrides
 from src.logging_setup import get_logger
 from src.pipeline.events import EventBus
-from src.storage import db
+from src.storage import db, repo_projects, repo_speakers
+from src.util.crypto import get_box
 
 log = get_logger(__name__)
 
@@ -68,11 +69,47 @@ class AppState:
         """启动编排器消费循环（max_concurrent_tasks 个 worker，默认 1 = 串行）。"""
 
         self.reload_settings()
+        # S6 T-161：注入声纹加密盒（与 API Key 同一把主密钥）。没有密钥文件也会自动生成，
+        # 因此这一步不阻塞启动；真要解密老库却拿不到钥匙时，读向量处会明确报错而不是静默出错。
+        try:
+            repo_speakers.set_secret_box(get_box(self._settings.data_dir))
+        except Exception:
+            log.warning("主密钥初始化失败，声纹将按明文落库", exc_info=True)
         orch = self.orchestrator
+        # S5 T-151：上次进程遗留 running 任务 → 标 interrupted 并自动续跑
+        await self._resume_interrupted(orch)
         n = max(1, self._settings.max_concurrent_tasks)
         for i in range(n):
             self._tasks.append(asyncio.create_task(orch.run(), name=f"vs-worker-{i}"))
         log.info("编排器启动 workers=%d", n)
+
+    async def _resume_interrupted(self, orch: Any) -> None:
+        """启动恢复：把中断的任务重新排队（断点续跑，不重复付费）。"""
+
+        try:
+            recon = repo_projects.reconcile_interrupted()
+        except Exception:
+            log.warning("启动对账失败", exc_info=True)
+            return
+        rows = recon.get("rows") or []
+        if not rows:
+            return
+        log.warning(
+            "启动对账：%d 个任务上次被中断，已自动重新入队续跑（工程 %d 个）",
+            recon["tasks"], recon["projects"],
+        )
+        for r in rows:
+            try:
+                await orch.enqueue(
+                    str(r["project_id"]),
+                    from_stage=max(1, int(r["stage"] or 1)),
+                    kind=str(r["kind"] or "pipeline"),
+                    ref_id=r["ref_id"],
+                    asr_task_id=r["asr_task_id"],
+                    tos_key=r["tos_key"],
+                )
+            except Exception:
+                log.warning("续跑入队失败 project=%s", r.get("project_id"), exc_info=True)
 
     async def stop(self) -> None:
         orch = self._orchestrator

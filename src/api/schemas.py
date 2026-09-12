@@ -139,6 +139,47 @@ class SpeakerPatchBody(BaseModel):
     name: str | None = None
     note: str | None = None
     color: str | None = None
+    role: str | None = None      # T-130 角色（主持人/参会人…）
+    org: str | None = None       # T-130 单位/职务
+
+
+class ProviderBody(BaseModel):
+    """POST/PUT /api/llm/providers：字段全可选，按 model_fields_set 判断「是否传了」。
+
+    api_key 语义：不传 = 不动；传空串 = 清除；传明文 = 加密落库（永不回显明文）。
+    """
+
+    name: str | None = None
+    protocol: str | None = Field(default=None, pattern="^(openai_compatible|ollama)$")
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    temperature: float | None = None
+    timeout_sec: int | None = None
+    max_tokens: int | None = None
+    extra_headers: str | None = None
+    price_in: float | None = None
+    price_out: float | None = None
+    enabled: bool | None = None
+    is_default: bool | None = None
+
+
+class ProviderTestBody(BaseModel):
+    """ping = 验网络与鉴权；json = 验结构化输出能力（纪要真正依赖的能力）。"""
+
+    mode: str = Field(default="ping", pattern="^(ping|json)$")
+
+
+class NoteBody(BaseModel):
+    provider_id: str | None = None      # 不传 → 用默认 Provider
+    template: str = Field(default="minutes", pattern="^(minutes|summary)$")
+
+
+class NotePatchBody(BaseModel):
+    """编辑纪要：只收结构化 content，markdown 由后端统一渲染（避免两份真相）。"""
+
+    content: dict[str, Any] | None = None
+    markdown: str | None = None
 
 
 class SettingsPutBody(BaseModel):

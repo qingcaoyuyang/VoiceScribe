@@ -32,6 +32,9 @@ BANNED_DEPS = {
 ALLOWED_TOP = {
     "fastapi", "uvicorn", "httpx", "numpy", "sherpa_onnx", "tos", "dotenv",
     "multipart", "python_multipart", "pytest", "starlette", "pydantic",
+    # S6 T-161：AES-GCM 加密（API Key 与声纹向量落库）。标准库没有，且不该自己造 AES。
+    # 已获用户确认的唯一新增依赖；macOS 有预编译 wheel，无后台服务。
+    "cryptography",
 }
 
 

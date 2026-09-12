@@ -23,6 +23,8 @@ from fastapi.staticfiles import StaticFiles
 from src import __version__ as VS_VERSION
 from src.api import (
     routes_audio,
+    routes_llm,
+    routes_notes,
     routes_projects,
     routes_settings,
     routes_speakers,
@@ -34,7 +36,7 @@ from src.constants import ErrorCode
 from src.logging_setup import get_logger, setup_logging
 from src.pipeline.errors import VoiceScribeError
 from src.state import AppState
-from src.storage import db, repo_projects
+from src.storage import db
 
 log = get_logger(__name__)
 
@@ -68,13 +70,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         db.init_db(s.db_path)
-        recon = repo_projects.reconcile_interrupted()
-        if recon["tasks"]:
-            log.warning(
-                "启动对账：上一进程遗留 %d 个 running 任务已标失败（可重试），涉及 %d 个工程",
-                recon["tasks"],
-                recon["projects"],
-            )
+        # 启动对账只在 AppState.start() 里做一次（S5 T-151）：它同时负责把遗留任务续跑。
+        # 这里若再对一次账，running 行会被先消费掉，续跑永远拿不到 rows（哑故障）。
         state = AppState(settings=s, log_file=log_file)
         await state.start()
         app.state.vs = state
@@ -193,6 +190,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_speakers.router,
         routes_tasks.router,
         routes_settings.router,
+        routes_llm.router,
+        routes_notes.router,
     ):
         app.include_router(router)
 

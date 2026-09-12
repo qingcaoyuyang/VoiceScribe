@@ -51,6 +51,11 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "split_min_sec",
     "auto_name_min_ms",
     "min_pct_show",
+    "notes_chunk_chars",
+    "llm_calls_keep",
+    "monthly_budget_yuan",
+    "notes_prompt_template",
+    "asr_channel",
 )
 
 
@@ -114,6 +119,16 @@ class Settings:
     auto_name_min_ms: int = 1500         # 组内可建库总时长低于此值 → 不自动认名（T-113）
     min_pct_show: float = 0.30           # 相对概率低于此值不展示人名，只显示「说话人N」(T-114)
 
+    # S3 纪要与大模型（《05》§4）
+    notes_chunk_chars: int = 12000       # 逐字稿超过此字符数 → 分段 map-reduce 再合并
+    llm_calls_keep: int = 200            # 每工程保留的交互记录条数（超出按时间清理）
+    monthly_budget_yuan: float = 0.0     # 月度预算（元），0 = 不限
+    notes_prompt_template: str = ""      # 空 = 用内置系统提示词；非空则整体替换（设置页可改）
+
+    # S4 T-144：极速通道本期不接入（D3）。字段先留好，值只允许 standard，
+    # 填 fast 会在 _validate 里被明确拒绝并说明原因 —— 不留一个「配了也没用」的哑开关。
+    asr_channel: str = "standard"
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "voicescribe.db"
@@ -163,6 +178,11 @@ class Settings:
             "split_min_sec": self.split_min_sec,
             "auto_name_min_ms": self.auto_name_min_ms,
             "min_pct_show": self.min_pct_show,
+            "notes_chunk_chars": self.notes_chunk_chars,
+            "llm_calls_keep": self.llm_calls_keep,
+            "monthly_budget_yuan": self.monthly_budget_yuan,
+            "notes_prompt_template": self.notes_prompt_template or "(内置默认)",
+            "asr_channel": self.asr_channel,
         }
 
 
@@ -243,6 +263,11 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         split_min_sec=_as_float(_env("VS_SPLIT_MIN_SEC", "60"), 60.0),
         auto_name_min_ms=_as_int(_env("VS_AUTO_NAME_MIN_MS", "1500"), 1500),
         min_pct_show=_as_float(_env("VS_MIN_PCT_SHOW", "0.30"), 0.30),
+        notes_chunk_chars=_as_int(_env("VS_NOTES_CHUNK_CHARS", "12000"), 12000),
+        llm_calls_keep=_as_int(_env("VS_LLM_CALLS_KEEP", "200"), 200),
+        monthly_budget_yuan=_as_float(_env("VS_MONTHLY_BUDGET_YUAN", "0"), 0.0),
+        notes_prompt_template=_env("VS_NOTES_PROMPT_TEMPLATE", ""),
+        asr_channel=_env("VS_ASR_CHANNEL", "standard"),
     )
 
     if strict:
@@ -292,6 +317,26 @@ def _validate(s: Settings) -> None:
         raise ConfigError(f"VS_AUTO_NAME_MIN_MS 需 >= 0（当前 {s.auto_name_min_ms}）")
     if not (0.0 <= s.min_pct_show < 1.0):
         raise ConfigError(f"VS_MIN_PCT_SHOW 需在 [0,1) 内（当前 {s.min_pct_show}）")
+    if s.notes_chunk_chars < 1000:
+        raise ConfigError(f"VS_NOTES_CHUNK_CHARS 需 >= 1000（当前 {s.notes_chunk_chars}）")
+    if s.llm_calls_keep < 0:
+        raise ConfigError(f"VS_LLM_CALLS_KEEP 需 >= 0（当前 {s.llm_calls_keep}；0 = 全清）")
+    if s.monthly_budget_yuan < 0:
+        raise ConfigError(
+            f"VS_MONTHLY_BUDGET_YUAN 需 >= 0（当前 {s.monthly_budget_yuan}；0 = 不限）"
+        )
+    # T-141：并发上限锁 3 —— 声纹推理也在本地 CPU，再多只会互相拖慢（README 有压测口径）
+    if not (1 <= s.max_concurrent_tasks <= 3):
+        raise ConfigError(
+            f"VS_MAX_CONCURRENT_TASKS 需在 1~3 内（当前 {s.max_concurrent_tasks}）；"
+            "并发过高会把本机 CPU 打满，声纹提取反而更慢"
+        )
+    # T-144：极速通道未接入，明确拒绝而不是静默忽略
+    if s.asr_channel != "standard":
+        raise ConfigError(
+            f"当前只支持 standard 通道（录音文件识别 2.0 标准版），收到 VS_ASR_CHANNEL="
+            f"{s.asr_channel}；极速通道（fast）本期未接入 —— 见《05》D3，接入前请用 standard"
+        )
 
 
 def apply_db_overrides(s: Settings, rows: dict[str, str]) -> Settings:

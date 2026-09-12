@@ -92,11 +92,13 @@ def test_no_extra_server_processes() -> None:
     # 白名单都是「一次性短命令」，不是常驻服务：
     #   ffmpeg/ffprobe 音频切片与探测（ffmpeg.py 用 FFMPEG 常量，窗口内有字面量）；
     #   git 版本信息；
-    #   "open" macOS 唤起 Finder 显示工程目录（优化点5，["open","-R",path]，不等待、不占端口）。
+#   "open" macOS 唤起 Finder 显示工程目录（优化点5，["open","-R",path]，不等待、不占端口）；
+#   "security" macOS 钥匙串读写主密钥（S6 T-161，["security","find-generic-password",...]，
+#     一次性短命令，不驻留、不监听端口；找不到钥匙串时回退 data/.keyfile）。
     # ⚠️ open 必须按「带引号的命令字面量」匹配：裸子串 "open" 会被 open( / folder_open
     # 之类误命中，那会让门禁形同虚设。ffmpeg/ffprobe 维持原裸匹配（其调用点注释含字面量）。
     allowed_substr = {"ffmpeg", "ffprobe"}
-    allowed_literals = {'"open"'}
+    allowed_literals = {'"open"', '"security"'}
     for p in _iter_py():
         text = p.read_text(encoding="utf-8")
         for m in re.finditer(

@@ -542,6 +542,7 @@ async def start_recheck(request: Request, pid: str) -> dict[str, Any]:
 def _speaker_view(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
     return {
         "id": s.id, "name": s.name, "note": s.note, "color": s.color,
+        "role": s.role, "org": s.org,
         "center_version": s.center_version, "total_dur_ms": s.total_dur_ms,
         "sample_count": s.sample_count, "model_version": s.model_version,
         "first_seen_project": s.first_seen_project, "last_seen_project": s.last_seen_project,
@@ -618,6 +619,10 @@ async def patch_speaker(request: Request, sid: str, body: SpeakerPatchBody) -> d
         fields["note"] = body.note
     if body.color is not None:
         fields["color"] = body.color
+    if body.role is not None:
+        fields["role"] = body.role.strip()
+    if body.org is not None:
+        fields["org"] = body.org.strip()
     if fields:
         repo_speakers.update_speaker(sid, **fields)
     return ok(_speaker_view(repo_speakers.get_speaker(sid) or s))

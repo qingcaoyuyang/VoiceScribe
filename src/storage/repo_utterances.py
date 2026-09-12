@@ -475,3 +475,26 @@ def move_group(project_id: str, from_raw: int, to_raw: int, uids: list[str]) -> 
             (int(to_raw), MatchState.NEW.value, project_id, int(from_raw), *uids),
         )
         return cur.rowcount or 0
+
+
+def search_text(q: str, limit: int = 100) -> list[sqlite3.Row]:
+    """跨工程句子检索（T-132）。LIKE 子串命中，按工程新旧 + 句序返回。
+
+    用户输入里的 LIKE 元字符（% _ \）先转义，否则搜一个「%」会把全库句子捞出来。
+    """
+
+    from src.storage import db
+
+    kw = q.strip()
+    if not kw:
+        return []
+    esc = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return db.query(
+        """SELECT u.project_id, p.name AS project_name, u.id, u.seq, u.text,
+                  u.start_ms, u.end_ms, u.speaker_id, u.speaker_raw
+             FROM utterances u JOIN projects p ON p.id = u.project_id
+            WHERE u.text LIKE ? ESCAPE '\\'
+            ORDER BY p.created_at DESC, u.seq
+            LIMIT ?""",
+        (f"%{esc}%", int(limit)),
+    )

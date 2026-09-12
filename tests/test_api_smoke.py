@@ -1057,6 +1057,12 @@ def test_retry_reuses_archive_and_never_repays(client: TestClient, pid: str) -> 
     finally:
         st.orchestrator._execute = orig  # type: ignore[method-assign]
 
+    # 桩替掉了 _execute，这条任务行会一直停在 running。后续用例的启动恢复（S5 T-151）
+    # 会把它当真事续跑 —— 那会重算 match，污染之后用例的既定状态。这里按真跑同口径收尾。
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    repo_projects.finish_task(d["task_id"], TaskStatus.SUCCEEDED)
+
     r = client.post("/api/tasks/nope/retry")
     assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
 
@@ -1081,12 +1087,16 @@ def test_cancel_task_marks_cancelled(client: TestClient, pid: str) -> None:
     assert r.status_code == 404 and _err(r)["error_code"] == "TASK_NOT_FOUND"
 
 
-def test_startup_reconcile_marks_orphan_running_task_failed(client: TestClient, pid: str) -> None:
-    """启动对账：上一进程遗留的 running 任务 → failed(INTERRUPTED)，
-    其 processing 工程 → failed；succeeded 任务不受影响；二次调用归零。
+def test_startup_reconcile_marks_orphan_running_task_interrupted(
+    client: TestClient, pid: str
+) -> None:
+    """启动对账（S5 T-151/TC-171/172）：遗留 running → **interrupted**（不是 failed），
+    工程留在 processing 等续跑；succeeded 不受影响；二次调用归零。
 
     背景：任务只活在进程内队列里，进程异常退出后 tasks 会永远停在 running、
-    工程卡在 processing，前端进度页转圈且重试按钮不出现。
+    工程卡在 processing，前端进度页转圈且重试按钮不出现。用户没做错事、
+    也不是运行的错，所以标「中断」并由 AppState 自动续跑（有归档则零付费）。
+    返回的 rows 就是续跑所需的凭证，调用方直接拿去重新入队。
     """
 
     st = client.app.state.vs
@@ -1101,19 +1111,25 @@ def test_startup_reconcile_marks_orphan_running_task_failed(client: TestClient, 
     repo_projects.finish_task(done.id, TaskStatus.SUCCEEDED)
 
     recon = repo_projects.reconcile_interrupted()
-    assert recon == {"tasks": 1, "projects": 1}
+    assert recon["tasks"] == 1 and recon["projects"] == 1
+    assert [r["id"] for r in recon["rows"]] == [orphan.id], "rows 要带够续跑信息"
+    row = recon["rows"][0]
+    assert row["project_id"] == pid and row["stage"] == 6
+    assert {"kind", "ref_id", "asr_task_id", "tos_key"} <= set(row), "断点续跑靠这几个字段"
 
     db.close_thread_connection()
     db.init_db(st.settings.db_path)
     after = repo_projects.get_task(orphan.id)
-    assert after is not None and after.status == "failed"
+    assert after is not None and after.status == "interrupted"
     assert after.error_code == "INTERRUPTED" and after.finished_at
     untouched = repo_projects.get_task(done.id)
     assert untouched is not None and untouched.status == "succeeded"
     proj = repo_projects.get_project(pid)
-    assert proj is not None and proj.status == "failed"
+    assert proj is not None and proj.status == "processing", "中断不是失败：工程等续跑"
+    assert proj.error is None, "被中断的工程不该挂着一句吓人的错误"
 
-    assert repo_projects.reconcile_interrupted() == {"tasks": 0, "projects": 0}
+    again = repo_projects.reconcile_interrupted()
+    assert again == {"tasks": 0, "projects": 0, "rows": []}
 
     # 还原工程状态（保持进入时的值），供后续用例继续使用
     repo_projects.set_status(pid, restore_status)

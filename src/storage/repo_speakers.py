@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from src.constants import EMBED_DIM
+from src.util.crypto import CryptoError
 from src.util.ids import now_sec
 
 
@@ -29,6 +30,38 @@ def blob_to_emb(blob: bytes | None) -> np.ndarray | None:
         return None
     arr = np.frombuffer(blob, dtype=np.float32).copy()
     return arr
+
+
+# ---------------- S6：声纹向量加密落库（T-161）----------------
+# 只作用于 speakers.center_embedding 与 speaker_samples.embedding；
+# utterances.embedding（工程内中间产物）保持明文，比对全部在内存里做。
+# 4 字节魔数头区分「已加密」与「历史明文」—— 老库不用批量重写也能读，读时自动识别。
+_ENC_MAGIC = b"VSE1"
+_BOX: Any = None
+
+
+def set_secret_box(box: Any) -> None:
+    """由启动流程注入密钥盒（与 API Key 用同一个）。None → 生成为明文（测试/无密钥环境）。"""
+
+    global _BOX
+    _BOX = box
+
+
+def _spk_blob(vec: np.ndarray) -> tuple[bytes, int]:
+    raw = emb_to_blob(vec)
+    if _BOX is None:
+        return raw, 0
+    return _ENC_MAGIC + _BOX.encrypt_bytes(raw), 1
+
+
+def _spk_vec(blob: bytes | None) -> np.ndarray | None:
+    if not blob:
+        return None
+    if bytes(blob[:4]) == _ENC_MAGIC:
+        if _BOX is None:
+            raise CryptoError("声纹库已加密，但主密钥不可用：请检查钥匙串或 data/.keyfile")
+        return np.frombuffer(_BOX.decrypt_bytes(bytes(blob[4:])), dtype=np.float32).copy()
+    return blob_to_emb(blob)
 
 
 @dataclass
@@ -59,7 +92,7 @@ class SpeakerRow:
             name=r["name"],
             note=r["note"] or "",
             color=r["color"],
-            center=blob_to_emb(r["center_embedding"]),  # type: ignore[arg-type]
+            center=_spk_vec(r["center_embedding"]),  # type: ignore[arg-type]
             center_version=int(r["center_version"]),
             total_dur_ms=int(r["total_dur_ms"] or 0),
             sample_count=int(r["sample_count"] or 0),
@@ -98,7 +131,7 @@ class SampleRow:
             speaker_id=r["speaker_id"],
             project_id=r["project_id"],
             utterance_id=r["utterance_id"],
-            embedding=blob_to_emb(r["embedding"]),  # type: ignore[arg-type]
+            embedding=_spk_vec(r["embedding"]),  # type: ignore[arg-type]
             duration_ms=int(r["duration_ms"]),
             quality=r["quality"],
             snr=r["snr"],
@@ -137,6 +170,7 @@ def create_speaker(
     if vec.shape[0] != EMBED_DIM:
         raise ValueError(f"center 维度应为 {EMBED_DIM}，实为 {vec.shape[0]}")
     ts = now_sec()
+    center_blob, enc_ver = _spk_blob(vec)
     db.execute(
         f"""INSERT INTO speakers({_SPK_COLS})
             VALUES({','.join('?' * len(_SPK_COLS.split(',')))})""",
@@ -145,7 +179,7 @@ def create_speaker(
             name,
             note,
             color,
-            emb_to_blob(vec),
+            center_blob,
             1,
             int(total_dur_ms),
             int(sample_count),
@@ -155,7 +189,7 @@ def create_speaker(
             "local",
             role,
             org,
-            0,          # enc_version：0=明文（S6 加密落库后置 1）
+            enc_ver,    # 0=明文（无密钥环境）1=AES-GCM（S6）
             0,
             ts,
             ts,
@@ -223,7 +257,9 @@ def update_speaker(sid: str, **fields: Any) -> None:
         return
     fields = dict(fields)
     if "center" in fields:
-        fields["center_embedding"] = emb_to_blob(fields.pop("center"))
+        blob, enc_ver = _spk_blob(np.asarray(fields.pop("center"), dtype=np.float32).reshape(-1))
+        fields["center_embedding"] = blob
+        fields["enc_version"] = enc_ver
     if "archived" in fields:
         fields["archived"] = int(bool(fields["archived"]))
     fields["updated_at"] = now_sec()
@@ -302,6 +338,7 @@ def add_sample(
 ) -> None:
     from src.storage import db
 
+    emb_blob, _ = _spk_blob(np.asarray(embedding, dtype=np.float32).reshape(-1))
     db.execute(
         """INSERT INTO speaker_samples(id,speaker_id,project_id,utterance_id,embedding,
                duration_ms,quality,snr,source,scene,revoked,created_at)
@@ -311,7 +348,7 @@ def add_sample(
             speaker_id,
             project_id,
             utterance_id,
-            emb_to_blob(np.asarray(embedding, dtype=np.float32).reshape(-1)),
+            emb_blob,
             int(duration_ms),
             quality,
             snr,

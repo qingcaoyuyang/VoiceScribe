@@ -506,6 +506,100 @@ async def export_transcript_pdf(request: Request, pid: str) -> Response:
                      "application/pdf")
 
 
+def _stamp(ms: int | None, sep: str) -> str:
+    """毫秒 → 字幕时间戳 hh:mm:ss<sep>mmm（srt 用逗号，vtt 用点）。"""
+
+    total = max(0, int(ms or 0))
+    h, rem = divmod(total // 1000, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{total % 1000:03d}"
+
+
+def _subtitle_rows(pid: str) -> tuple[str, list[Any]]:
+    """字幕导出要 start_ms/end_ms 与说话人，_transcript_lines 只回字符串行，故单独取行。"""
+
+    proj = repo_projects.get_project(pid)
+    if proj is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    rows = repo_utterances.all_by_project(pid)
+    if not rows:
+        raise InvalidRequest("该工程还没有逐字稿，无法导出")
+    return proj.name, rows
+
+
+def _speaker_of(u: Any, names: dict[str, str]) -> str:
+    return names.get(u.speaker_id or "") or f"说话人{u.speaker_raw}"
+
+
+@router.get("/api/projects/{pid}/export/transcript.srt")
+async def export_transcript_srt(request: Request, pid: str) -> Response:
+    name, rows = _subtitle_rows(pid)
+    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    blocks = [
+        f"{i}\n{_stamp(u.start_ms, ',')} --> {_stamp(u.end_ms, ',')}\n"
+        f"{_speaker_of(u, names)}: {u.text}\n"
+        for i, u in enumerate(rows, 1)
+    ]
+    log.info("导出逐字稿 srt project=%s 行=%d", pid, len(rows))
+    return _download("\n".join(blocks).encode("utf-8"),
+                     f"{_safe_filename(name, pid)}.srt", "application/x-subrip; charset=utf-8")
+
+
+@router.get("/api/projects/{pid}/export/transcript.vtt")
+async def export_transcript_vtt(request: Request, pid: str) -> Response:
+    name, rows = _subtitle_rows(pid)
+    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    blocks = [
+        f"{_stamp(u.start_ms, '.')} --> {_stamp(u.end_ms, '.')}\n"
+        f"{_speaker_of(u, names)}: {u.text}\n"
+        for u in rows
+    ]
+    body = "WEBVTT\n\n" + "\n".join(blocks)
+    log.info("导出逐字稿 vtt project=%s 行=%d", pid, len(rows))
+    return _download(body.encode("utf-8"),
+                     f"{_safe_filename(name, pid)}.vtt", "text/vtt; charset=utf-8")
+
+
+@router.get("/api/projects/{pid}/export/transcript.docx")
+async def export_transcript_docx(request: Request, pid: str) -> Response:
+    from src.util.docxwriter import make_docx
+
+    name, lines = _transcript_lines(pid)
+    blocks = [("title", name), ("meta", f"共 {len(lines)} 句")]
+    blocks += [("p", line) for line in lines]
+    log.info("导出逐字稿 docx project=%s 行=%d", pid, len(lines))
+    return _download(
+        make_docx(blocks), f"{_safe_filename(name, pid)}.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+# ---------------- 跨工程检索（T-132）----------------
+
+def _speaker_label(sid: str | None, raw: int, names: dict[str, str]) -> str:
+    return names.get(sid or "") or f"说话人{raw}"
+
+
+@router.get("/api/search")
+async def search_all(request: Request, q: str = "", limit: int = 100) -> dict[str, Any]:
+    """跨工程逐字稿检索（T-132）。空词/无命中都返回空列表，不报错（TC-152）。"""
+
+    rows = repo_utterances.search_text(q, limit=max(1, min(limit, 300)))
+    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    groups: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        g = groups.setdefault(str(r["project_id"]), {
+            "project_id": r["project_id"], "project_name": r["project_name"], "hits": [],
+        })
+        g["hits"].append({
+            "id": r["id"], "seq": r["seq"], "text": r["text"],
+            "start_ms": r["start_ms"], "end_ms": r["end_ms"],
+            "speaker": _speaker_label(r["speaker_id"], int(r["speaker_raw"] or 0), names),
+        })
+    items = list(groups.values())
+    return ok({"query": q, "items": items, "total": len(rows), "projects": len(items)})
+
+
 # ---------------- 重新认名（优化点3：只重跑比对，不动转写/提取/用户校准）----------------
 
 @router.post("/api/projects/{pid}/rematch")

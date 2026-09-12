@@ -109,6 +109,8 @@ class TaskStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    # T-151：进程中断（不是失败）—— 启动时会自动重新入队续跑
+    INTERRUPTED = "interrupted"
 
 
 class ErrorCode(StrEnum):
@@ -132,6 +134,12 @@ class ErrorCode(StrEnum):
     SPEAKER_NOT_FOUND = "SPEAKER_NOT_FOUND"
     DUPLICATE_SPEAKER_NAME = "DUPLICATE_SPEAKER_NAME"
     INVALID_REQUEST = "INVALID_REQUEST"
+    LLM_ERROR = "LLM_ERROR"
+    LLM_TIMEOUT = "LLM_TIMEOUT"
+    LLM_BAD_JSON = "LLM_BAD_JSON"
+    NOTES_FAILED = "NOTES_FAILED"
+    PROVIDER_NOT_FOUND = "PROVIDER_NOT_FOUND"
+    CONSENT_REQUIRED = "CONSENT_REQUIRED"
     INTERNAL = "INTERNAL"
 
 

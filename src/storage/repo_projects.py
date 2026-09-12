@@ -304,25 +304,31 @@ def finish_task(
     )
 
 
-def reconcile_interrupted() -> dict[str, int]:
-    """启动对账：把上一进程遗留的 running 任务标为失败（INTERRUPTED，可重试）。
+def reconcile_interrupted() -> dict[str, Any]:
+    """启动对账：把上一进程遗留的 running 任务标为「中断」（T-151，可自动续跑）。
 
     背景：任务只活在进程内队列里，进程异常退出（kill / 断电 / 收尾写丢失这类
     极端边角）后，tasks 会永远停在 running、工程卡在 processing，前端进度页
-    一直转圈且重试按钮不出现。启动时统一标失败，引导用户点「重试」
-    （已有云端归档时重试从④起，零付费）。只动 running 任务与其 processing
-    工程，不碰任何其它状态。
+    一直转圈且重试按钮不出现。启动时统一标 interrupted（**不是 failed**：
+    用户没做错任何事，也不是运行的错），由 AppState.start() 自动重新入队续跑
+    （已有云端归档时从④起，零付费）。只动 running 任务与其 processing 工程。
+
+    返回 {"tasks","projects","rows"}：rows 含续跑所需的 project/stage/kind/ref_id 与
+    计费凭证，调用方直接拿它重新入队。
     """
 
     from src.storage import db
 
-    rows = db.query("SELECT id, project_id, stage FROM tasks WHERE status='running'")
+    rows = db.query(
+        """SELECT id, project_id, stage, kind, ref_id, asr_task_id, tos_key
+             FROM tasks WHERE status='running'"""
+    )
     for row in rows:
         finish_task(
             str(row["id"]),
-            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
             error_code="INTERRUPTED",
-            error="服务重启导致任务中断，可从断点重试（已有云端归档则不重复计费）",
+            error="服务重启导致任务中断，已自动从断点续跑（已有云端归档则不重复计费）",
         )
     pids = {str(row["project_id"]) for row in rows}
     for pid in pids:
@@ -330,11 +336,11 @@ def reconcile_interrupted() -> dict[str, int]:
         if proj is not None and proj.status == "processing":
             set_status(
                 pid,
-                "failed",
-                error="服务重启导致任务中断，可从断点重试",
+                "processing",
+                error=None,
                 last_stage=max(0, int(proj.last_stage or 0)),
             )
-    return {"tasks": len(rows), "projects": len(pids)}
+    return {"tasks": len(rows), "projects": len(pids), "rows": [dict(r) for r in rows]}
 
 
 # ---------------- asr_calls（付费审计）----------------

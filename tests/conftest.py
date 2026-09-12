@@ -47,6 +47,23 @@ def test_settings(tmp_path: Path) -> Any:
     return _settings_for(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def _no_keychain(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """测试一律不走 macOS 钥匙串：主密钥落到临时目录的 .keyfile。
+
+    不这么做的话，一次 `pytest` 就会在开发机的真实钥匙串里建一条
+    VoiceScribe/master-key（还可能弹权限框）—— 测试不该改用户环境。
+    产品的密钥来源优先级不变，只是把「本机是 macOS」这个探测结果在测试期改写。
+    """
+
+    from src.util import crypto
+
+    monkeypatch.setattr(crypto, "_keychain_available", lambda: False)
+    crypto.reset_cache()
+    yield
+    crypto.reset_cache()
+
+
 @pytest.fixture
 def tmp_db(tmp_path: Path) -> Iterator[Path]:
     """干净的临时数据库；用完关闭线程连接（db 模块是全局路径）。"""

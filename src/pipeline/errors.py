@@ -192,6 +192,51 @@ class DuplicateSpeakerName(VoiceScribeError):
         super().__init__(f"已有「{name}」，是否改用合并？（同名活跃档案唯一）")
 
 
+# ---------------- S3 大模型（《05》§4.3）----------------
+
+
+class ProviderNotFound(VoiceScribeError):
+    error_code = ErrorCode.PROVIDER_NOT_FOUND
+    retryable = False
+    status_code = 404
+
+
+class LlmError(VoiceScribeError):
+    """Provider 返回非 2xx 或响应不合契约 → 把 Provider 原始返回带回给用户。"""
+
+    error_code = ErrorCode.LLM_ERROR
+    retryable = True
+    status_code = 502
+
+
+class LlmTimeout(VoiceScribeError):
+    error_code = ErrorCode.LLM_TIMEOUT
+    retryable = True
+    status_code = 504
+
+
+class LlmBadJson(VoiceScribeError):
+    """模型没有吐出可解析的 JSON（已自动带错重试过 1 次）。"""
+
+    error_code = ErrorCode.LLM_BAD_JSON
+    retryable = True
+    status_code = 502
+
+
+class NotesFailed(VoiceScribeError):
+    error_code = ErrorCode.NOTES_FAILED
+    retryable = True
+    status_code = 502
+
+
+class ConsentRequired(VoiceScribeError):
+    """S6：建档/录样本前必须勾选知情同意。"""
+
+    error_code = ErrorCode.CONSENT_REQUIRED
+    retryable = False
+    status_code = 400
+
+
 # 官方状态码释义（《00》附录实测 + 官方文档快照）
 ASR_STATUS_EXPLAIN: dict[str, str] = {
     "20000000": "成功",
