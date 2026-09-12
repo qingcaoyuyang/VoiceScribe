@@ -51,6 +51,8 @@ function decorate(u, speakerIndex) {
   const top = Array.isArray(u.candidates) && u.candidates.length ? u.candidates[0] : null;
   const flags = [];
   if (u.corrected) flags.push({ text: "已改判", cls: "manual" });
+  // S2 复核（T-111）：这句的声纹更像另一个编号 → 在逐字稿里就能看见，点开关联面板可一键改派
+  if (u.recheck_flag) flags.push({ text: "疑似说话人" + u.recheck_flag, cls: "candidate" });
   if (!u.enrollable && u.match_state === "short_follow") flags.push({ text: "短片段·继承上一句", cls: "short_follow" });
   else if (!u.enrollable) flags.push({ text: "不可建库", cls: "" });
   if (u.quality !== null && u.quality !== undefined && Number(u.quality) < 0.35) {
@@ -97,6 +99,7 @@ async function loadAll({ keepScroll = false } = {}) {
   renderRows();
   renderSpeakerPanel();
   renderInfo();
+  renderSeparation();
   renderRegions();
   if (keepScroll && S.list) byId("scroller").scrollTop = prev;
 }
@@ -461,6 +464,216 @@ async function doHint(hid, action) {
       await reload();
     }
     toast(action === "merge" ? "已合并两个说话人编号" : "已忽略", "ok");
+  } catch (err) { toastError(err); }
+}
+
++
+// ---------------- 分离质检（S2：T-111 错分 / T-112 拆 / T-117 并 / T-118 矩阵）----------------
+
+/** Top-1 相对可能性（0~100）；没有候选 → 0。 */
+function topPct(c) {
+  const cands = Array.isArray(c.candidates) ? c.candidates : [];
+  return cands.length ? (Number(cands[0].pct) || 0) * 100 : 0;
+}
+
+/** 待听判的组：没认名，且有候选（Top-1 <60%）或干脆没有候选 —— 按可能性从高到低排。 */
+function pendingCards() {
+  const cards = (S.spkCards && S.spkCards.cards) || [];
+  return cards
+    .filter((c) => !c.speaker_id && (c.match_state === "candidate" || c.match_state === "new"))
+    .sort((a, b) => topPct(b) - topPct(a));
+}
+
+/** 逐个听判：开当前最可疑的一组，保存后自动跳到下一组（用户自己决定听几组）。 */
+function openNextPendingCard() {
+  const q = pendingCards();
+  if (!q.length) { toast("没有待听判的说话人了", "ok"); return; }
+  const card = q[0];
+  openSpeakerDialog({
+    pid: PID, card, speakerIndex: libSpeakers(),
+    run: (body) => S.undo.capture("整组重认", groupUids(card.speaker_raw), MATCH_FIELDS,
+      () => VS.resolveSpeaker(PID, card.speaker_raw, body)),
+    onSaved: async () => {
+      await reload();
+      const left = pendingCards().length;
+      if (!left) { toast("待听判的组都处理完了", "ok"); return; }
+      toast("还剩 " + left + " 组待听判", "info");
+      openNextPendingCard();
+    },
+  });
+}
+
+/** 等一个纯本地作业跑到终态（复核是秒级任务，用轮询比 SSE 简单）。 */
+async function waitTask(tid, tries = 75) {
+  for (let i = 0; i < tries; i += 1) {
+    const snap = await VS.progress(PID).catch(() => null);
+    const t = snap && snap.task;
+    if (t && t.id === tid && ["done", "failed", "cancelled"].includes(t.status)) return snap;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return null;
+}
+
+/** 面板：组间相似度矩阵 + 拆分建议 + 错分清单 + 听判入口。全部只提示，动手要用户点。 */
+async function renderSeparation() {
+  const host = byId("separation");
+  if (!host) return;
+  const allUids = ((S.transcript && S.transcript.utterances) || []).map((u) => u.id);
+
+  const btnRecheck = el("button", { class: "btn xs ghost", text: "复核错分", title: "逐句比对各组中心，标出「这句更像说话人N」（纯本地，不花钱）" });
+  const btnListen = el("button", { class: "btn xs", text: "逐个听判" });
+  const head = el("div", { class: "row" }, [
+    el("h2", { style: { margin: "0" }, text: "分离质检" }),
+    el("span", { class: "spacer", style: { flex: "1" } }),
+    btnRecheck,
+  ]);
+
+  const flagged = ((S.transcript && S.transcript.utterances) || []).filter((u) => u.recheck_flag);
+  const q = pendingCards();
+  const nodes = [head];
+
+  // ① 听判入口：百分比低于 60% 就不替用户拍板（优化点4）
+  nodes.push(el("div", { class: "row", style: { marginTop: "8px" } }, [
+    el("span", { class: "small muted", text: q.length
+      ? "待听判 " + q.length + " 组（Top-1 相对可能性 <60%，或还没有匹配候选）—— 建议边听边定"
+      : "所有说话人都有明确结论了" }),
+    q.length ? btnListen : null,
+  ]));
+
+  // ② 矩阵
+  let rep = null;
+  try { rep = await VS.separationReport(PID); } catch { rep = null; }
+  if (!rep) {
+    nodes.push(el("div", { class: "small muted", style: { marginTop: "8px" }, text: "分离质检数据暂不可用。" }));
+    host.replaceChildren(...nodes);
+    return;
+  }
+  const raws = rep.raws || [];
+  const gmap = new Map((rep.groups || []).map((g) => [g.speaker_raw, g]));
+  const label = (raw) => {
+    const g = gmap.get(raw);
+    return (g && g.speaker_name) || "说话人 " + raw;
+  };
+  let maxCos = 0;
+  for (let i = 0; i < raws.length; i += 1) {
+    for (let j = i + 1; j < raws.length; j += 1) maxCos = Math.max(maxCos, rep.matrix[i][j]);
+  }
+  nodes.push(el("div", { class: "small muted", style: { marginTop: "10px" },
+    text: raws.length + " 个中心 · 组间最高相似度 " + maxCos.toFixed(3)
+      + "（≥ " + rep.merge_hint_cos + " 提示可能同一人被拆开）" }));
+  if (raws.length >= 2 && raws.length <= 12) {
+    const t = el("table", { class: "mono", style: { borderCollapse: "collapse", marginTop: "8px", fontSize: "11px" } });
+    const hr = el("tr", {});
+    hr.appendChild(el("th", {}));
+    for (const r of raws) {
+      hr.appendChild(el("th", { style: { padding: "2px 6px", color: rawColor(r) }, text: "S" + r }));
+    }
+    t.appendChild(hr);
+    raws.forEach((a, i) => {
+      const tr = el("tr", {});
+      tr.appendChild(el("th", { style: { padding: "2px 6px", textAlign: "right", fontWeight: "400" },
+        text: label(a) }));
+      raws.forEach((b, j) => {
+        const v = Number(rep.matrix[i][j]) || 0;
+        const hot = i !== j && v >= rep.merge_hint_cos;
+        tr.appendChild(el("td", {
+          style: { padding: "2px 6px", textAlign: "right",
+                   color: hot ? "#f5c14e" : (i === j ? "#4b5563" : "inherit") },
+          text: v.toFixed(2),
+        }));
+      });
+      t.appendChild(tr);
+    });
+    nodes.push(t);
+  }
+
+  // ③ 拆分建议（T-112）
+  for (const s of rep.splits || []) {
+    const btn = el("button", { class: "btn xs", text: "按建议拆分" });
+    btn.addEventListener("click", () => askSplit(s, allUids));
+    nodes.push(el("div", { class: "card tight", style: { marginTop: "10px" } }, [
+      el("div", { class: "small", text: "「" + label(s.speaker_raw) + "」可能是两个人：两侧中心余弦 "
+        + Number(s.cos).toFixed(3) + "（阈值 " + rep.split_cos + "）· "
+        + Math.round(s.m1_sec) + "s vs " + Math.round(s.m2_sec) + "s" }),
+      el("div", { class: "row", style: { marginTop: "6px" } }, [btn]),
+    ]));
+  }
+
+  // ④ 错分清单（T-111）：复核作业标出来的句子，一键改派
+  if (flagged.length) {
+    nodes.push(el("div", { class: "divider" }));
+    nodes.push(el("div", { class: "small muted", text: "疑似错分 " + flagged.length + " 句（按证据强度排序，最多显示 20 句）" }));
+    for (const u of flagged.slice(0, 20)) {
+      const target = Number(u.recheck_flag);
+      const btn = el("button", { class: "btn xs", text: "改派给 " + label(target) });
+      btn.addEventListener("click", () => reassignToRaw(u, target));
+      nodes.push(el("div", { class: "listen-row", style: { marginTop: "4px" } }, [
+        el("span", { class: "mono small muted", text: fmtClock(u.start_ms) }),
+        el("div", { class: "grow" }, [el("div", { class: "txt", text: u.text || "（无文本）" })]),
+        el("span", { class: "small muted", text: "说话人" + u.speaker_raw + "→" + target
+          + (u.recheck_delta ? " Δ" + Number(u.recheck_delta).toFixed(2) : "") }),
+        btn,
+      ]));
+    }
+  }
+
+  host.replaceChildren(...nodes);
+
+  btnListen.addEventListener("click", () => openNextPendingCard());
+  btnRecheck.addEventListener("click", async () => {
+    btnRecheck.disabled = true;
+    btnRecheck.textContent = "复核中…";
+    try {
+      const r = await VS.recheck(PID);
+      const snap = await waitTask(r.task_id);
+      const st = snap && snap.task ? snap.task.status : null;
+      if (st !== "done") {
+        toast("复核没有跑完（" + (st || "超时") + "），可在进度面板重试", "error");
+        return;
+      }
+      await reload();
+      const n = ((S.transcript && S.transcript.utterances) || []).filter((u) => u.recheck_flag).length;
+      toast(n ? "复核完成：疑似错分 " + n + " 句，已在下方列出" : "复核完成：没发现明显错分", "ok", 6000);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnRecheck.disabled = false;
+      btnRecheck.textContent = "复核错分";
+    }
+  });
+}
+
+/** 拆分确认（拆错要把两组手工合回来，代价不对称 → 必须先给证据再让用户点）。 */
+function askSplit(s, allUids) {
+  const btnSplit = el("button", { class: "btn primary", text: "确认拆分" });
+  const body = el("div", {}, [
+    el("p", { text: "这一组的声纹看起来像两个人：两侧中心余弦 " + Number(s.cos).toFixed(3)
+      + "（低于阈值 " + s.cos + " 才算分开）。" }),
+    el("p", { class: "small muted", text: "拆开后：一侧留在原编号，另一侧另起一个新编号 "
+      + "（" + s.uids_b.length + " 句 → 新组），随后自动重跑认名。拆错可用 Cmd+Z 撤销。" }),
+  ]);
+  const d = dialog("建议拆分", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSplit],
+  });
+  btnSplit.addEventListener("click", async () => {
+    btnSplit.disabled = true;
+    try {
+      const r = await S.undo.capture("拆分说话人", allUids, ["speaker_raw", ...MATCH_FIELDS],
+        () => VS.groupSplit(PID, s.speaker_raw, s.uids_b));
+      toast("已拆成两个编号（" + r.moved + " 句另起）", "ok");
+      d.close();
+    } catch (err) {
+      toastError(err);
+    } finally { btnSplit.disabled = false; }
+  });
+}
+
+/** 复核改派（T-111）：把这一句并进目标组，采纳那一组已有的认名结论。 */
+async function reassignToRaw(u, target) {
+  try {
+    await S.undo.capture("复核改派", [u.id], ["speaker_raw", ...MATCH_FIELDS],
+      () => VS.patchUtterance(PID, u.id, { speaker_raw: target }));
+    toast("已改派给说话人 " + target, "ok");
   } catch (err) { toastError(err); }
 }
 

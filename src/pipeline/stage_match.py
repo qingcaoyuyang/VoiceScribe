@@ -29,7 +29,7 @@ from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb
 from src.util.ids import new_id
 from src.voice import matcher
-from src.voice.centroid import incremental_update, weighted_centroid
+from src.voice.centroid import group_centroid, incremental_update
 from src.voice.merge_hint import detect_over_separation
 
 if TYPE_CHECKING:
@@ -85,7 +85,10 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
             repo_utterances.bulk_update_match(
                 ctx.project_id,
                 raw,
-                speaker_id=res.speaker_id,
+                # T-113：只有「本组已自动认名」时短句才继承人名。待确认/新人的组
+                # 只继承「无归属」——短句不该展示一个还没被确认的名字（用户实测
+                # 「说了一个『好的』就被安上别人的名字」）。
+                speaker_id=res.speaker_id if res.state == MatchState.AUTO else None,
                 match_state=MatchState.SHORT_FOLLOW,
                 confidence=res.confidence,
                 candidates=cand,
@@ -147,12 +150,13 @@ def _auto_enroll(ctx: TaskContext, speaker_id: str, group: list[Any]) -> None:
             utterance_id=row.id,
             quality=row.quality,
             source=SampleSource.AUTO_ENROLL.value,
+            scene=ctx.scene,
         )
 
     sp = repo_speakers.get_speaker(speaker_id)
     if sp is None:
         return
-    group_center = _group_centroid(usable)
+    group_center = group_centroid(usable)
     if group_center is None:
         return
     new_center = incremental_update(sp.center, group_center, ctx.settings.emb_update_w)
@@ -160,26 +164,6 @@ def _auto_enroll(ctx: TaskContext, speaker_id: str, group: list[Any]) -> None:
         speaker_id, center=new_center, version=sp.center_version + 1
     )
     repo_speakers.touch_seen(speaker_id, ctx.project_id)
-
-
-def _group_centroid(rows: list[Any]) -> np.ndarray | None:
-    """该 speaker_raw 组的时长×质量加权中心（与 matcher.match_project 同口径）。"""
-
-    embs: list[np.ndarray] = []
-    durs: list[float] = []
-    quals: list[float] = []
-    for r in rows:
-        vec = blob_to_emb(r.embedding)
-        if vec is None:
-            continue
-        embs.append(vec)
-        durs.append(max(1.0, float(r.seg_dur_ms or (r.end_ms - r.start_ms))))
-        quals.append(float(r.quality) if r.quality else 1.0)
-    if not embs:
-        return None
-    return weighted_centroid(
-        np.stack(embs), np.array(durs, dtype=np.float32), np.array(quals, dtype=np.float32)
-    )
 
 
 def _detect_merge_hints(ctx: TaskContext, by_raw: dict[int, list[Any]]) -> list[Any]:
@@ -191,7 +175,7 @@ def _detect_merge_hints(ctx: TaskContext, by_raw: dict[int, list[Any]]) -> list[
 
     centroids: dict[int, np.ndarray] = {}
     for raw, group in by_raw.items():
-        c = _group_centroid([r for r in group if bool(r.enrollable)])
+        c = group_centroid(group)
         if c is not None:
             centroids[int(raw)] = c
     repo_projects.clear_merge_hints(ctx.project_id)

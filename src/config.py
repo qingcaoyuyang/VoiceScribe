@@ -46,6 +46,11 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "karaoke_enabled",
     "keep_minimal_slices",
     "disk_warn_gb",
+    "recheck_margin",
+    "split_cos",
+    "split_min_sec",
+    "auto_name_min_ms",
+    "min_pct_show",
 )
 
 
@@ -102,6 +107,13 @@ class Settings:
     keep_minimal_slices: bool = False
     disk_warn_gb: float = 20.0           # 全局占用超过此值 → 设置页/工程页顶部告警
 
+    # S2 声纹精度与库健康（《05》§3）
+    recheck_margin: float = 0.10         # 逐句「他组中心 - 本组中心」≥ 此值 → 疑似错分
+    split_cos: float = 0.45              # 组内二聚类后，两子中心余弦 < 此值 → 疑似两人
+    split_min_sec: float = 60.0          # 拆分建议的第二道闸：两侧各自总时长下限
+    auto_name_min_ms: int = 1500         # 组内可建库总时长低于此值 → 不自动认名（T-113）
+    min_pct_show: float = 0.30           # 相对概率低于此值不展示人名，只显示「说话人N」(T-114)
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "voicescribe.db"
@@ -146,6 +158,11 @@ class Settings:
             "model_exists": self.model_path.exists(),
             "keep_minimal_slices": self.keep_minimal_slices,
             "disk_warn_gb": self.disk_warn_gb,
+            "recheck_margin": self.recheck_margin,
+            "split_cos": self.split_cos,
+            "split_min_sec": self.split_min_sec,
+            "auto_name_min_ms": self.auto_name_min_ms,
+            "min_pct_show": self.min_pct_show,
         }
 
 
@@ -221,6 +238,11 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         karaoke_enabled=_as_bool(_env("VS_KARAOKE", "true"), True),
         keep_minimal_slices=_as_bool(_env("VS_KEEP_MINIMAL_SLICES", "false"), False),
         disk_warn_gb=_as_float(_env("VS_DISK_WARN_GB", "20"), 20.0),
+        recheck_margin=_as_float(_env("VS_RECHECK_MARGIN", "0.10"), 0.10),
+        split_cos=_as_float(_env("VS_SPLIT_COS", "0.45"), 0.45),
+        split_min_sec=_as_float(_env("VS_SPLIT_MIN_SEC", "60"), 60.0),
+        auto_name_min_ms=_as_int(_env("VS_AUTO_NAME_MIN_MS", "1500"), 1500),
+        min_pct_show=_as_float(_env("VS_MIN_PCT_SHOW", "0.30"), 0.30),
     )
 
     if strict:
@@ -260,6 +282,16 @@ def _validate(s: Settings) -> None:
         raise ConfigError(f"VS_PORT 非法（当前 {s.port}）")
     if s.disk_warn_gb < 0:
         raise ConfigError(f"VS_DISK_WARN_GB 需 >= 0（当前 {s.disk_warn_gb}；0 = 不告警）")
+    if s.recheck_margin <= 0:
+        raise ConfigError(f"VS_RECHECK_MARGIN 需 > 0（当前 {s.recheck_margin}）")
+    if not (0.0 < s.split_cos < 1.0):
+        raise ConfigError(f"VS_SPLIT_COS 需在 (0,1) 内（当前 {s.split_cos}）")
+    if s.split_min_sec <= 0:
+        raise ConfigError(f"VS_SPLIT_MIN_SEC 需 > 0（当前 {s.split_min_sec}）")
+    if s.auto_name_min_ms < 0:
+        raise ConfigError(f"VS_AUTO_NAME_MIN_MS 需 >= 0（当前 {s.auto_name_min_ms}）")
+    if not (0.0 <= s.min_pct_show < 1.0):
+        raise ConfigError(f"VS_MIN_PCT_SHOW 需在 [0,1) 内（当前 {s.min_pct_show}）")
 
 
 def apply_db_overrides(s: Settings, rows: dict[str, str]) -> Settings:
@@ -285,5 +317,27 @@ def apply_db_overrides(s: Settings, rows: dict[str, str]) -> Settings:
     if not changes:
         return s
     merged = replace(s, **changes)
+    _validate(merged)
+    return merged
+
+
+# 场景预设（《05》§3 T-115）：工程建好时标场景，跑流水线时按场景覆盖三档阈值。
+# 只覆盖与「认名松紧」有关的三个键，其余（topk/softmax_t/emb_update_w）不分场景。
+# 依据：会议是远场多人、句短噪声大，误认代价最高 → 最保守（相对概率要 65% 才自动认）；
+# 培训是主讲人声音稳定、可建库片段多，样本充分 → 可稍积极；日常取默认值（= 不标场景）。
+SCENE_PRESETS: Final[dict[str, dict[str, Any]]] = {
+    "meeting": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.65},
+    "training": {"threshold_high": 0.78, "threshold_low": 0.60, "auto_confirm_pct": 0.55},
+    "daily": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.60},
+}
+
+
+def apply_scene(s: Settings, scene: str) -> Settings:
+    """按工程场景覆盖三档阈值。空场景/未知场景 → 原样返回（向后兼容，TC-124）。"""
+
+    preset = SCENE_PRESETS.get((scene or "").strip())
+    if not preset:
+        return s
+    merged = replace(s, **preset)
     _validate(merged)
     return merged

@@ -105,6 +105,7 @@ def match_one(
     threshold_low <= best < high，或 best >= high 但相对概率不足
                                     → CANDIDATE （Top-K + 相对概率，交用户听判）
     best <  threshold_low         → NEW         （宁可显示「说话人N」，不乱安人名）
+    全部候选 pct < min_pct_show    → NEW 且不带候选（T-114 展示下限）
     """
 
     _check_versions(speakers, s)
@@ -133,32 +134,40 @@ def match_one(
         for i, p in zip(top_idx, pcts, strict=False)
     ]
 
+    # T-114 展示下限：相对概率 < min_pct_show 的候选一律不露人名。
+    # 用户实测吐槽「还有 1%、0% 都认一个」——那是因为旧口径只在库内做 softmax，
+    # 库越大 Top-1 越被稀释。宁可显示「说话人N」让用户指认，也不给一个误导性人名。
+    visible = [c for c in cands if c.pct >= s.min_pct_show]
+    if not visible:
+        return MatchResult(state=MatchState.NEW, speaker_id=None,
+                           confidence=round(best, 4), candidates=[])
+
     if best >= s.threshold_high:
         # 相似度达标但相对概率不足（库里有多个相近的人）→ 降级待确认，
         # 交给用户试听决定（2026-09 优化点4：「低于 60% 都应该让用户确认」）。
-        if cands[0].pct >= s.auto_confirm_pct:
+        if visible[0].pct >= s.auto_confirm_pct:
             return MatchResult(
                 state=MatchState.AUTO,
-                speaker_id=cands[0].speaker_id,
+                speaker_id=visible[0].speaker_id,
                 confidence=round(best, 4),
-                candidates=cands[:1],
+                candidates=visible[:1],
             )
         return MatchResult(
             state=MatchState.CANDIDATE,
-            speaker_id=cands[0].speaker_id,
+            speaker_id=visible[0].speaker_id,
             confidence=round(best, 4),
-            candidates=cands,
+            candidates=visible,
         )
     if best >= s.threshold_low:
         return MatchResult(
             state=MatchState.CANDIDATE,
-            speaker_id=cands[0].speaker_id,
+            speaker_id=visible[0].speaker_id,
             confidence=round(best, 4),
-            candidates=cands,
+            candidates=visible,
         )
     # NEW：仍带 Top-K 供 UI 参考（分数低于 low，不自动关联）
     return MatchResult(state=MatchState.NEW, speaker_id=None, confidence=round(best, 4),
-                       candidates=cands)
+                       candidates=visible)
 
 
 def match_project(
@@ -204,5 +213,11 @@ def match_project(
         query = weighted_centroid(
             np.stack(embs), np.array(durs, dtype=np.float32), np.array(quals, dtype=np.float32)
         )
-        out[raw] = match_one(query, centers, speakers, s)
+        res = match_one(query, centers, speakers, s)
+        # T-113 短句治理：整组可建库总时长不足 auto_name_min_ms 的，不自动认名。
+        # 典型受害场景：某人只说了「是」「好的」，云端把它切成独立 speaker 编号，
+        # 该组嵌入噪声大却偶尔撞上库里某人 → 整组被安上别人的名字。降级为待确认。
+        if res.state == MatchState.AUTO and sum(durs) < s.auto_name_min_ms:
+            res.state = MatchState.CANDIDATE
+        out[raw] = res
     return out

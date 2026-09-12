@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from src.api.schemas import (
+    GroupMergeBody,
+    GroupSplitBody,
     MergeHintResolveBody,
     ResolveBody,
     SpeakerMergeBody,
@@ -21,7 +22,7 @@ from src.api.schemas import (
     ok,
     vs,
 )
-from src.constants import MatchState, SampleSource, palette_color
+from src.constants import MatchState, SampleSource, TaskKind, palette_color
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
     DuplicateSpeakerName,
@@ -35,7 +36,10 @@ from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb
 from src.util import ffmpeg
 from src.util.ids import new_id
-from src.voice.centroid import cos, incremental_update, rebuild_centroid, weighted_centroid
+from src.voice import matcher
+from src.voice import split as split_mod
+from src.voice.centroid import cos, group_centroid, incremental_update, rebuild_centroid
+from src.voice.merge_hint import detect_over_separation
 
 log = get_logger(__name__)
 
@@ -44,32 +48,14 @@ router = APIRouter(tags=["speakers"])
 
 # ---------------- 内部工具 ----------------
 
-def _group_centroid(rows: list[repo_utterances.UttRow]) -> np.ndarray | None:
-    """某 speaker_raw 组「时长×质量」加权中心（与 stage_match 同口径）。"""
-
-    embs: list[np.ndarray] = []
-    durs: list[float] = []
-    quals: list[float] = []
-    for r in rows:
-        if not bool(r.enrollable) or not r.embedding:
-            continue
-        vec = blob_to_emb(r.embedding)
-        if vec is None:
-            continue
-        embs.append(vec)
-        durs.append(max(1.0, float(r.seg_dur_ms or (r.end_ms - r.start_ms))))
-        quals.append(float(r.quality) if r.quality else 1.0)
-    if not embs:
-        return None
-    return weighted_centroid(
-        np.stack(embs), np.array(durs, dtype=np.float32), np.array(quals, dtype=np.float32)
-    )
-
-
 def _enroll_group(
     pid: str, speaker_id: str, rows: list[repo_utterances.UttRow], source: str
 ) -> int:
     """把该组的可建库片段作为样本入库（confirm→user_confirmed，new→user_created）。"""
+
+    # 来源场景跟着工程走（T-116）：同一个人的会议样本与培训样本可分开算中心。
+    proj = repo_projects.get_project(pid)
+    scene = str(proj.scene or "") if proj else ""
 
     usable = [r for r in rows if bool(r.enrollable) and r.embedding]
     usable.sort(
@@ -86,18 +72,19 @@ def _enroll_group(
             sample_id=new_id(), speaker_id=speaker_id, embedding=vec,
             duration_ms=int(row.seg_dur_ms or (row.end_ms - row.start_ms)),
             project_id=pid, utterance_id=row.id, quality=row.quality, source=source,
+            scene=scene,
         )
         n += 1
     return n
 
 
-def _rebuild_center(sid: str) -> None:
-    """从有效样本全量重算中心（合并 / 误判纠正 / 漂移修复共用）。"""
+def _rebuild_center(sid: str, scene: str | None = None) -> None:
+    """从有效样本重算中心（合并 / 误判纠正 / 漂移修复共用）；scene 非空则只用该场景样本。"""
 
     sp = repo_speakers.get_speaker(sid)
     if sp is None:
         return
-    samples = repo_speakers.list_samples(sid)
+    samples = repo_speakers.list_samples(sid, scene=scene)
     if not samples:
         return
     try:
@@ -250,7 +237,7 @@ def _do_confirm(
 
     # 增量写回中心 + 入库样本（用整组加权中心，不逐段推 → 避免漂移）
     group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
-    centroid = _group_centroid(group_rows)
+    centroid = group_centroid(group_rows)
     dur_added = 0
     if centroid is not None:
         new_center = incremental_update(sp.center, centroid, emb_w)
@@ -285,7 +272,7 @@ def _do_new(
         raise DuplicateSpeakerName(name)
 
     group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
-    centroid = _group_centroid(group_rows)
+    centroid = group_centroid(group_rows)
     if centroid is None:
         raise NoEnrollableSegment(f"说话人 {raw} 没有 ≥1.5s 的可建库片段，无法建档")
 
@@ -371,6 +358,183 @@ async def resolve_merge_hint(
     log.info("合并组 project=%s %d←%d", pid, keep, drop)
     _refresh_status(pid)
     return ok({"action": "merge", "hint_id": hid, "merged_into": keep, "merged_from": drop})
+
+
+
+
+def _name_of(sid: str | None) -> str | None:
+    if not sid:
+        return None
+    sp = repo_speakers.get_speaker(sid)
+    return sp.name if sp else None
+
+
+def _relabel_groups(pid: str, raws: list[int], settings: Any) -> dict[int, dict[str, Any]]:
+    """对这些组用当前声纹库重新认名并写回（拆组 / 并组后用）。"""
+    # 与「重新认名」不同：用户刚亲手拆过/并过组，组身份已变，整组重判（不过滤 corrected）。
+
+    speakers, centers = repo_speakers.active_centers()
+    rows = [r for raw in raws for r in repo_utterances.rows_by_speaker_raw(pid, raw)]
+    if not speakers or not rows:
+        return {}
+    results = matcher.match_project(rows, centers, speakers, settings)
+    out: dict[int, dict[str, Any]] = {}
+    for raw in raws:
+        res = results.get(raw)
+        if res is None:
+            continue
+        cand = [c.to_json() for c in res.candidates]
+        repo_utterances.bulk_update_match(
+            pid, raw, speaker_id=res.speaker_id, match_state=res.state,
+            confidence=res.confidence, candidates=cand,
+        )
+        out[raw] = {
+            "state": str(res.state),
+            "speaker_id": res.speaker_id,
+            "speaker_name": _name_of(res.speaker_id),
+            "candidates": cand,
+        }
+    return out
+
+
+@router.get("/api/projects/{pid}/separation-report")
+async def separation_report(request: Request, pid: str) -> dict[str, Any]:
+    """分离质检矩阵（T-118）：各组中心两两余弦 + 每组时长/句数。只给人看，不自动动作。"""
+
+    st = vs(request)
+    _require_project(pid)
+    rows = repo_utterances.all_by_project(pid)
+    by_raw: dict[int, list[repo_utterances.UttRow]] = {}
+    for r in rows:
+        by_raw.setdefault(int(r.speaker_raw), []).append(r)
+    centroids: dict[int, Any] = {}
+    for raw, group in by_raw.items():
+        c = group_centroid(group)
+        if c is not None:
+            centroids[raw] = c
+    raws = sorted(centroids)
+    matrix = [[round(cos(centroids[a], centroids[b]), 4) for b in raws] for a in raws]
+    groups: list[dict[str, Any]] = []
+    for raw in sorted(by_raw):
+        group = by_raw[raw]
+        probe = next((r for r in group if r.speaker_id), None)
+        sid = probe.speaker_id if probe else None
+        groups.append({
+            "speaker_raw": raw,
+            "utt_count": len(group),
+            "enrollable_count": sum(1 for r in group if bool(r.enrollable) and r.embedding),
+            "dur_sec": round(sum(r.end_ms - r.start_ms for r in group) / 1000.0, 1),
+            "speaker_id": sid,
+            "speaker_name": _name_of(sid),
+            "match_state": (probe.match_state if probe else MatchState.NEW.value),
+            "has_centroid": raw in centroids,
+        })
+    hints = detect_over_separation(centroids, st.settings.merge_hint_cos)
+    # 欠分离建议（T-112）：本地 2-means 现算，界面据此让用户「看一眼再决定拆不拆」。
+    # 只有一组时算不出什么，group_centroid 为 None 的组（无可建库片段）也跳过。
+    splits: list[dict[str, Any]] = []
+    for raw, group in sorted(by_raw.items()):
+        sug = split_mod.suggest_split(
+            group, cos_max=st.settings.split_cos, min_sec=st.settings.split_min_sec
+        )
+        if sug is not None:
+            splits.append({"speaker_raw": raw, **(sug.to_json())})
+    return ok({
+        "project_id": pid,
+        "raws": raws,
+        "matrix": matrix,
+        "groups": groups,
+        "merge_hint_cos": st.settings.merge_hint_cos,
+        "split_cos": st.settings.split_cos,
+        "split_min_sec": st.settings.split_min_sec,
+        "suspects": [h.to_json() for h in hints],
+        "splits": splits,
+    })
+
+
+@router.post("/api/speakers/groups/{pid}/merge")
+async def merge_groups(request: Request, pid: str, body: GroupMergeBody) -> dict[str, Any]:
+    """同一录音内两组并成一组（T-117）：并组 → 重跑认名 → 重算中心 → 刷新状态。"""
+
+    st = vs(request)
+    _require_project(pid)
+    a, b = int(body.a), int(body.b)
+    if a == b:
+        raise InvalidRequest("自己和自己合并不需要走这个接口")
+    if not repo_utterances.rows_by_speaker_raw(pid, a):
+        raise InvalidRequest(f"组 {a} 不存在或没有句子")
+    if not repo_utterances.rows_by_speaker_raw(pid, b):
+        raise InvalidRequest(f"组 {b} 不存在或没有句子")
+    keep, drop = (a, b) if a <= b else (b, a)
+    probe = next((r for r in repo_utterances.rows_by_speaker_raw(pid, keep) if r.speaker_id), None)
+    sid = probe.speaker_id if probe else None
+    state = probe.match_state if probe else MatchState.NEW.value
+    moved = 0
+    for u in repo_utterances.rows_by_speaker_raw(pid, drop):
+        repo_utterances.update_utt(
+            u.id, speaker_raw=keep, speaker_id=sid, match_state=state, corrected=True
+        )
+        moved += 1
+    repo_projects.clear_merge_hints_for(pid, drop)
+    relabeled = _relabel_groups(pid, [keep], st.settings)
+    if sid:
+        _rebuild_center(sid)
+    _refresh_status(pid)
+    log.info("并组 project=%s %d<-%d 句数=%d", pid, keep, drop, moved)
+    return ok({
+        "merged_into": keep,
+        "merged_from": drop,
+        "moved": moved,
+        "relabeled": relabeled,
+    })
+
+
+@router.post("/api/speakers/groups/{pid}/{raw}/split")
+async def split_group(
+    request: Request, pid: str, raw: int, body: GroupSplitBody
+) -> dict[str, Any]:
+    """把一组拆成两组（T-112）：用户点确认才拆，绝不自动。"""
+
+    st = vs(request)
+    _require_project(pid)
+    group = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if not group:
+        raise InvalidRequest(f"组 {raw} 不存在或没有句子")
+    uids = list(body.uids or [])
+    sug = None
+    if not uids:
+        sug = split_mod.suggest_split(
+            group, cos_max=st.settings.split_cos, min_sec=st.settings.split_min_sec
+        )
+        if sug is None:
+            raise InvalidRequest("这一组看不出两个人：余弦与两侧时长没有同时满足，或片段太少")
+        uids = list(sug.uids_b)
+    new_raw = repo_utterances.max_speaker_raw(pid) + 1
+    moved = repo_utterances.move_group(pid, from_raw=raw, to_raw=new_raw, uids=uids)
+    if moved == 0:
+        raise InvalidRequest("给的句子不属于这一组，没有可拆的")
+    relabeled = _relabel_groups(pid, [raw, new_raw], st.settings)
+    _refresh_status(pid)
+    log.info("拆组 project=%s %d->%d 句数=%d", pid, raw, new_raw, moved)
+    return ok({
+        "raw": raw,
+        "new_raw": new_raw,
+        "moved": moved,
+        "suggest": (sug.to_json() if sug else None),
+        "relabeled": relabeled,
+    })
+
+
+@router.post("/api/projects/{pid}/recheck")
+async def start_recheck(request: Request, pid: str) -> dict[str, Any]:
+    """触发逐句复核作业（T-111）。kind=recheck 不碰云端，永远 ¥0。"""
+
+    st = vs(request)
+    _require_project(pid)
+    if repo_utterances.count_by_project(pid) == 0:
+        raise InvalidRequest("该工程还没有逐字稿，无法复核")
+    tid = await st.orchestrator.enqueue(pid, kind=TaskKind.RECHECK.value)
+    return ok({"task_id": tid, "kind": TaskKind.RECHECK.value, "est_cost_yuan": 0.0})
 
 
 # ---------------- 声纹库管理（F6）----------------
@@ -483,15 +647,17 @@ async def merge_speakers(request: Request, body: SpeakerMergeBody) -> dict[str, 
 
 
 @router.post("/api/speakers/{sid}/rebuild")
-async def rebuild_speaker(request: Request, sid: str) -> dict[str, Any]:
-    """从样本全量重算中心（DR3 漂移修复 / model_version 变更后）。"""
+async def rebuild_speaker(
+    request: Request, sid: str, scene: str | None = None
+) -> dict[str, Any]:
+    """从样本全量重算中心（DR3 漂移修复 / model_version 变更后）；scene 非空则只用该场景样本。"""
 
     s = repo_speakers.get_speaker(sid)
     if s is None:
         raise SpeakerNotFound(f"声纹档案不存在：{sid}")
-    samples = repo_speakers.list_samples(sid)
+    samples = repo_speakers.list_samples(sid, scene=scene)
     if not samples:
-        raise NoEnrollableSegment(f"人员 {s.name} 无可用样本")
+        raise NoEnrollableSegment(f"人员 {s.name} 无可用样本" + (f"（场景 {scene}）" if scene else ""))
     old = s.center
     center = rebuild_centroid(samples)
     repo_speakers.bump_center(sid, center=center, version=s.center_version + 1)

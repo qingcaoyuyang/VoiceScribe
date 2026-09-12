@@ -40,6 +40,21 @@ class Stage(IntEnum):
     CLEANUP = 8
 
 
+class TaskKind(StrEnum):
+    """作业类型（《05》§4.3）：决定编排器走哪条执行路径。"""
+
+    PIPELINE = "pipeline"   # 完整流水线 ①–⑧
+    RECHECK = "recheck"     # 分离复核（纯本地，零费用，不改工程终态）
+    NOTES = "notes"         # 纪要生成（调大模型，S3）
+
+
+# 非流水线作业的阶段号。**不能扩 Stage 枚举**：STAGE_PROGRESS / STAGE_LABELS 与
+# STAGE_FUNCS 的 1..CLEANUP 循环都依赖它，加进去会把进度条与续跑逻辑带偏。
+# 这两个号只用于进度事件的区间与中文标签（STAGE_PROGRESS.get 会回退到全区间）。
+STAGE_NOTES: Final[int] = 101
+STAGE_RECHECK: Final[int] = 102
+
+
 # 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
 STAGE_PROGRESS: Final[dict[int, tuple[float, float]]] = {
     Stage.INGEST: (0.00, 0.08),
@@ -61,6 +76,8 @@ STAGE_LABELS: Final[dict[int, str]] = {
     Stage.EMBED: "提取声纹",
     Stage.MATCH: "声纹认名",
     Stage.CLEANUP: "清理云端副本",
+    STAGE_NOTES: "生成纪要",
+    STAGE_RECHECK: "分离复核",
 }
 
 # 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果

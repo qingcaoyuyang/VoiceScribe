@@ -35,6 +35,8 @@ class UttRow:
     enrollable: bool
     corrected: bool
     embedding: bytes | None
+    recheck_flag: str | None = None      # S2 复核：疑似更适合的 speaker_raw（字符串形式）
+    recheck_delta: float | None = None   # S2 复核：他组中心余弦 − 本组中心余弦
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> UttRow:
@@ -57,12 +59,15 @@ class UttRow:
             enrollable=bool(r["enrollable"]),
             corrected=bool(r["corrected"]),
             embedding=r["embedding_blob"],
+            recheck_flag=r["recheck_flag"],
+            recheck_delta=r["recheck_delta"],
         )
 
 
 _COLS = (
     "id,project_id,seq,start_ms,end_ms,text,words_json,speaker_raw,speaker_id,match_state,"
-    "confidence,candidates_json,seg_path,seg_dur_ms,quality,enrollable,corrected,embedding_blob"
+    "confidence,candidates_json,seg_path,seg_dur_ms,quality,enrollable,corrected,embedding_blob,"
+    "recheck_flag,recheck_delta"
 )
 
 _INSERT = f"""INSERT OR REPLACE INTO utterances({_COLS})
@@ -84,6 +89,8 @@ _UPDATABLE: frozenset[str] = frozenset(
         "enrollable",
         "corrected",
         "embedding_blob",
+        "recheck_flag",
+        "recheck_delta",
     }
 )
 
@@ -111,6 +118,8 @@ def _to_tuple(u: UttRow) -> tuple[Any, ...]:
         int(u.enrollable),
         int(u.corrected),
         u.embedding,
+        u.recheck_flag,
+        u.recheck_delta,
     )
 
 
@@ -398,3 +407,71 @@ def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttR
               WHERE project_id=? AND speaker_raw=? AND enrollable=1
               ORDER BY (end_ms-start_ms) DESC LIMIT ?"""
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw), n))]
+
+
+def clear_recheck_flags(project_id: str) -> int:
+    """清空本工程的全部复核标记（重跑复核前调用，保证幂等）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute(
+            "UPDATE utterances SET recheck_flag=NULL, recheck_delta=NULL "
+            "WHERE project_id=? AND recheck_flag IS NOT NULL",
+            (project_id,),
+        )
+        return cur.rowcount or 0
+
+
+def set_recheck_flag(uid: str, *, suggest_raw: int | None, delta: float | None) -> None:
+    """写单句复核结论（suggest_raw=None → 清除该句标记）。"""
+
+    from src.storage import db
+
+    db.execute(
+        "UPDATE utterances SET recheck_flag=?, recheck_delta=? WHERE id=?",
+        (None if suggest_raw is None else str(int(suggest_raw)), delta, uid),
+    )
+
+
+def misassigned_rows(project_id: str) -> list[UttRow]:
+    """被复核标记为「疑似错分」的句子（按 delta 降序，最可疑的在前）。"""
+
+    from src.storage import db
+
+    sql = f"""SELECT {_COLS} FROM utterances
+              WHERE project_id=? AND recheck_flag IS NOT NULL
+              ORDER BY recheck_delta DESC"""
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id,))]
+
+
+def max_speaker_raw(project_id: str) -> int:
+    """本工程当前最大的 speaker_raw（拆分时给新组编号用）。"""
+
+    from src.storage import db
+
+    return int(db.scalar(
+        "SELECT COALESCE(MAX(speaker_raw),0) FROM utterances WHERE project_id=?",
+        (project_id,), 0,
+    ))
+
+
+def move_group(project_id: str, from_raw: int, to_raw: int, uids: list[str]) -> int:
+    """把一组里的**指定句子**并到另一个 speaker_raw（T-112 拆分 = 另起一个新编号）。"""
+
+    from src.storage import db
+
+    if not uids:
+        return 0
+    marks = ",".join("?" * len(uids))
+    sql = (
+        "UPDATE utterances SET speaker_raw=?, speaker_id=NULL, match_state=?,"
+        " corrected=1, candidates_json='[]'"
+        f" WHERE project_id=? AND speaker_raw=? AND id IN ({marks})"
+    )
+    with db.transaction() as c:
+        cur = c.execute(
+            sql,
+            (int(to_raw), MatchState.NEW.value, project_id, int(from_raw), *uids),
+        )
+        return cur.rowcount or 0

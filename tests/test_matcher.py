@@ -68,11 +68,13 @@ def test_tc047_candidate_between_low_and_high() -> None:
         res = match_one(q, centers, speakers, s)
         assert res.state == MatchState.CANDIDATE, f"target={target}"
         assert res.speaker_id == "sp0"
-        assert len(res.candidates) == min(s.topk, 3)
+        # T-114：只展示 pct ≥ min_pct_show(0.30) 的候选 —— 低分不给误导性人名
+        assert res.candidates, "Top-1 分数远高于库外基线，应可见"
+        assert all(c.pct >= s.min_pct_show for c in res.candidates)
 
 
 def test_tc047_new_below_low() -> None:
-    """best < threshold_low(0.62) → NEW，speaker_id=None，但仍带 Top-K 供 UI 参考。"""
+    """best < threshold_low(0.62) → NEW，speaker_id=None；候选只留 pct ≥ 0.30 的。"""
 
     s = Settings()
     c0 = _unit(0)
@@ -83,7 +85,11 @@ def test_tc047_new_below_low() -> None:
     assert res.state == MatchState.NEW
     assert res.speaker_id is None
     assert res.confidence == round(0.6199, 4)
-    assert len(res.candidates) == min(s.topk, 3)
+    # 0.6199 的 Top-1 相对概率仍 ~62% → 可见（交用户听判），但绝不自动关联人名
+    assert all(c.pct >= s.min_pct_show for c in res.candidates)
+    low = match_one(_query_with_cos_to(c0, 0.30), centers, speakers, s)
+    assert low.state == MatchState.NEW
+    assert low.candidates == [], "低于展示下限的人名一个都不露"
 
 
 def test_empty_library_is_new() -> None:
@@ -140,7 +146,7 @@ def test_softmax_pct_empty_and_extreme() -> None:
 def test_candidate_pct_rounded_and_json_serializable() -> None:
     s = Settings()
     c0 = _unit(0)
-    centers = np.stack([c0, _unit(1), _unit(2)])
+    centers = np.stack([c0, c0, c0])  # 三个近乎相同的中心 → Top-K 全在展示下限之上
     speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
     res = match_one(_query_with_cos_to(c0, 0.70), centers, speakers, s)
     j = res.to_json()
@@ -163,8 +169,8 @@ def test_new_below_low_has_pct_far_under_preselect() -> None:
     res = match_one(_query_with_cos_to(c0, 0.30), np.stack([c0]), [_Speaker("sp0", "甲")], s)
     assert res.state == MatchState.NEW
     assert res.speaker_id is None
-    assert len(res.candidates) == 1
-    assert res.candidates[0].pct < 0.30, "Top-1 相对概率应低于前端预选线"
+    # T-114 展示下限：低于 30% 连候选都不给，直接显示「说话人N」
+    assert res.candidates == []
 
 
 def test_auto_downgraded_when_top_candidates_indistinguishable() -> None:

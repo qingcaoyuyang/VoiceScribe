@@ -1,0 +1,338 @@
+"""S2 声纹精度与库健康（《05》§3）的后端契约：T-111~T-119。
+
+单元层用合成向量：two_means / suggest_split / match_project 短句降级 —— 不碰云端、零花费。
+集成层在黄金样本的**隔离副本**上走 TestClient：separation-report / groups merge / split / recheck。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy
+import pytest
+from fastapi.testclient import TestClient
+
+from src.config import TUNABLE_KEYS, Settings, apply_scene
+from src.constants import EMBED_DIM, MatchState, TaskKind
+from src.storage import db, repo_projects, repo_utterances
+from src.storage.repo_speakers import emb_to_blob
+
+
+def _basis(i: int) -> numpy.ndarray:
+    """标准正交基向量：任意两个的余弦恰好为 0，合成数据不靠运气。"""
+    return numpy.eye(EMBED_DIM, dtype=numpy.float32)[i]
+
+
+def _near(base: numpy.ndarray, spread: float, seed: int) -> numpy.ndarray:
+    """离 base 很近的一条向量（模拟同一个人的另一句话）。"""
+    rng = numpy.random.default_rng(seed)
+    v = base + spread * rng.standard_normal(EMBED_DIM).astype(numpy.float32)
+    return (v / numpy.linalg.norm(v)).astype(numpy.float32)
+
+
+def _settings(**over: Any) -> Settings:
+    base: dict[str, Any] = {
+        'data_dir': Path('/tmp/vs-s2'),
+        'model_path': Path('/tmp/vs-s2/m.onnx'),
+        'speech_api_key': 'k',
+        'tos_ak': 'a',
+        'tos_sk': 's',
+        'tos_bucket': 'b',
+    }
+    base.update(over)
+    return Settings(**base)
+
+
+class Row:
+    """suggest_split / match_project / recheck.detect 只读这几个属性 —— 轻量替身，不碰数据库。"""
+
+    def __init__(self, uid: str, emb: numpy.ndarray, dur_ms: int, raw: int = 1) -> None:
+        self.id = uid
+        self.embedding = emb_to_blob(emb)
+        self.enrollable = 1
+        self.seg_dur_ms = dur_ms
+        self.quality = 1.0
+        self.start_ms = 0
+        self.end_ms = dur_ms
+        self.speaker_raw = raw
+        self.speaker_id = None
+        self.match_state = MatchState.NEW.value
+        self.seq = 0
+        self.text = ''
+        self.candidates: list[Any] = []
+
+
+class Spk:
+    """matcher 只读 id/name/color。"""
+
+    def __init__(self, sid: str, name: str) -> None:
+        self.id = sid
+        self.name = name
+        self.color = '#3B82F6'
+
+
+def _group(a: int, n: int, dur_ms: int, seed0: int, raw: int = 1) -> list[Row]:
+    return [Row(f'g{a}-{i}', _near(_basis(a), 0.02, seed0 + i), dur_ms, raw) for i in range(n)]
+
+
+# ---------------- T-112 拆分建议（TC-114 / TC-115 / TC-116）----------------
+
+def test_suggest_split_fires_for_two_people() -> None:
+    """TC-114：两组各 6 句、各 180s → 建议拆分，两侧句子分得干净。"""
+    from src.voice.split import suggest_split
+
+    rows = _group(0, 6, 30_000, 100) + _group(1, 6, 30_000, 200)
+    sug = suggest_split(rows, cos_max=0.45, min_sec=60.0)
+    assert sug is not None
+    assert sug.cos < 0.45
+    assert sug.m1_sec >= 60.0 and sug.m2_sec >= 60.0
+    assert len(sug.uids_a) + len(sug.uids_b) == 12
+    side_a, side_b = set(sug.uids_a), set(sug.uids_b)
+    assert not (side_a & side_b)
+    assert len({(r.id in side_a) for r in rows[:6]}) == 1
+
+
+def test_suggest_split_single_person_quiet() -> None:
+    """TC-115：同一个人 12 句 → 不误报（不打扰用户）。"""
+    from src.voice.split import suggest_split
+
+    assert suggest_split(_group(0, 12, 30_000, 300), cos_max=0.45, min_sec=60.0) is None
+
+
+def test_suggest_split_needs_enough_rows() -> None:
+    """TC-115 边界：一侧只有 2 条可建库片段 → 子中心不可信，不提示。"""
+    from src.voice.split import suggest_split
+
+    rows = _group(0, 2, 30_000, 400) + _group(1, 2, 30_000, 500)
+    assert suggest_split(rows, cos_max=0.45, min_sec=60.0) is None
+
+
+def test_suggest_split_respects_min_sec() -> None:
+    """双条件：一侧总时长不足 split_min_sec → 不提示（避免把一个人拆开）。"""
+    from src.voice.split import suggest_split
+
+    rows = _group(0, 6, 30_000, 600) + _group(1, 6, 1_000, 700)
+    assert suggest_split(rows, cos_max=0.45, min_sec=60.0) is None
+
+
+# ---------------- T-113 短句治理（TC-119 / TC-120）----------------
+
+def test_short_group_not_auto_named() -> None:
+    """TC-119：整组可建库总时长 < auto_name_min_ms → AUTO 降 CANDIDATE。"""
+    from src.voice.matcher import match_project
+
+    spk = Spk('spk-1', '张三')
+    centers = _basis(0).reshape(1, -1)
+    s = _settings(auto_name_min_ms=1500, threshold_high=0.5, threshold_low=0.3)
+    short = [Row('u1', _basis(0), 800)]
+    assert match_project(short, centers, [spk], s)[1].state == MatchState.CANDIDATE.value
+
+
+def test_long_group_still_auto_named() -> None:
+    """TC-120：同一条 3s 句子不受短句治理影响。"""
+    from src.voice.matcher import match_project
+
+    spk = Spk('spk-1', '张三')
+    centers = _basis(0).reshape(1, -1)
+    s = _settings(auto_name_min_ms=1500, threshold_high=0.5, threshold_low=0.3)
+    long = [Row('u2', _basis(0), 3000)]
+    assert match_project(long, centers, [spk], s)[1].state == MatchState.AUTO.value
+
+
+# ---------------- T-111 错分检出（TC-111 / TC-112）----------------
+
+def test_recheck_flags_only_the_odd_one_out() -> None:
+    """TC-111/TC-112：只有贴向他组中心的句子被标出来，本组句子不误报。"""
+    from src.voice.recheck import detect
+
+    utts = [
+        Row('ok1', _near(_basis(0), 0.02, 1), 3000),
+        Row('odd', _near(_basis(1), 0.02, 2), 3000),
+        Row('ok2', _near(_basis(0), 0.02, 3), 3000),
+    ]
+    found = detect(utts, {1: _basis(0), 2: _basis(1)}, margin=0.1)
+    assert [m.utterance_id for m in found] == ['odd']
+    assert found[0].suggest_raw == 2
+    assert found[0].delta > 0.1
+
+
+def test_recheck_single_group_never_fires() -> None:
+    """只有一个说话人编号时无所谓「错分」。"""
+    from src.voice.recheck import detect
+
+    utts = [Row('u', _near(_basis(0), 0.5, 9), 3000)]
+    assert detect(utts, {1: _basis(0)}, margin=0.1) == []
+
+
+# ---------------- T-115 场景阈值（TC-123 / TC-124）----------------
+
+def test_scene_preset_applies() -> None:
+    """TC-123：会议/培训/日常三套预设各自生效。"""
+    s = _settings()
+    meeting = apply_scene(s, 'meeting')
+    assert (meeting.threshold_high, meeting.threshold_low, meeting.auto_confirm_pct) == (0.80, 0.62, 0.65)
+    training = apply_scene(s, 'training')
+    assert training.threshold_high == 0.78 and training.auto_confirm_pct == 0.55
+
+
+def test_scene_unknown_keeps_defaults() -> None:
+    """TC-124：空/未知场景原样返回（老工程不受影响）。"""
+    s = _settings()
+    assert apply_scene(s, '') is s
+    assert apply_scene(s, 'nope') is s
+
+
+def test_s2_tunables_registered() -> None:
+    """五个新参数必须进 TUNABLE_KEYS，否则设置页调不动。"""
+    for k in ('recheck_margin', 'split_cos', 'split_min_sec',
+              'auto_name_min_ms', 'min_pct_show'):
+        assert k in TUNABLE_KEYS
+
+
+# ---------------- 集成层（golden_copy，零云端）----------------
+
+@pytest.fixture
+def client(golden_copy: dict[str, Any]) -> Iterator[TestClient]:
+    from src.api.app import create_app
+
+    db.close_thread_connection()
+    db.init_db(golden_copy['settings'].db_path)
+    with TestClient(create_app(golden_copy['settings'])) as c:
+        yield c
+    db.close_thread_connection()
+
+
+def _data(resp: Any) -> Any:
+    assert resp.status_code == 200, f'{resp.status_code} {resp.text[:400]}'
+    body = resp.json()
+    assert body['ok'] is True
+    return body['data']
+
+
+def _raw_uids(pid: str, raw: int) -> list[str]:
+    return [r.id for r in repo_utterances.rows_by_speaker_raw(pid, raw)]
+
+
+def test_separation_report_shape(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """TC-118：矩阵是方阵、对角线 ≈ 1，每组统计齐全。"""
+    pid = golden_copy['pid']
+    d = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    raws = d['raws']
+    assert len(raws) >= 2 and len(d['matrix']) == len(raws)
+    for i, row in enumerate(d['matrix']):
+        assert len(row) == len(raws)
+        assert abs(row[i] - 1.0) < 0.02
+    assert len(d['groups']) >= len(raws)
+    for g in d['groups']:
+        assert g['utt_count'] > 0 and g['dur_sec'] > 0
+
+
+def test_split_then_merge_keeps_group_count(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """TC-116/TC-117：拆分 +1 组、合并 -1 组，句子数守恒。"""
+    pid = golden_copy['pid']
+    rep = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    target = max(rep['groups'], key=lambda g: g['enrollable_count'])
+    raw = target['speaker_raw']
+    uids = _raw_uids(pid, raw)
+    assert len(uids) >= 4
+    take = uids[: len(uids) // 2]
+    r = _data(client.post(f'/api/speakers/groups/{pid}/{raw}/split', json={'uids': take}))
+    assert r['moved'] == len(take)
+    new_raw = r['new_raw']
+    rep2 = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    assert len(rep2['groups']) == len(rep['groups']) + 1
+    m = _data(client.post(f'/api/speakers/groups/{pid}/merge',
+                          json={'a': raw, 'b': new_raw}))
+    assert m['moved'] == len(take)
+    rep3 = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    assert len(rep3['groups']) == len(rep['groups'])
+
+
+def test_split_rejects_group_it_cannot_split(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """不能拆的组 → 400 明确说明，而不是默默拆坏。"""
+    pid = golden_copy['pid']
+    rep = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    raw = rep['groups'][0]['speaker_raw']
+    resp = client.post(f'/api/speakers/groups/{pid}/{raw}/split', json={})
+    if resp.status_code == 200:
+        pytest.skip('这一组本来就够两个人，换个组才有意义')
+    assert resp.status_code == 400
+    assert resp.json()['ok'] is False
+
+
+def test_recheck_enqueues_zero_cost_job(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """复核是纯本地作业：入队即声明 ¥0。"""
+    pid = golden_copy['pid']
+    d = _data(client.post(f'/api/projects/{pid}/recheck', json={}))
+    assert d['kind'] == TaskKind.RECHECK.value
+    assert d['est_cost_yuan'] == 0.0
+    task = repo_projects.get_task(d['task_id'])
+    assert task is not None and task.kind == TaskKind.RECHECK.value
+
+
+def test_recheck_run_project_is_idempotent(golden_copy: dict[str, Any]) -> None:
+    """复核落库幂等：连跑两次，标记数不累积（先清后写）。"""
+    from src.voice import recheck
+
+    db.close_thread_connection()
+    db.init_db(golden_copy['settings'].db_path)
+    pid = golden_copy['pid']
+    out = recheck.run_project(pid, golden_copy['settings'])
+    assert set(out) >= {'flag_misassign', 'suggest_split', 'suggest_merge', 'groups'}
+    assert out['groups'] >= 2
+    assert len(repo_utterances.misassigned_rows(pid)) == out['flag_misassign']
+    out2 = recheck.run_project(pid, golden_copy['settings'])
+    assert len(repo_utterances.misassigned_rows(pid)) == out2['flag_misassign']
+    db.close_thread_connection()
+
+def test_separation_report_lists_split_suggestions(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """T-112：矩阵接口顺带给拆分建议（界面据此「先看证据再点」）。"""
+    pid = golden_copy['pid']
+    d = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    assert 'splits' in d and isinstance(d['splits'], list)
+    assert d['split_cos'] > 0 and d['split_min_sec'] > 0
+    for s in d['splits']:
+        assert s['cos'] < d['split_cos'] and min(s['m1_sec'], s['m2_sec']) >= d['split_min_sec']
+        assert set(s['uids_a']).isdisjoint(s['uids_b'])
+
+
+def test_reassign_utterance_to_other_raw_group(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """T-111 一键改派：并进哪一组就采纳那一组的结论，而不是掉回「新说话人」。"""
+    pid = golden_copy['pid']
+    rep = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    groups = sorted(rep['groups'], key=lambda g: g['enrollable_count'], reverse=True)
+    target, src = groups[0], groups[1]
+    # 先给目标组建档命名 —— 只有这样才谈得上「并进去要继承身份」
+    _data(client.post(f"/api/projects/{pid}/speakers/{target['speaker_raw']}/resolve",
+                      json={'action': 'new', 'name': '复核测试目标', 'apply_all': True}))
+    rep2 = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    tgt = next(g for g in rep2['groups'] if g['speaker_raw'] == target['speaker_raw'])
+    assert tgt['speaker_id'], '建档后目标组应带上 speaker_id'
+
+    uid = _raw_uids(pid, src['speaker_raw'])[0]
+    d = _data(client.patch(f'/api/projects/{pid}/utterances/{uid}',
+                           json={'speaker_raw': tgt['speaker_raw']}))
+    assert d['speaker_raw'] == tgt['speaker_raw']
+    assert d['speaker_id'] == tgt['speaker_id']
+    assert d['match_state'] == tgt['match_state']
+    assert bool(d['corrected']) is True
+    # 再指一次同一个目标组：不动也不报错
+    again = _data(client.patch(f'/api/projects/{pid}/utterances/{uid}',
+                               json={'speaker_raw': tgt['speaker_raw']}))
+    assert again['speaker_id'] == tgt['speaker_id']
+
+
+def test_utt_view_exposes_recheck_flags(golden_copy: dict[str, Any]) -> None:
+    """复核结果要能被逐字稿接口带出来，否则界面无法显示「疑似说话人N」。"""
+    from src.voice import recheck
+
+    db.close_thread_connection()
+    db.init_db(golden_copy['settings'].db_path)
+    pid = golden_copy['pid']
+    recheck.run_project(pid, golden_copy['settings'])
+    rows = repo_utterances.all_by_project(pid)
+    flagged = [r for r in rows if r.recheck_flag]
+    assert flagged, '黄金样本上复核应至少标出一句（否则阈值太钝）'
+    db.close_thread_connection()

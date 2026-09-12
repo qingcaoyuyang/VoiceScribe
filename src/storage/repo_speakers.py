@@ -45,6 +45,9 @@ class SpeakerRow:
     first_seen_project: str | None
     last_seen_project: str | None
     owner_id: str
+    role: str
+    org: str
+    enc_version: int
     archived: bool
     created_at: int
     updated_at: int
@@ -64,6 +67,9 @@ class SpeakerRow:
             first_seen_project=r["first_seen_project"],
             last_seen_project=r["last_seen_project"],
             owner_id=r["owner_id"] or "local",
+            role=r["role"] or "",
+            org=r["org"] or "",
+            enc_version=int(r["enc_version"] or 0),
             archived=bool(r["archived"]),
             created_at=r["created_at"],
             updated_at=r["updated_at"],
@@ -81,6 +87,7 @@ class SampleRow:
     quality: float | None
     snr: float | None
     source: str
+    scene: str
     revoked: bool
     created_at: int
 
@@ -96,6 +103,7 @@ class SampleRow:
             quality=r["quality"],
             snr=r["snr"],
             source=r["source"],
+            scene=r["scene"] or "",
             revoked=bool(r["revoked"]),
             created_at=r["created_at"],
         )
@@ -103,7 +111,8 @@ class SampleRow:
 
 _SPK_COLS = (
     "id,name,note,color,center_embedding,center_version,total_dur_ms,sample_count,model_version,"
-    "first_seen_project,last_seen_project,owner_id,archived,created_at,updated_at"
+    "first_seen_project,last_seen_project,owner_id,role,org,enc_version,archived,created_at,"
+    "updated_at"
 )
 
 
@@ -119,6 +128,8 @@ def create_speaker(
     sample_count: int = 0,
     first_seen_project: str | None = None,
     last_seen_project: str | None = None,
+    role: str = "",
+    org: str = "",
 ) -> SpeakerRow:
     from src.storage import db
 
@@ -142,6 +153,9 @@ def create_speaker(
             first_seen_project,
             last_seen_project,
             "local",
+            role,
+            org,
+            0,          # enc_version：0=明文（S6 加密落库后置 1）
             0,
             ts,
             ts,
@@ -284,13 +298,14 @@ def add_sample(
     quality: float | None = None,
     snr: float | None = None,
     source: str = "auto_enroll",
+    scene: str = "",
 ) -> None:
     from src.storage import db
 
     db.execute(
         """INSERT INTO speaker_samples(id,speaker_id,project_id,utterance_id,embedding,
-               duration_ms,quality,snr,source,revoked,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,0,?)""",
+               duration_ms,quality,snr,source,scene,revoked,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,0,?)""",
         (
             sample_id,
             speaker_id,
@@ -301,6 +316,7 @@ def add_sample(
             quality,
             snr,
             source,
+            scene or "",
             now_sec(),
         ),
     )
@@ -314,14 +330,21 @@ def add_sample(
         )
 
 
-def list_samples(speaker_id: str, *, include_revoked: bool = False) -> list[SampleRow]:
+def list_samples(
+    speaker_id: str, *, include_revoked: bool = False, scene: str | None = None
+) -> list[SampleRow]:
+    """scene 非空 → 只取该场景的样本（T-116 分层重算中心）。"""
+
     from src.storage import db
 
     sql = "SELECT * FROM speaker_samples WHERE speaker_id=?"
     if not include_revoked:
         sql += " AND revoked=0"
+    if scene:
+        sql += " AND scene=?"
     sql += " ORDER BY created_at ASC"
-    return [SampleRow.from_row(r) for r in db.query(sql, (speaker_id,))]
+    params: tuple[Any, ...] = (speaker_id, scene) if scene else (speaker_id,)
+    return [SampleRow.from_row(r) for r in db.query(sql, params)]
 
 
 def get_sample(sample_id: str) -> SampleRow | None:

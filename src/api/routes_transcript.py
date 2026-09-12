@@ -44,6 +44,9 @@ def _utt_view(u: repo_utterances.UttRow, *, with_words: bool = True) -> dict[str
         "quality": u.quality,
         "enrollable": u.enrollable,
         "corrected": u.corrected,
+        # S2 T-111：复核作业的疑似错分标记（flag=建议改派的组号，delta=证据强度）
+        "recheck_flag": u.recheck_flag,
+        "recheck_delta": u.recheck_delta,
         "has_segment": True,  # S0：不再落盘切片，任意片段都可即时试听（/segment）
     }
     if with_words:
@@ -148,7 +151,44 @@ async def patch_utterance(
         # 否则前端 buildRow 优先显示 words（旧文），改动看起来"没生效"。
         # 清空后该句卡拉OK降级为整句高亮（诚实降级）。
         fields["words_json"] = "[]"
+
+    # S2 T-111：复核出「这句其实是说话人N」后的一键改派 —— 改的是本录音内的
+    # speaker_raw 分组，不是全局认名。语义对齐并组（routes_speakers.merge_groups）：
+    # 并入哪一组就采纳那一组已有的结论，避免单独一句掉回「新说话人」。
+    if body.speaker_raw is not None:
+        target = int(body.speaker_raw)
+        if target == int(u.speaker_raw):
+            return ok(_utt_view(u))   # 本来就在这一组：幂等返回，不报错
+        group = repo_utterances.rows_by_speaker_raw(pid, target)
+        if not group:
+            raise InvalidRequest(f"目标说话人组不存在或没有句子：{target}")
+        probe = next((r for r in group if r.speaker_id), None)
+        old_sid = u.speaker_id
+        new_sid = probe.speaker_id if probe else None
+        repo_utterances.update_utt(
+            uid,
+            speaker_raw=target,
+            speaker_id=new_sid,
+            match_state=(probe.match_state if probe else MatchState.NEW.value),
+            corrected=True,
+            candidates_json="[]",
+            recheck_flag=None,
+            recheck_delta=None,
+        )
+        revoked = repo_speakers.revoke_by_utterance(uid)
+        if revoked and old_sid and old_sid != new_sid:
+            _rebuild_center(old_sid)
+        if new_sid:
+            repo_speakers.touch_seen(new_sid, pid)
+        log.info(
+            "复核改派 project=%s utt=%s %s→组%d(%s) revoked=%d",
+            pid, uid, u.speaker_raw, target, new_sid, revoked,
+        )
+        _refresh_status(pid)
+        return ok(_utt_view(repo_utterances.get(uid) or u))
+
     if body.speaker_id is not None:
+        # 下面这段是「认名」路径（改到全局声纹库的某个人）。
         sp = repo_speakers.get_speaker(body.speaker_id)
         if sp is None or sp.archived:
             raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")

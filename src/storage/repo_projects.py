@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from src.constants import ProjectStatus, TaskStatus
+from src.constants import ProjectStatus, TaskKind, TaskStatus
 from src.util.ids import now_sec
 
 
@@ -234,14 +234,22 @@ def delete_project(pid: str, *, hard: bool = False) -> bool:
 
 
 def create_task(
-    *, tid: str, project_id: str, stage: int = 1, stage_label: str | None = None
+    *,
+    tid: str,
+    project_id: str,
+    stage: int = 1,
+    stage_label: str | None = None,
+    kind: str = TaskKind.PIPELINE,
+    ref_id: str | None = None,
 ) -> TaskRow:
     from src.storage import db
 
     db.execute(
-        """INSERT INTO tasks(id,project_id,stage,progress,stage_label,status,poll_count,started_at)
-           VALUES(?,?,?,?,?,?,?,?)""",
-        (tid, project_id, stage, 0.0, stage_label, TaskStatus.RUNNING.value, 0, now_sec()),
+        """INSERT INTO tasks(id,project_id,stage,progress,stage_label,status,poll_count,
+                          started_at,kind,ref_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (tid, project_id, stage, 0.0, stage_label, TaskStatus.RUNNING.value, 0, now_sec(),
+         str(kind), ref_id),
     )
     row = get_task(tid)
     assert row is not None
@@ -417,3 +425,14 @@ def clear_merge_hints(project_id: str) -> None:
     from src.storage import db
 
     db.execute("DELETE FROM merge_hints WHERE project_id=?", (project_id,))
+
+
+def clear_merge_hints_for(project_id: str, raw: int) -> None:
+    """删掉牵涉某个 speaker_raw 的合并提示（手工并组后这些提示已失效）。"""
+
+    from src.storage import db
+
+    db.execute(
+        "DELETE FROM merge_hints WHERE project_id=? AND (speaker_raw_a=? OR speaker_raw_b=?)",
+        (project_id, int(raw), int(raw)),
+    )

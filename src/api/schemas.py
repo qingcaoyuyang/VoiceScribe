@@ -52,6 +52,8 @@ class UttPatchBody(BaseModel):
 
     speaker_id: str | None = None
     text: str | None = None
+    # S2：改派到本录音内的另一个 speaker_raw 组（复核错分的一键修正，优化点6）
+    speaker_raw: int | None = None
 
 
 class ReplaceTextBody(BaseModel):
@@ -118,6 +120,19 @@ class SpeakerMergeBody(BaseModel):
 
     source_id: str
     target_id: str
+
+
+class GroupMergeBody(BaseModel):
+    """POST /api/speakers/groups/{pid}/merge：同一录音内两个说话人组并成一组。"""
+
+    a: int
+    b: int
+
+
+class GroupSplitBody(BaseModel):
+    """POST /api/speakers/groups/{pid}/{raw}/split：把某组的部分句子拆成新编号。"""
+
+    uids: list[str] | None = None
 
 
 class SpeakerPatchBody(BaseModel):

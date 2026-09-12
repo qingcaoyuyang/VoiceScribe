@@ -94,3 +94,30 @@ def cos(a: np.ndarray, b: np.ndarray) -> float:
     y = l2_normalize(np.asarray(b, dtype=np.float32).reshape(-1))
     return float(np.dot(x, y))
 
+
+def group_centroid(rows: list[Any]) -> np.ndarray | None:
+    """一批 utterance 行的「时长×质量」加权中心（认名 / 复核 / 拆分共用的唯一口径）。
+
+    只有 enrollable=1 且带嵌入的片段参与；一个都没有 → None（调用方决定怎么处理）。
+    此前这个函数在 stage_match 与 routes_speakers 各有一份私有副本，S2 归并到这里。
+    """
+
+    from src.storage.repo_speakers import blob_to_emb
+
+    embs: list[np.ndarray] = []
+    durs: list[float] = []
+    quals: list[float] = []
+    for r in rows:
+        if not bool(r.enrollable) or not r.embedding:
+            continue
+        vec = blob_to_emb(r.embedding)
+        if vec is None:
+            continue
+        embs.append(vec)
+        durs.append(max(1.0, float(r.seg_dur_ms or (r.end_ms - r.start_ms))))
+        quals.append(float(r.quality) if r.quality else 1.0)
+    if not embs:
+        return None
+    return weighted_centroid(
+        np.stack(embs), np.array(durs, dtype=np.float32), np.array(quals, dtype=np.float32)
+    )

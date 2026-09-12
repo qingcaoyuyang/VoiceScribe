@@ -13,10 +13,13 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.config import Settings
+from src.config import Settings, apply_scene
 from src.constants import (
     ASR_PRICE_YUAN_PER_HOUR,
+    STAGE_NOTES,
+    STAGE_RECHECK,
     Stage,
+    TaskKind,
     TaskStatus,
 )
 from src.logging_setup import get_logger
@@ -78,6 +81,7 @@ class TaskContext:
     utterance_rows: list[Any] = field(default_factory=list)
     reused_archive: bool = False
     no_cloud: bool = False            # --no-cloud：跳过 ②③，要求 asr_raw.json 已存在
+    scene: str = ""                    # 工程场景（T-116：样本入库时记录来源场景）
     cancelled: bool = False
     emitted_cost: float = 0.0
     app_state: Any = None             # AppState：复用已加载的声纹提取器单例（避免重复加载模型）
@@ -136,6 +140,8 @@ class TaskOrchestrator:
         no_cloud: bool = False,
         asr_task_id: str | None = None,
         tos_key: str | None = None,
+        kind: str = TaskKind.PIPELINE,
+        ref_id: str | None = None,
     ) -> str:
         """入队 → 返回 task_id。from_stage>1 即断点续跑（读 stage_*.json）。
 
@@ -151,8 +157,13 @@ class TaskOrchestrator:
             project_id=project_id,
             stage=from_stage,
             stage_label=None,
+            kind=kind,
+            ref_id=ref_id,
         )
-        repo_projects.update_project(project_id, last_stage=max(0, from_stage - 1))
+        # ⚠️ 只有流水线任务才动 last_stage（断点续跑锚点）。复核/纪要作业若也写它，
+        #    一次「重新加载声纹」就会把工程的续跑点抹成 0，下次重试要重跑全流程。
+        if str(kind) == TaskKind.PIPELINE:
+            repo_projects.update_project(project_id, last_stage=max(0, from_stage - 1))
         if asr_task_id or tos_key:
             repo_projects.update_task(tid, asr_task_id=asr_task_id, tos_key=tos_key)
         if no_cloud:
@@ -176,6 +187,11 @@ class TaskOrchestrator:
             raise TaskNotFound(f"任务不存在：{task_id}")
         files = files_mod.ProjectFiles(self.settings.projects_dir, old.project_id)
         start = max(1, int(old.stage or 1))
+        # 非流水线作业（复核/纪要）没有「云端归档」概念，原样重排一次即可
+        if str(old.kind or TaskKind.PIPELINE) != TaskKind.PIPELINE:
+            return await self.enqueue(
+                old.project_id, from_stage=start, kind=old.kind, ref_id=old.ref_id
+            )
         if files.read_stage(Stage.TRANSCRIBE) and files.asr_raw.exists():
             start = Stage.PARSE
             log.info("检测到已归档云端结果，重试从阶段④开始（零付费）task=%s", task_id)
@@ -220,8 +236,9 @@ class TaskOrchestrator:
                     "status": task.status,
                     "error_code": task.error_code,
                     "error": task.error,
-                    "poll_count": task.poll_count,
-                    "started_at": task.started_at,
+                   "poll_count": task.poll_count,
+                    "kind": task.kind,
+                   "started_at": task.started_at,
                 }
                 if task
                 else None
@@ -314,6 +331,15 @@ class TaskOrchestrator:
             app_state=self.app,
         )
         self._running_tasks[project_id] = task_id
+        # T-115 场景预设：工程标了场景就用场景阈值覆盖三档认名松紧（未标 → 原样，TC-124）
+        ctx.settings = apply_scene(ctx.settings, proj.scene)
+        ctx.scene = str(proj.scene or "")
+
+        # 作业分流：复核/纪要只跑一步，不推进阶段、不改工程终态（《05》§4.3）
+        kind = str(row.kind or TaskKind.PIPELINE)
+        if kind != TaskKind.PIPELINE:
+            await self._run_job(ctx, task_id, kind)
+            return
         repo_projects.set_status(project_id, "processing", error=None)
 
         start_stage = max(1, int(row.stage or 1))
@@ -382,6 +408,54 @@ class TaskOrchestrator:
         if isinstance(raw, dict):
             return StageResult(detail=raw)
         return StageResult()
+
+    async def _run_job(self, ctx: TaskContext, task_id: str, kind: str) -> None:
+        """非流水线作业：单步执行完就结束。
+
+        与流水线的三条刻意差异：
+          * 不改工程状态（复核只追加「疑似错分」标记，不把已定稿的工程打回 processing）；
+          * 不写 last_stage（断点续跑锚点不能动）；
+          * 失败只标任务失败 —— 工程数据仍然完好，不让用户以为工程坏了。
+        """
+
+        stage = STAGE_RECHECK if kind == TaskKind.RECHECK.value else STAGE_NOTES
+        try:
+            if kind == TaskKind.RECHECK.value:
+                from src.voice import recheck
+
+                result = await recheck.run(ctx)
+            else:
+                from src.notes import runner
+
+                result = await runner.run(ctx)
+        except VoiceScribeError as exc:
+            self._job_failed(ctx, stage, exc)
+            return
+        except Exception as exc:
+            log.exception("作业未预期异常 task=%s kind=%s", task_id, kind)
+            self._job_failed(ctx, stage, classify(exc))
+            return
+
+        ctx.files.write_stage(stage, ok=True, detail=result)
+        repo_projects.finish_task(task_id, TaskStatus.SUCCEEDED)
+        self._emit(ctx, stage, 1.0, {"done": True, **result})
+        log.info("作业完成 project=%s kind=%s", ctx.project_id, kind)
+
+    def _job_failed(self, ctx: TaskContext, stage: int, err: VoiceScribeError) -> None:
+        repo_projects.finish_task(
+            ctx.task_id, TaskStatus.FAILED, error_code=str(err.error_code), error=err.message
+        )
+        self._emit(
+            ctx,
+            stage,
+            0.0,
+            {
+                "failed": True,
+                "error_code": str(err.error_code),
+                "message": err.message,
+                "retryable": err.retryable,
+            },
+        )
 
     def _handle_failure(self, ctx: TaskContext, stage: int, err: VoiceScribeError, t0: int) -> None:
         log.error(
@@ -470,9 +544,14 @@ def _lo(stage: int) -> float:
     return STAGE_PROGRESS.get(int(stage), (0.0, 1.0))[0]
 
 
-def est_cost_yuan(duration_ms: int) -> float:
-    """0.8 元/小时 × 音频时长（《00》§V7 实测计费口径）。"""
+def est_cost_yuan(duration_ms: int, kind: str = TaskKind.PIPELINE) -> float:
+    """0.8 元/小时 × 音频时长（《00》§V7 实测计费口径）。
 
+    复核 / 纪要作业不碰云端转写 → 永远 ¥0（防止将来有人在免费作业上也记一笔）。
+    """
+
+    if str(kind) != TaskKind.PIPELINE:
+        return 0.0
     if duration_ms <= 0:
         return 0.0
     return round(duration_ms / 3600_000.0 * ASR_PRICE_YUAN_PER_HOUR, 4)

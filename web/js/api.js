@@ -121,6 +121,16 @@ export const VS = {
   resolveMergeHint: (pid, hid, action) =>
     api.post(`/api/projects/${pid}/merge-hints/${hid}/resolve`, { action }),
 
+  // S2 分离质检（T-111/T-112/T-117/T-118）：先看矩阵与建议，动手与否由用户点。
+  separationReport: (pid) => api.get(`/api/projects/${pid}/separation-report`),
+  /** 并组：a、b 是本录音内的 speaker_raw 编号（不是声纹库 id）。 */
+  groupMerge: (pid, a, b) => api.post(`/api/speakers/groups/${pid}/merge`, { a, b }),
+  /** 拆组：uids 为空则后端现算 2-means 建议；uids 是被拆出去那一侧。 */
+  groupSplit: (pid, raw, uids) =>
+    api.post(`/api/speakers/groups/${pid}/${raw}/split`, uids ? { uids } : {}),
+  /** 逐句复核（T-111）：kind=recheck，纯本地计算，永远 ¥0。 */
+  recheck: (pid) => api.post(`/api/projects/${pid}/recheck`, {}),
+
   speakers: (includeArchived = false) => api.get(`/api/speakers?include_archived=${includeArchived}`),
   speaker: (sid) => api.get(`/api/speakers/${sid}`),
   sampleAudioUrl: (sid, sampleId) => `/api/speakers/${sid}/samples/${sampleId}/audio`,
