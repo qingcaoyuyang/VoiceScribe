@@ -27,6 +27,12 @@
     </div>
 
     <div class="grid grid-2">
+      <!-- 概览（T-155）：一眼看清系统状态，全部复用既有只读端点，不新增后端 -->
+      <section class="card" id="card-overview" style="grid-column:1 / -1;">
+        <h2 style="margin-top:0;">概览</h2>
+        <div id="overview"></div>
+      </section>
+
       <section class="card">
         <h2 style="margin-top:0;">声纹判定阈值</h2>
         <p class="small muted">
@@ -44,9 +50,30 @@
       <section class="card">
         <h2 style="margin-top:0;">云端成本审计</h2>
         <p class="small muted">
-          只有阶段③「云端转写」计费（0.8 元/小时）。重试已归档的工程不会重复付费。
+          转写按 0.8 元/小时计费，重试已归档的工程不重复付费；纪要按你的 Provider 单价计费。
+          「本月合计」只算 AI（大模型）花费，超过下面的月度预算会在工程页顶部提示。
         </p>
         <div id="costs"></div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn ghost sm" id="btn-calls" title="回看每次 AI 调用的请求与回复">AI 交互记录</button>
+        </div>
+      </section>
+
+      <!-- Provider 自备（T-124）：纪要走你自己的大模型，密钥加密落库 -->
+      <section class="card" style="grid-column:1 / -1;">
+        <h2 style="margin-top:0;">纪要大模型（Provider）</h2>
+        <p class="small muted">
+          纪要由你自己的大模型生成，只需一个兼容 OpenAI 的地址。密钥用 AES-GCM 加密落库，
+          界面只显示打码摘要，交互记录里也只有请求体（不含 Authorization 头）。
+          「测试 JSON」是关键一步：能聊天但吐不出合法 JSON 的模型，纪要会失败。
+        </p>
+        <div id="providers"></div>
+        <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">
+          <button class="btn primary sm" id="btn-provider-new">＋ 新增 Provider</button>
+          <button class="btn ghost sm" id="btn-preset-ark">火山方舟 ARK 模板</button>
+          <button class="btn ghost sm" id="btn-preset-deepseek">DeepSeek 模板</button>
+          <button class="btn ghost sm" id="btn-preset-ollama">本地 Ollama 模板</button>
+        </div>
       </section>
 
       <section class="card">

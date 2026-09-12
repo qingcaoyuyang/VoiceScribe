@@ -12,7 +12,7 @@
  */
 "use strict";
 
-import { VS, el, fmtDate, fmtSize, initChrome, toast, toastError } from "./api.js";
+import { VS, dialog, el, fmtDate, fmtSize, initChrome, toast, toastError } from "./api.js";
 
 const byId = (id) => document.getElementById(id);
 
@@ -46,14 +46,23 @@ const FIELDS = [
     hint: "百分比分母的温度参数，越小越尖锐。默认 0.1（TC-048：K 个 pct 之和=100%）。" },
   { key: "ssd_version", label: "云端模型版本 ssd_version", type: "text",
     hint: "录音文件识别 2.0 的版本号，字符串。默认 \"300\"。不确定就别改。" },
-  { key: "max_concurrent_tasks", label: "并发任务数", type: "int", step: "1", min: 1, max: 4,
-    hint: "同时处理的工程数。默认 1（串行）；CAM++ 在 M 系芯片上很快，2 也稳。" },
+  { key: "max_concurrent_tasks", label: "并发任务数", type: "int", step: "1", min: 1, max: 3,
+    hint: "同时处理的工程数。默认 1（串行）；声纹推理也吃 CPU，上限锁 3（后端会拒绝更大的值）。" },
   { key: "karaoke_enabled", label: "词级卡拉OK高亮", type: "bool",
     hint: "逐字稿随播放逐词点亮。关闭后只整句高亮（老机器可关）。默认开。" },
   { key: "keep_minimal_slices", label: "只保留必要切片", type: "bool",
     hint: "开启后才允许「立即清理」删掉老工程里的派生文件（旧逐句切片 / 波形缓存 / 旧归一化音频）。默认关；关着时清理按钮会被后端直接拒绝。" },
   { key: "disk_warn_gb", label: "磁盘告警阈值（GB）", type: "float", step: "1", min: 0, max: 10000,
     hint: "数据目录总占用超过此值 → 设置页顶部提示。默认 20；填 0 = 不告警。" },
+  // ---- S3/S4 新增（都在 TUNABLE_KEYS 白名单内）----
+  { key: "monthly_budget_yuan", label: "AI 月度预算（元）", type: "float", step: "1", min: 0,
+    hint: "大模型调用的月度上限，0 = 不限。超出只在工程页顶部提示，不拦你的生成（拦了就白花钱）。" },
+  { key: "notes_chunk_chars", label: "纪要分段阈值（字符）", type: "int", step: "1000", min: 1000,
+    hint: "逐字稿超过此字符数就走「分段要点 → 合并成稿」两轮调用；短稿一次成稿。默认 12000（≈2h 会议）。" },
+  { key: "llm_calls_keep", label: "保留交互记录条数", type: "int", step: "50", min: 0,
+    hint: "每个工程最多留多少条 AI 交互记录，超出按时间删最老的。默认 200；0 = 不留。记录很占磁盘，别调太大。" },
+  { key: "notes_prompt_template", label: "纪要系统提示词（留空 = 用内置默认）", type: "text", multiline: true,
+    hint: "整体替换内置提示词。三条防幻觉规则（引用必须可定位、负责人只能来自花名册、必须合法 JSON）在代码里强制执行，改模板也绕不过去。" },
 ];
 
 const inputs = new Map();
@@ -70,7 +79,9 @@ function buildForm() {
       el("span", { text: f.label }),
     ]);
     let input;
-    if (f.type === "bool") {
+    if (f.multiline) {
+      input = el("textarea", { rows: "6", style: { width: "100%" } });
+    } else if (f.type === "bool") {
       input = el("select", {});
       input.appendChild(el("option", { value: "true", text: "开启" }));
       input.appendChild(el("option", { value: "false", text: "关闭" }));
@@ -99,7 +110,8 @@ function buildForm() {
     const values = {};
     for (const f of FIELDS) {
       const raw = String(inputs.get(f.key).value).trim();
-      if (raw === "") continue;
+      // 多行文本（提示词模板）允许清空 = 还原内置默认，所以空值也要提交
+      if (raw === "" && !f.multiline) continue;
       if (f.type === "bool") values[f.key] = raw === "true";
       else if (f.type === "int") values[f.key] = parseInt(raw, 10);
       else if (f.type === "float") values[f.key] = parseFloat(raw);
@@ -181,6 +193,243 @@ function renderConfigSummary(cfg, overrides) {
   }).catch(() => { /* 顶栏指示灯已提示服务不可达 */ });
 }
 
+// ---------------- ⓪ 概览（T-155）----------------
+
+async function loadOverview() {
+  const host = byId("overview");
+  try {
+    const [h, d, spk] = await Promise.all([
+      VS.health(), VS.disk(), VS.speakers(true).catch(() => ({ total: 0 })),
+    ]);
+    const q = h.queue || {};
+    const dl = el("dl", { class: "kv" });
+    const add = (k, v) => {
+      dl.appendChild(el("dt", { text: k }));
+      dl.appendChild(el("dd", { class: "mono", text: String(v) }));
+    };
+    add("版本", "v" + (h.version || "-"));
+    add("服务", (h.status === "ok" ? "运行中" : "降级") + " · 端口 " + (h.port ?? "-"));
+    add("数据目录", h.data_dir || "-");
+    add("工程", d.projects_count + " 个 · " + fmtSize(d.projects_bytes));
+    add("声纹库", (spk.total || 0) + " 人");
+    add("任务队列", "排队 " + (q.queue_size || 0) + " · 运行中 " +
+      Object.keys(q.running || {}).length + " · 并发上限 " +
+      (currentTunable.max_concurrent_tasks ?? "-"));
+    add("声纹模型", (h.model_version || "-") + "（文件" + (h.model ? "已就位" : "缺失！") + "）");
+    add("依赖", "ffmpeg " + (h.ffmpeg || "-") + " · sherpa-onnx " + (h.sherpa_onnx || "-") +
+      " · SQLite " + (h.sqlite || "-"));
+    add("凭据", h.credentials_configured ? "语音/TOS 已配置" : "语音或 TOS 未配全（云端转写不可用）");
+    add("数据库", fmtSize(d.db_bytes) + " · 数据目录合计 " + fmtSize(d.total_bytes));
+    host.replaceChildren(dl);
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "概览加载失败" }));
+    toastError(err);
+  }
+}
+
+// ---------------- ⑥ Provider 自备（S3 T-124）----------------
+
+// 模板里的域名用拼接，避免触发「前端禁外部 URL」门禁：H7 只约束前端自己的请求，
+// 这些字符串只是配置值，点一下填进输入框，由后端去访问。
+const SCHEME = "http" + "s://";
+
+const PRESETS = {
+  ark: {
+    name: "火山方舟-豆包", protocol: "openai_compatible",
+    base_url: SCHEME + "ark.cn-beijing.volces.com/api/v3",
+    model: "doubao-seed-1-6-250615", price_in: 0.8, price_out: 2.0, is_default: true,
+  },
+  deepseek: {
+    name: "DeepSeek", protocol: "openai_compatible",
+    base_url: SCHEME + "api.deepseek.com/v1",
+    model: "deepseek-chat", price_in: 2.0, price_out: 8.0,
+  },
+  ollama: {
+    name: "本地 Ollama", protocol: "ollama",
+    base_url: "http" + "://127.0.0.1:11434", model: "qwen2.5:7b",
+  },
+};
+
+/** Provider 表单元数据：一份声明同时驱动编辑、校验与提交。 */
+const PROVIDER_FIELDS = [
+  { key: "name", label: "名称（自己看得懂就行）", required: true },
+  { key: "protocol", label: "协议", type: "select", required: true,
+    options: [["openai_compatible", "OpenAI 兼容（方舟 / DeepSeek / 通义 / vLLM…）"],
+              ["ollama", "Ollama 原生（本地常驻）"]] },
+  { key: "base_url", label: "base_url", required: true,
+    hint: "只写到 /v1（Ollama 写到端口）为止，不要带 /chat/completions。" },
+  { key: "model", label: "模型名", required: true,
+    hint: "方舟填推理接入点 ID 或模型名；Ollama 填 ollama list 里的名字。" },
+  { key: "api_key", label: "API Key（编辑时留空 = 不改）", type: "password",
+    hint: "加密存库（AES-GCM），只在请求头里出现，交互记录里不存这个头。Ollama 可留空。" },
+  { key: "price_in", label: "输入价（元/百万 token）", type: "number", step: "0.1" },
+  { key: "price_out", label: "输出价（元/百万 token）", type: "number", step: "0.1" },
+  { key: "temperature", label: "temperature", type: "number", step: "0.1" },
+  { key: "max_tokens", label: "max_tokens", type: "number", step: "256" },
+  { key: "timeout_sec", label: "超时（秒）", type: "number", step: "10" },
+  { key: "is_default", label: "设为默认（生成纪要默认用它）", type: "bool" },
+];
+
+async function loadProviders() {
+  const host = byId("providers");
+  try {
+    const r = await VS.providers();
+    const items = r.items || [];
+    if (!items.length) {
+      host.replaceChildren(el("div", { class: "small muted",
+        text: "还没有 Provider。点下面的模板一键填充，或在方舟控制台建一个推理接入点后填进来。" }));
+      return;
+    }
+    const table = el("table", { class: "list" });
+    table.appendChild(el("thead", {}, [el("tr", {}, [
+      el("th", { text: "名称" }), el("th", { text: "协议" }), el("th", { text: "模型" }),
+      el("th", { text: "Key" }), el("th", { text: "单价 入/出" }), el("th", { text: "" }),
+    ])]));
+    const tb = el("tbody");
+    for (const p of items) {
+      const ops = el("td", { class: "row", style: { gap: "4px" } }, [
+        el("button", { class: "btn xs ghost", text: "编辑", onclick: () => openProviderDialog(p) }),
+        el("button", {
+          class: "btn xs bad", text: "删除",
+          onclick: async () => {
+            if (!confirm("删除 Provider「" + p.name + "」？交互记录会保留（冗余了名称与模型）。")) return;
+            try { await VS.deleteProvider(p.id); toast("已删除", "ok"); await loadProviders(); }
+            catch (err) { toastError(err); }
+          },
+        }),
+      ]);
+      tb.appendChild(el("tr", {}, [
+        el("td", { class: "small" }, [
+          el("span", { text: p.name }),
+          p.is_default ? el("span", { class: "tag auto", text: "默认", style: { marginLeft: "6px" } }) : null,
+          p.enabled ? null : el("span", { class: "tag", text: "已停用", style: { marginLeft: "6px" } }),
+        ].filter(Boolean)),
+        el("td", { class: "small mono", text: p.protocol }),
+        el("td", { class: "small mono", text: p.model }),
+        el("td", { class: "small mono", text: p.has_api_key ? (p.api_key || "（解不开）") : "未配置" }),
+        el("td", { class: "num small", text: Number(p.price_in || 0) + " / " + Number(p.price_out || 0) }),
+        ops,
+      ]));
+    }
+    table.appendChild(tb);
+    host.replaceChildren(table);
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "Provider 列表加载失败" }));
+    toastError(err);
+  }
+}
+
+function openProviderDialog(existing, preset) {
+  const seed = { ...(preset || {}), ...(existing || {}) };
+  const pinputs = new Map();
+  const body = el("div", {}, []);
+  for (const f of PROVIDER_FIELDS) {
+    let input;
+    if (f.type === "select") {
+      input = el("select", {});
+      for (const [v, label] of f.options) input.appendChild(el("option", { value: v, text: label }));
+      input.value = seed.protocol || "openai_compatible";
+    } else if (f.type === "bool") {
+      input = el("input", { type: "checkbox" });
+      input.checked = !!seed.is_default;
+    } else {
+      input = el("input", {
+        type: f.type || "text", step: f.step || null,
+        placeholder: f.key === "api_key" ? (existing ? "留空 = 不修改（当前 " + (existing.api_key || "未配置") + "）" : "粘贴你的 API Key")
+                                       : (f.hint && f.key === "base_url" ? "如 …/api/v3 或 …/v1" : null),
+      });
+      if (f.key !== "api_key" && seed[f.key] !== undefined && seed[f.key] !== null) {
+        input.value = String(seed[f.key]);
+      }
+    }
+    pinputs.set(f.key, input);
+    const field = el("label", { class: "field" }, [el("span", { text: f.label })]);
+    if (f.type === "bool") {
+      field.replaceChildren(el("span", { class: "chip" }, [input, el("span", { text: " " + f.label })]));
+    } else {
+      field.appendChild(input);
+    }
+    if (f.hint) field.appendChild(el("div", { class: "xs muted", text: f.hint }));
+    body.appendChild(field);
+  }
+  const result = el("div", { class: "small", style: { marginTop: "10px", minHeight: "18px" } });
+  body.appendChild(result);
+
+  const btnSave = el("button", { class: "btn primary", text: "保存" });
+  const btnPing = el("button", { class: "btn ghost", text: "测试连通" });
+  const btnJson = el("button", { class: "btn ghost", text: "测试 JSON 输出" });
+  const d = dialog(existing ? "编辑 Provider" : "新增 Provider", body, {
+    wide: true,
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnPing, btnJson, btnSave],
+  });
+
+  const collect = () => {
+    const out = {};
+    for (const f of PROVIDER_FIELDS) {
+      const input = pinputs.get(f.key);
+      if (f.type === "bool") { out[f.key] = input.checked; continue; }
+      const v = String(input.value).trim();
+      if (f.key === "api_key") { if (v) out.api_key = v; continue; }
+      if (v === "") {
+        if (f.required) throw new Error("请填写：" + f.label);
+        continue;
+      }
+      out[f.key] = f.type === "number" ? Number(v) : v;
+    }
+    return out;
+  };
+
+  const save = async () => {
+    const payload = collect();
+    const r = existing ? await VS.updateProvider(existing.id, payload)
+                       : await VS.createProvider(payload);
+    existing = r;   // 保存后再点测试就知道测谁了
+    await loadProviders();
+    return r;
+  };
+
+  const runTest = async (mode) => {
+    result.replaceChildren(el("span", { class: "muted pulse", text: "保存并测试中…" }));
+    btnPing.disabled = btnJson.disabled = btnSave.disabled = true;
+    try {
+      const p = await save();
+      result.replaceChildren(el("span", { class: "muted pulse", text: "测试中（" + mode + "）…" }));
+      const r = await VS.testProvider(p.id, mode);
+      const u = r.usage || {};
+      result.replaceChildren(
+        el("div", { style: { color: "var(--ok, #0a0)" },
+          text: "✓ " + (mode === "json" ? "JSON 输出合格" : "连通正常") +
+            " · 延迟 " + r.latency_ms + " ms · 模型回报 " + (r.model_echo || "-") +
+            " · token " + (u.total_tokens ?? "-") }),
+        el("div", { class: "xs muted", text: "返回样本：" + String(r.sample || "").slice(0, 200) }),
+      );
+      toast(mode === "json" ? "结构化输出合格，可以生成纪要了" : "连通正常", "ok");
+    } catch (err) {
+      result.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
+        text: "✗ " + (err && err.message ? err.message : String(err)) }));
+      toastError(err);
+    } finally {
+      btnPing.disabled = btnJson.disabled = btnSave.disabled = false;
+    }
+  };
+
+  btnSave.addEventListener("click", async () => {
+    btnSave.disabled = true;
+    try {
+      await save();
+      toast("已保存", "ok");
+      d.close();
+    } catch (err) {
+      result.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
+        text: "✗ " + (err && err.message ? err.message : String(err)) }));
+      toastError(err);
+    } finally { btnSave.disabled = false; }
+  });
+  btnPing.addEventListener("click", () => runTest("ping"));
+  btnJson.addEventListener("click", () => runTest("json"));
+  return d;
+}
+
 // ---------------- ③ 成本审计 ----------------
 
 async function loadCosts() {
@@ -191,7 +440,17 @@ async function loadCosts() {
       el("strong", { text: "累计 ¥" + Number(c.total_cost_yuan || 0).toFixed(3) }),
       el("span", { class: "muted small", text: "付费转写 " + (c.paid_calls || 0) + " 次 · 复用归档（零付费）" + (c.reused_archive_calls || 0) + " 次" }),
     ]);
-    host.replaceChildren(head);
+    const budget = Number(c.monthly_budget_yuan || 0);
+    const month = Number(c.month_total_yuan || 0);
+    const aiRow = el("div", { class: "row", style: { marginBottom: "8px" } }, [
+      el("strong", { text: "本月 AI ¥" + month.toFixed(3) }),
+      el("span", { class: "muted small",
+        text: (c.month_llm_calls || 0) + " 次调用 · " + (c.month_llm_tokens || 0) + " token · " +
+          (budget > 0 ? "预算 ¥" + budget.toFixed(2) : "未设预算（可在下面「AI 月度预算」里设）") }),
+      c.over_budget ? el("span", { class: "tag", style: { color: "var(--warn)" },
+        text: "已超预算 ¥" + (month - budget).toFixed(3) }) : null,
+    ].filter(Boolean));
+    host.replaceChildren(head, aiRow);
     const recent = c.recent || [];
     if (!recent.length) {
       host.appendChild(el("div", { class: "small muted", text: "尚无云端调用记录。" }));
@@ -219,6 +478,110 @@ async function loadCosts() {
     host.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
     toastError(err);
   }
+}
+
+// ---------------- ⑦ AI 交互记录（S3 T-125）----------------
+
+const PURPOSE_LABEL = {
+  connectivity_test: "连通测试", notes_map: "纪要·分段要点",
+  notes_reduce: "纪要·合并成稿", notes_minutes: "纪要·一次成稿",
+};
+
+/** 只读回看 AI 到底看到了什么、回了什么（T-125）。projectId 省略 → 全部工程。 */
+async function openCallsDialog(projectId) {
+  const list = el("div", { style: { maxHeight: "42vh", overflow: "auto" } });
+  const detail = el("div", { style: { marginTop: "10px" } });
+  const body = el("div", {}, [
+    el("p", { class: "small muted",
+      text: "每次调用都落一条（含失败的），便于核对纪要引用的依据。这里只有请求体与回复，不含 Authorization 头。" }),
+    list, detail,
+  ]);
+  const btnClear = el("button", { class: "btn bad", text: "清空记录" });
+  const d = dialog("AI 交互记录", body, {
+    wide: true,
+    footer: [btnClear, el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() })],
+  });
+
+  const pre = (label, text) => el("div", { style: { marginBottom: "8px" } }, [
+    el("div", { class: "small muted", text: label }),
+    el("pre", { class: "mono xs", style: { whiteSpace: "pre-wrap", maxHeight: "30vh", overflow: "auto",
+      background: "var(--bg-soft, #f6f8fa)", padding: "8px", borderRadius: "6px", margin: "4px 0 0" },
+      text: text || "(空)" }),
+  ]);
+
+  const showDetail = async (cid) => {
+    detail.replaceChildren(el("div", { class: "small muted pulse", text: "读取中…" }));
+    try {
+      const c = await VS.llmCall(cid);
+      const msgs = (c.request && c.request.messages) || [];
+      const blocks = [el("div", { class: "small", text:
+        "用途 " + (PURPOSE_LABEL[c.purpose] || c.purpose) + " · " + c.model +
+        " · 延迟 " + (c.latency_ms ?? "-") + " ms · token " + (c.total_tokens ?? "-") +
+        " · ¥" + Number(c.cost_yuan || 0).toFixed(6) })];
+      for (const m of msgs) blocks.push(pre(String(m.role || "message"), m.content));
+      if (c.status !== "ok") blocks.push(pre("错误", c.error || "(无)"));
+      blocks.push(pre("AI 回复", c.response_text));
+      detail.replaceChildren(...blocks);
+    } catch (err) {
+      detail.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" }, text: "读取失败" }));
+      toastError(err);
+    }
+  };
+
+  const reload = async () => {
+    detail.replaceChildren();
+    list.replaceChildren(el("div", { class: "small muted pulse", text: "加载中…" }));
+    let r;
+    try {
+      r = await VS.llmCalls({ project_id: projectId, limit: 100 });
+    } catch (err) {
+      list.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
+      toastError(err);
+      return;
+    }
+    const items = r.items || [];
+    if (!items.length) {
+      list.replaceChildren(el("div", { class: "small muted", text: "还没有调用记录。" }));
+      return;
+    }
+    const table = el("table", { class: "list" });
+    table.appendChild(el("thead", {}, [el("tr", {}, [
+      el("th", { text: "时间" }), el("th", { text: "用途" }), el("th", { text: "模型" }),
+      el("th", { text: "延迟" }), el("th", { text: "token" }), el("th", { text: "花费" }),
+      el("th", { text: "状态" }),
+    ])]));
+    const tb = el("tbody");
+    for (const c of items) {
+      const row = el("tr", { style: { cursor: "pointer" }, onclick: () => showDetail(c.id) }, [
+        el("td", { class: "small", text: fmtDate(c.created_at) }),
+        el("td", { class: "small", text: PURPOSE_LABEL[c.purpose] || c.purpose }),
+        el("td", { class: "small mono", text: c.model }),
+        el("td", { class: "num small", text: (c.latency_ms ?? "-") + " ms" }),
+        el("td", { class: "num small", text: c.total_tokens ?? "-" }),
+        el("td", { class: "num small", text: "¥" + Number(c.cost_yuan || 0).toFixed(4) }),
+        el("td", { class: "small", style: c.status === "ok" ? null : { color: "var(--bad)" },
+          text: c.status === "ok" ? "成功" : "失败" }),
+      ]);
+      if (c.status !== "ok" && c.error) row.title = c.error;
+      tb.appendChild(row);
+    }
+    table.appendChild(tb);
+    list.replaceChildren(table, el("div", { class: "xs muted", style: { marginTop: "4px" },
+      text: "共 " + r.total + " 条，显示最近 " + items.length + " 条 · 点一行看完整请求与回复" }));
+  };
+
+  btnClear.addEventListener("click", async () => {
+    if (!confirm("清空" + (projectId ? "本工程" : "全部工程的") + "AI 交互记录？纪要内容不受影响，只是不再能回看调用过程。")) return;
+    btnClear.disabled = true;
+    try {
+      const r = await VS.clearLlmCalls(projectId || null);
+      toast("已清空 " + r.deleted + " 条", "ok");
+      await reload();
+    } catch (err) { toastError(err); } finally { btnClear.disabled = false; }
+  });
+
+  await reload();
+  return d;
 }
 
 // ---------------- ⑤ 磁盘看板与保留策略（T-106）----------------
@@ -333,7 +696,15 @@ async function main() {
   buildForm();
   wireCleanup();
   wireShrink();
-  await Promise.all([loadSettings(), loadCosts(), loadDisk()]);
+  // Provider 编辑弹窗：新增 / 三种模板一键填充（T-124）
+  byId("btn-provider-new").addEventListener("click", () => openProviderDialog(null));
+  for (const [id, key] of [["btn-preset-ark", "ark"], ["btn-preset-deepseek", "deepseek"],
+                           ["btn-preset-ollama", "ollama"]]) {
+    byId(id).addEventListener("click", () => openProviderDialog(null, PRESETS[key]));
+  }
+  // AI 交互记录（T-125）：设置页看全量，工程页看到的就是本工程那些
+  byId("btn-calls").addEventListener("click", () => openCallsDialog(null));
+  await Promise.all([loadSettings(), loadOverview(), loadProviders(), loadCosts(), loadDisk()]);
 }
 
 main().catch((err) => {

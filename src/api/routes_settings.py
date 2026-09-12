@@ -15,7 +15,7 @@ from src.api.schemas import SettingsPutBody, ok, vs
 from src.config import TUNABLE_KEYS, apply_db_overrides
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest
-from src.storage import db, repo_projects, repo_utterances
+from src.storage import db, repo_llm, repo_projects, repo_utterances
 from src.storage.files import global_disk_stats, shrink_legacy_derived
 from src.util.ids import now_sec
 
@@ -86,9 +86,26 @@ async def put_settings(request: Request, body: SettingsPutBody) -> dict[str, Any
 
 @router.get("/api/settings/costs")
 async def get_costs(request: Request) -> dict[str, Any]:
-    """付费审计（asr_calls 汇总）：总花费、付费次数、复用归档次数、最近明细。"""
+    """付费审计：ASR 累计与最近明细 + AI（LLM）本月合计与预算（S4 T-143）。
 
-    return ok(repo_projects.costs_summary())
+    「本月合计」指 AI 花费 —— 预算是给大模型调用设的（monthly_budget_yuan）。
+    ASR 是按时长固定计费，超预算也只提示、不拦（拦了就丢掉用户已经付钱的转写）。
+    """
+
+    st = vs(request)
+    out: dict[str, Any] = repo_projects.costs_summary()
+    llm = repo_llm.spend_summary(since_sec=repo_llm.month_start_sec())
+    budget = float(st.settings.monthly_budget_yuan or 0.0)
+    out.update({
+        "calls": out["paid_calls"],
+        "reused": out["reused_archive_calls"],
+        "month_total_yuan": llm["cost_yuan"],
+        "month_llm_calls": llm["calls"],
+        "month_llm_tokens": llm["tokens"],
+        "monthly_budget_yuan": budget,
+        "over_budget": bool(budget > 0 and llm["cost_yuan"] > budget),
+    })
+    return ok(out)
 
 
 # ---------------- 磁盘看板与保留策略（T-106）----------------

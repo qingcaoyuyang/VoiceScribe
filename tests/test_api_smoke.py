@@ -198,6 +198,9 @@ def test_project_list_and_detail(client: TestClient, pid: str) -> None:
     assert full["match_states"]["short_follow"] == SHORT_SEGS
     assert full["last_task"] is not None and full["last_task"]["status"] == "succeeded"
     assert full["last_task"]["stage"] == 8
+    # T-142：详情页带各阶段耗时（面板据此汇总），数据来自 stage_<n>.json
+    assert [s["stage"] for s in full["stages"]] == [3, 4, 5, 6, 7, 8]
+    assert all(isinstance(s["elapsed_ms"], int) for s in full["stages"])
 
 
 def test_project_detail_unknown_is_404(client: TestClient) -> None:
@@ -1345,6 +1348,10 @@ def test_costs_summary_counts_reuse_not_payment(client: TestClient) -> None:
     assert d["paid_calls"] == 0
     assert d["reused_archive_calls"] >= 1
     assert isinstance(d["recent"], list)
+    # T-143 成本看板：ASR 累计（上）+ AI 本月（下），预算默认 0 = 不限
+    assert d["calls"] == d["paid_calls"] and d["reused"] == d["reused_archive_calls"]
+    assert d["month_total_yuan"] == 0.0 and d["month_llm_calls"] == 0
+    assert d["monthly_budget_yuan"] == 0.0 and d["over_budget"] is False
 
 
 # ================= P5：导出 / 导入（放最后：会新建工程）=================

@@ -49,6 +49,20 @@ export const api = {
   del: (p) => request("DELETE", p),
 };
 
+/** 文件下载（三种导出共用一个实现）：文件名以后端 content-disposition 为准。 */
+async function downloadFile(path, fallbackName, method = "GET") {
+  const res = await request(method, path, { raw: true });
+  if (!res.ok) {
+    let msg = "导出失败";
+    try { msg = (await res.json()).message || msg; } catch { /* 保持默认文案 */ }
+    throw new ApiError({ message: msg }, res.status);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+  return { blob, filename: m ? decodeURIComponent(m[1]) : fallbackName };
+}
+
 // ---------------- 端点封装（与《03》§3.10 的 32 条一一对应） ----------------
 
 export const VS = {
@@ -68,27 +82,10 @@ export const VS = {
   patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
   importProject: (form) => api.postForm("/api/projects/import", form),
-  exportProject: async (pid) => {
-    const res = await request("POST", `/api/projects/${pid}/export`, { raw: true });
-    if (!res.ok) throw new ApiError({ message: "导出失败" }, res.status);
-    const blob = await res.blob();
-    const cd = res.headers.get("content-disposition") || "";
-    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-    return { blob, filename: m ? decodeURIComponent(m[1]) : "project.vsproj" };
-  },
+  exportProject: (pid) => downloadFile(`/api/projects/${pid}/export`, "project.vsproj", "POST"),
   /** 导出全篇逐字稿（优化点2）：fmt = "txt" | "pdf"，文件名由后端按工程名下发。 */
-  exportTranscript: async (pid, fmt) => {
-    const res = await request("GET", `/api/projects/${pid}/export/transcript.${fmt}`, { raw: true });
-    if (!res.ok) {
-      let msg = "导出失败";
-      try { msg = (await res.json()).message || msg; } catch { /* 保持默认文案 */ }
-      throw new ApiError({ message: msg }, res.status);
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get("content-disposition") || "";
-    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-    return { blob, filename: m ? decodeURIComponent(m[1]) : `transcript.${fmt}` };
-  },
+  exportTranscript: (pid, fmt) =>
+    downloadFile(`/api/projects/${pid}/export/transcript.${fmt}`, `transcript.${fmt}`),
   /** 重新认名（优化点3）：只重跑声纹比对，库里新增的人认上，不动转写与手动校准。 */
   rematch: (pid) => api.post(`/api/projects/${pid}/rematch`, {}),
 
@@ -160,6 +157,39 @@ export const VS = {
     const s = projectId ? `?project_id=${projectId}` : "";
     return api.post("/api/settings/tos-cleanup" + s, {});
   },
+
+  // ---- S3：Provider 自备（T-124）----
+  providers: () => api.get("/api/llm/providers"),
+  createProvider: (body) => api.post("/api/llm/providers", body),
+  updateProvider: (pid, body) => api.put(`/api/llm/providers/${pid}`, body),
+  deleteProvider: (pid) => api.del(`/api/llm/providers/${pid}`),
+  /** mode = "ping"（连通+鉴权）| "json"（结构化输出能力，纪要强依赖）。 */
+  testProvider: (pid, mode) => api.post(`/api/llm/providers/${pid}/test`, { mode }),
+
+  // ---- S3：AI 交互记录（T-125）----
+  llmCalls: (params = {}) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") q.set(k, v);
+    const s = q.toString();
+    return api.get("/api/llm/calls" + (s ? "?" + s : ""));
+  },
+  llmCall: (cid) => api.get(`/api/llm/calls/${cid}`),
+  clearLlmCalls: (projectId = null) =>
+    api.del("/api/llm/calls" + (projectId ? `?project_id=${projectId}` : "")),
+
+  // ---- S3：纪要（T-127/T-129）----
+  notes: (pid) => api.get(`/api/projects/${pid}/notes`),
+  note: (nid) => api.get(`/api/notes/${nid}`),
+  createNote: (pid, body = {}) => api.post(`/api/projects/${pid}/notes`, body),
+  patchNote: (nid, body) => api.patch(`/api/notes/${nid}`, body),
+  deleteNote: (nid) => api.del(`/api/notes/${nid}`),
+  /** 纪要以 docx 导出（T-131）：只导最近一版 status=="ok" 的成稿。 */
+  exportNotesDocx: (pid) =>
+    downloadFile(`/api/projects/${pid}/export/notes.docx`, "纪要.docx"),
+
+  /** S3 跨工程全文检索（T-130）：命中带工程名与说话人，可直接跳回原工程。 */
+  search: (q, limit = 100) =>
+    api.get(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`),
 };
 
 // ---------------- SSE（断线重连由 EventSource 自身负责，Last-Event-ID 自动带） ----------------

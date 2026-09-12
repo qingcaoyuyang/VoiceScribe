@@ -37,7 +37,7 @@ from src.pipeline.errors import PresignedUrlExpired, VoiceScribeError, classify
 from src.pipeline.events import EventBus, make_event
 from src.storage import files as files_mod
 from src.storage import repo_projects, repo_utterances
-from src.util.ids import new_id, now_sec
+from src.util.ids import new_id, now_sec, utc_ts_ms
 from src.util.timefmt import fmt_duration_cn
 
 log = get_logger(__name__)
@@ -363,6 +363,7 @@ class TaskOrchestrator:
                 return
 
             t0 = now_sec()
+            t0_ms = utc_ts_ms()   # 阶段耗时用毫秒（now_sec 是秒级，快的阶段会恒为 0）
             self._emit(ctx, stage, 0.0, {"started": True})
             repo_projects.update_task(
                 task_id, stage=stage, stage_label=_label(stage), progress=_lo(stage)
@@ -388,7 +389,10 @@ class TaskOrchestrator:
                 self._handle_failure(ctx, stage, err, t0)
                 return
 
-            files.write_stage(stage, ok=True, detail=result.detail)
+            # T-142：耗时随阶段凭证一起落盘 —— 面板读历史工程也能看到每段花了多久
+            files.write_stage(
+                stage, ok=True, detail={**result.detail, "elapsed_ms": utc_ts_ms() - t0_ms}
+            )
             repo_projects.update_project(project_id, last_stage=stage)
             self._emit(ctx, stage, 1.0, {"finished": True, "elapsed_sec": now_sec() - t0,
                                         **result.detail})

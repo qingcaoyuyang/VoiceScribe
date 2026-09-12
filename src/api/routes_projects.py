@@ -156,6 +156,7 @@ async def get_project(request: Request, pid: str) -> dict[str, Any]:
     st = vs(request)
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     view["disk"] = pf.disk_stats() if pf.exists() else None
+    view["stages"] = pf.stage_timings() if pf.exists() else []   # T-142 耗时面板
     return ok(view)
 
 

@@ -189,6 +189,28 @@ class ProjectFiles:
                 out.append(stage)
         return out
 
+    def stage_timings(self) -> list[dict[str, Any]]:
+        """各阶段耗时汇总（T-142，工程详情「耗时」面板）。
+
+        `elapsed_ms` 由编排器写进 stage_<n>.json 的 detail；S4 之前的老工程没有这个键，
+        这里如实给 None（面板显示「—」），不猜、不推算。
+        """
+
+        out: list[dict[str, Any]] = []
+        for stage in range(1, 9):
+            d = self.read_stage(stage)
+            if not d:
+                continue
+            det = d.get("detail") or {}
+            out.append({
+                "stage": stage,
+                "name": d.get("name") or STAGE_LABELS.get(stage, f"stage{stage}"),
+                "ok": d.get("ok") is True,
+                "at": d.get("at"),
+                "elapsed_ms": det.get("elapsed_ms"),
+            })
+        return out
+
 
 def sanitize_ext(ext: str) -> str:
     """扩展名白名单化：去掉点与路径分隔符，只留字母数字（防路径穿越/中文名事故）。"""

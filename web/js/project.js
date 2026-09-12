@@ -26,6 +26,16 @@ import { openGlossaryDialog } from "./glossary.js";
 const PID = pidFromUrl();
 const byId = (id) => document.getElementById(id);
 
+/** 触发浏览器下载（导出逐字稿/纪要/工程包共用）。 */
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: filename });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 // ---------------- 页面状态（单例，随重拉更新）----------------
 const S = {
   project: null,
@@ -37,6 +47,7 @@ const S = {
   list: null,
   progressPanel: null,
   undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
+  costs: null,           // 成本看板（T-143）：本月 AI 花费与预算，用于顶部超预算提示
   filter: { kind: "all", value: null },   // kind: all | speaker | raw | state
   query: "",
 };
@@ -82,18 +93,20 @@ function rawColor(raw) { return PALETTE[((Number(raw) || 1) - 1) % PALETTE.lengt
 
 async function loadAll({ keepScroll = false } = {}) {
   const prev = keepScroll && S.list ? byId("scroller").scrollTop : 0;
-  const [proj, tr, spk, hints, lib] = await Promise.all([
+  const [proj, tr, spk, hints, lib, costs] = await Promise.all([
     VS.getProject(PID),
     VS.transcript(PID, true),
     VS.projectSpeakers(PID),
     VS.mergeHints(PID, true).catch(() => ({ hints: [] })),
     VS.speakers(false).catch(() => ({ items: [] })),
+    VS.costs().catch(() => null),
   ]);
   S.project = proj;
   S.transcript = tr;
   S.spkCards = spk;
   S.hints = hints.hints || [];
   S.library = (lib.items || []).map((s) => ({ id: s.id, name: s.name, color: s.color, archived: s.archived }));
+  S.costs = costs;
   renderHeader();
   renderFilters();
   renderRows();
@@ -270,6 +283,13 @@ function renderHeader() {
     btnHelp,
     pending ? el("span", { class: "tag candidate", text: pending + " 段待确认" }) : null,
     p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
+    // T-143 预算告警：只提示、不拦（正跑着的转写已经花过钱了，拦下来等于白花）
+    S.costs && S.costs.over_budget ? el("span", {
+      class: "tag", style: { color: "var(--warn)" },
+      title: "本月 AI 已花 ¥" + Number(S.costs.month_total_yuan).toFixed(3) +
+             "，预算 ¥" + Number(S.costs.monthly_budget_yuan).toFixed(2),
+      text: "本月 AI 超预算 ¥" + (Number(S.costs.month_total_yuan) - Number(S.costs.monthly_budget_yuan)).toFixed(2),
+    }) : null,
   ].filter(Boolean));
   // 处理中 / 失败：显示进度面板（可续跑）
   const panel = byId("progress-panel");
@@ -702,8 +722,32 @@ function renderInfo() {
     kv.appendChild(el("dt", { text: k }));
     kv.appendChild(el("dd", { text: String(v) }));
   }
-  byId("p-info").replaceChildren(
-    el("h2", { style: { marginTop: "0" }, text: "工程信息" }), kv);
+  const nodes = [el("h2", { style: { marginTop: "0" }, text: "工程信息" }), kv];
+
+  // 阶段耗时（T-142）：数据来自 stage_<n>.json；S4 之前的老工程没有耗时，就整块不显示
+  const stages = (p.stages || []).filter((s) => s.elapsed_ms !== null && s.elapsed_ms !== undefined);
+  if (stages.length) {
+    const total = stages.reduce((a, s) => a + Number(s.elapsed_ms || 0), 0);
+    const t = el("table", { class: "list", style: { marginTop: "10px" } });
+    t.appendChild(el("thead", {}, [el("tr", {}, [
+      el("th", { text: "阶段" }), el("th", { text: "耗时" }),
+    ])]));
+    const tb = el("tbody");
+    for (const s of stages) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { class: "small", text: (s.ok ? "" : "✗ ") + (s.name || ("阶段" + s.stage)) }),
+        el("td", { class: "num small", text: fmtClock(s.elapsed_ms) }),
+      ]));
+    }
+    t.appendChild(tb);
+    nodes.push(
+      el("h2", { style: { fontSize: "14px", marginBottom: "4px" }, text: "处理耗时" }),
+      t,
+      el("div", { class: "xs muted", text: "已记录的阶段合计 " + fmtDur(total) +
+        "（不含排队等待；老工程在 S4 之前没记耗时）" }),
+    );
+  }
+  byId("p-info").replaceChildren(...nodes);
 }
 
 // ---------------- 播放器 + 色块 ----------------
@@ -908,12 +952,7 @@ function wireHeader() {
       btn.textContent = "导出中…";
       try {
         const { blob, filename } = await VS.exportTranscript(PID, fmt);
-        const url = URL.createObjectURL(blob);
-        const a = el("a", { href: url, download: filename });
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        saveBlob(blob, filename);
         toast("已导出逐字稿 " + filename, "ok");
       } catch (err) {
         toastError(err);
@@ -953,12 +992,7 @@ function wireHeader() {
     btn.textContent = "打包中…";
     try {
       const { blob, filename } = await VS.exportProject(PID);
-      const url = URL.createObjectURL(blob);
-      const a = el("a", { href: url, download: filename });
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      saveBlob(blob, filename);
       toast("已导出 " + filename, "ok");
     } catch (err) {
       toastError(err);
@@ -1017,6 +1051,9 @@ function wireHeader() {
   // 批量替换（优化点3）：全工程或当前筛选说话人范围内，子串批量改字
   byId("btn-replace").addEventListener("click", () => openReplaceDialog());
 
+  // 纪要（T-129）：用自备 Provider 把逐字稿整理成摘要/议题/决议/行动项
+  byId("btn-notes").addEventListener("click", () => openNotesDialog());
+
   // 术语表（T-102）：热词随下次转写请求带给云端 ASR，提升专有名词命中率
   byId("btn-glossary").addEventListener("click", () => openGlossaryDialog({
     pid: PID, name: S.project.name, hotwords: S.project.hotwords || [], onSaved: reload,
@@ -1043,6 +1080,222 @@ function wireSearch() {
   q.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { q.value = ""; S.query = ""; applyFilterTo(); }
   });
+}
+
+// ---------------- 纪要（S3 T-129/T-131）----------------
+
+const NOTE_STATUS = { queued: "排队中", running: "生成中", ok: "成稿", failed: "失败" };
+
+/** 引用角标 → 点一下跳回原句并播放（纪要必须能溯源，否则没法核对）。 */
+function citeChip(seq) {
+  const u = ((S.transcript && S.transcript.utterances) || []).find((x) => x.seq === seq);
+  return el("button", {
+    class: "tag", type: "button", text: "#" + seq,
+    title: u ? "第 " + seq + " 句：" + u.text.slice(0, 30) : "逐字稿里没有第 " + seq + " 句",
+    onclick: () => {
+      if (!u) { toast("逐字稿里没有第 " + seq + " 句", "info"); return; }
+      if (S.list) S.list.scrollToUtt(u.id);
+      if (S.player) S.player.seekMs(u.start_ms, { play: true });
+    },
+  });
+}
+
+function citesOf(cites) {
+  const list = Array.isArray(cites) ? cites.filter((x) => Number.isInteger(x)) : [];
+  if (!list.length) return el("span", { class: "xs muted", text: "" });
+  return el("span", { class: "row", style: { gap: "4px", flexWrap: "wrap", flex: "0 0 auto" } },
+    list.map(citeChip));
+}
+
+/**
+ * 纪要编辑器：文本字段就地可改，引用角标只读。
+ * 刻意改的是结构化 content 而不是 markdown —— docx 导出的就是 content，
+ * 只改 markdown 会出现「屏幕上看到的」和「导出的」不一致。
+ */
+function noteEditor(content) {
+  const c = content && typeof content === "object" ? JSON.parse(JSON.stringify(content)) : {};
+  const binds = [];
+  const box = el("div", {});
+  const ta = (obj, key, rows) => {
+    const n = el("textarea", { rows: String(rows || 2), style: { width: "100%", flex: "1" },
+      text: String(obj[key] ?? "") });
+    binds.push([obj, key, n]);
+    return n;
+  };
+  const inp = (obj, key, width) => {
+    const n = el("input", { type: "text", style: { width: width || "100%", flex: "1" },
+      value: String(obj[key] ?? "") });
+    binds.push([obj, key, n]);
+    return n;
+  };
+  const head = (text) => el("div", { class: "small muted", style: { margin: "10px 0 2px" }, text });
+  const withCites = (node, cites) => el("div", {
+    class: "row", style: { alignItems: "flex-start", gap: "6px", marginBottom: "4px" } }, [node, citesOf(cites)]);
+
+  box.appendChild(head("摘要"));
+  box.appendChild(ta(c, "summary", 3));
+
+  c.topics = Array.isArray(c.topics) ? c.topics : [];
+  box.appendChild(head("议题"));
+  for (const t of c.topics) {
+    t.points = Array.isArray(t.points) ? t.points : [];
+    const group = el("div", { style: { marginLeft: "8px", marginBottom: "8px" } }, [inp(t, "title")]);
+    for (const p of t.points) group.appendChild(withCites(ta(p, "text", 2), p.cites));
+    box.appendChild(group);
+  }
+
+  c.decisions = Array.isArray(c.decisions) ? c.decisions : [];
+  if (c.decisions.length) {
+    box.appendChild(head("决议"));
+    for (const dec of c.decisions) box.appendChild(withCites(ta(dec, "text", 2), dec.cites));
+  }
+
+  c.actions = Array.isArray(c.actions) ? c.actions : [];
+  if (c.actions.length) {
+    box.appendChild(head("行动项（负责人 / 截止 / 事项）"));
+    for (const a of c.actions) {
+      box.appendChild(withCites(
+        el("div", { class: "row", style: { gap: "6px", flex: "1" } }, [
+          inp(a, "owner", "100px"), inp(a, "due", "100px"), ta(a, "item", 2),
+        ]), a.cites));
+    }
+  }
+
+  return {
+    node: box,
+    collect() {
+      for (const [obj, key, n] of binds) obj[key] = n.value;
+      return c;
+    },
+  };
+}
+
+async function openNotesDialog() {
+  const listHost = el("div", {});
+  const editHost = el("div", { style: { marginTop: "6px" } });
+  const status = el("div", { class: "small muted", style: { marginTop: "6px" } });
+  const body = el("div", {}, [
+    el("p", { class: "small muted",
+      text: "纪要用你在「设置 → 纪要大模型」里配的 Provider 生成，输入就是这份逐字稿。" +
+            "每条要点都带引用角标，点一下跳回原句播放；在这里改动后保存，导出的 docx 按改后的内容走。" }),
+    listHost, editHost, status,
+  ]);
+  const btnNew = el("button", { class: "btn primary", text: "生成纪要" });
+  const btnExport = el("button", { class: "btn ghost", text: "导出 docx" });
+  const d = dialog("会议纪要", body, {
+    wide: true,
+    footer: [el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }),
+             btnExport, btnNew],
+  });
+
+  const showNote = async (nid) => {
+    editHost.replaceChildren(el("div", { class: "small muted pulse", text: "读取中…" }));
+    try {
+      const n = await VS.note(nid);
+      const ed = noteEditor(n.content);
+      const btnSave = el("button", { class: "btn primary sm", text: "保存修改" });
+      btnSave.addEventListener("click", async () => {
+        btnSave.disabled = true;
+        try {
+          await VS.patchNote(nid, { content: ed.collect() });
+          toast("纪要已保存", "ok");
+          await reload();
+        } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
+      });
+      editHost.replaceChildren(
+        el("div", { class: "row", style: { marginBottom: "4px" } }, [
+          el("strong", { class: "small", text: fmtDate(n.created_at) + " 版 · " + (n.model || "-") }),
+          el("span", { class: "spacer", style: { flex: "1" } }),
+          btnSave,
+        ]),
+        ed.node);
+    } catch (err) {
+      editHost.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
+        text: "纪要读取失败" }));
+      toastError(err);
+    }
+  };
+
+  const del = async (nid) => {
+    if (!confirm("删除这条纪要？导出过的 docx 不受影响。")) return;
+    try { await VS.deleteNote(nid); toast("已删除", "ok"); await reload(); }
+    catch (err) { toastError(err); }
+  };
+
+  const reload = async () => {
+    listHost.replaceChildren(el("div", { class: "small muted pulse", text: "加载中…" }));
+    let r;
+    try {
+      r = await VS.notes(PID);
+    } catch (err) {
+      listHost.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
+      toastError(err);
+      return;
+    }
+    const items = r.items || [];
+    if (!items.length) {
+      editHost.replaceChildren();
+      listHost.replaceChildren(el("div", { class: "small muted",
+        text: "还没有纪要。点「生成纪要」，摘要 / 议题 / 决议 / 行动项一次出齐，每条都带可跳转的引用。" }));
+      return;
+    }
+    const t = el("table", { class: "list" });
+    t.appendChild(el("thead", {}, [el("tr", {}, [
+      el("th", { text: "时间" }), el("th", { text: "模型" }), el("th", { text: "状态" }),
+      el("th", { text: "" }),
+    ])]));
+    const tb = el("tbody");
+    for (const n of items) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { class: "small", text: fmtDate(n.created_at) }),
+        el("td", { class: "small mono", text: n.model || "-" }),
+        el("td", { class: "small", style: n.status === "ok" ? null : { color: "var(--warn)" },
+          text: NOTE_STATUS[n.status] || n.status }),
+        el("td", { class: "row", style: { gap: "4px" } }, [
+          el("button", { class: "btn xs ghost", text: "查看", onclick: () => showNote(n.id) }),
+          el("button", { class: "btn xs bad", text: "删除", onclick: () => del(n.id) }),
+        ]),
+      ]));
+    }
+    t.appendChild(tb);
+    listHost.replaceChildren(t);
+    const first = items.find((n) => n.status === "ok") || items[0];
+    if (first) await showNote(first.id);
+  };
+
+  btnNew.addEventListener("click", async () => {
+    btnNew.disabled = true;
+    status.replaceChildren(el("span", { class: "small muted pulse",
+      text: "已提交，正在生成…（长会议要分段跑，可能要一两分钟）" }));
+    try {
+      const r = await VS.createNote(PID, {});
+      const snap = await waitTask(r.task_id, 900);
+      const t = snap && snap.task;
+      if (!t || t.status !== "done") {
+        throw new Error(t && (t.error || t.stage_label) ||
+          "生成超时，可到「设置 → AI 交互记录」看调用过程");
+      }
+      status.replaceChildren(el("span", { class: "small", text: "生成完成" }));
+      toast("纪要生成完成", "ok");
+      await reload();
+    } catch (err) {
+      status.replaceChildren(el("span", { class: "small", style: { color: "var(--bad)" },
+        text: String((err && err.message) || err) }));
+      toastError(err);
+    } finally { btnNew.disabled = false; }
+  });
+
+  btnExport.addEventListener("click", async () => {
+    btnExport.disabled = true;
+    try {
+      const { blob, filename } = await VS.exportNotesDocx(PID);
+      saveBlob(blob, filename);
+      toast("已导出 " + filename, "ok");
+    } catch (err) { toastError(err); } finally { btnExport.disabled = false; }
+  });
+
+  await reload();
+  return d;
 }
 
 // ---------------- 启动 ----------------
