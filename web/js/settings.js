@@ -1,17 +1,18 @@
 /**
  * settings.js —— 设置页（T-053/T-066，H5：阈值在线调参的唯一入口）
  *
- * 四个区块：
+ * 五个区块：
  *   ① 阈值表单（GET/PUT /api/settings，白名单 TUNABLE_KEYS，语义非法后端拒绝）
  *   ② 运行与健康（/api/health 裸字典：模型/ffmpeg/依赖版本、队列状态）
  *   ③ 云端成本审计（/api/settings/costs：总花费、付费次数、最近明细）
  *   ④ TOS 中转副本手动清理（/api/settings/tos-cleanup，R8）
+ *   ⑤ 磁盘占用与保留策略（/api/settings/disk + /api/settings/shrink，T-106）
  *
  * H6：凭据只显示后端已打码的摘要，这里绝不拼接明文。
  */
 "use strict";
 
-import { VS, el, fmtDate, initChrome, toast, toastError } from "./api.js";
+import { VS, el, fmtDate, fmtSize, initChrome, toast, toastError } from "./api.js";
 
 const byId = (id) => document.getElementById(id);
 
@@ -39,6 +40,10 @@ const FIELDS = [
     hint: "同时处理的工程数。默认 1（串行）；CAM++ 在 M 系芯片上很快，2 也稳。" },
   { key: "karaoke_enabled", label: "词级卡拉OK高亮", type: "bool",
     hint: "逐字稿随播放逐词点亮。关闭后只整句高亮（老机器可关）。默认开。" },
+  { key: "keep_minimal_slices", label: "只保留必要切片", type: "bool",
+    hint: "开启后才允许「立即清理」删掉老工程里的派生文件（旧逐句切片 / 波形缓存 / 旧归一化音频）。默认关；关着时清理按钮会被后端直接拒绝。" },
+  { key: "disk_warn_gb", label: "磁盘告警阈值（GB）", type: "float", step: "1", min: 0, max: 10000,
+    hint: "数据目录总占用超过此值 → 设置页顶部提示。默认 20；填 0 = 不告警。" },
 ];
 
 const inputs = new Map();
@@ -206,6 +211,83 @@ async function loadCosts() {
   }
 }
 
+// ---------------- ⑤ 磁盘看板与保留策略（T-106）----------------
+
+async function loadDisk() {
+  const host = byId("disk");
+  try {
+    const d = await VS.disk();
+    const dl = el("dl", { class: "kv" });
+    const add = (k, v) => {
+      dl.appendChild(el("dt", { text: k }));
+      dl.appendChild(el("dd", { class: "mono", text: String(v) }));
+    };
+    add("数据目录", d.data_dir);
+    add("工程（" + d.projects_count + " 个）", fmtSize(d.projects_bytes));
+    add("声纹模型", fmtSize(d.models_bytes));
+    add("数据库", fmtSize(d.db_bytes));
+    add("导出中转 / 其它", fmtSize((d.tmp_bytes || 0) + (d.other_bytes || 0)));
+    add("合计", fmtSize(d.total_bytes));
+    host.replaceChildren(dl);
+    if (d.over_warn) {
+      host.appendChild(el("div", { class: "small", style: { marginTop: "6px", color: "var(--warn)" },
+        text: "已超过告警阈值 " + fmtSize(d.warn_bytes) + "：建议清理老派生文件，或导出 .vsproj 后删除不用的工程。" }));
+    } else if (d.warn_bytes) {
+      host.appendChild(el("div", { class: "small muted", style: { marginTop: "6px" },
+        text: "告警阈值 " + fmtSize(d.warn_bytes) + "（可在上方「磁盘告警阈值」里调整）" }));
+    }
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "磁盘信息加载失败" }));
+    toastError(err);
+  }
+}
+
+function wireShrink() {
+  const host = byId("shrink-result");
+  const preview = byId("btn-shrink-preview");
+  const apply = byId("btn-shrink-apply");
+  const say = (text, cls) => host.replaceChildren(el("span", { class: cls || "small muted", text }));
+
+  preview.addEventListener("click", async () => {
+    preview.disabled = true;
+    say("检查中…", "small muted pulse");
+    try {
+      const r = await VS.shrinkDisk(false);
+      if (!r.file_count) say("没有可清理的派生文件（已是最简状态）");
+      else say("发现 " + r.project_count + " 个老工程里有 " + r.file_count +
+        " 个派生文件，可释放 " + fmtSize(r.freed_bytes), "small");
+    } catch (err) {
+      host.replaceChildren();
+      toastError(err);
+    } finally {
+      preview.disabled = false;
+    }
+  });
+
+  apply.addEventListener("click", async () => {
+    apply.disabled = true;
+    try {
+      // 先预演拿到确切数字，再让用户拍板（原生 confirm，不另做弹窗）
+      const pre = await VS.shrinkDisk(false);
+      if (!pre.file_count) { toast("没有可清理的派生文件", "info"); return; }
+      const okGo = confirm(
+        "将删除 " + pre.project_count + " 个工程里的 " + pre.file_count +
+        " 个派生文件，释放约 " + fmtSize(pre.freed_bytes) + "。\n\n" +
+        "源音频、逐字稿、标注与声纹全部保留；删除不可撤销。确定继续？"
+      );
+      if (!okGo) return;
+      const r = await VS.shrinkDisk(true);
+      toast("已清理，释放 " + fmtSize(r.freed_bytes), "ok");
+      say("已删除 " + r.file_count + " 个文件，释放 " + fmtSize(r.freed_bytes));
+      await loadDisk();
+    } catch (err) {
+      toastError(err);  // 开关关着时后端会拒绝，这里如实把原因告诉用户
+    } finally {
+      apply.disabled = false;
+    }
+  });
+}
+
 // ---------------- ④ TOS 清理 ----------------
 
 function wireCleanup() {
@@ -240,7 +322,8 @@ async function main() {
   await initChrome();
   buildForm();
   wireCleanup();
-  await Promise.all([loadSettings(), loadCosts()]);
+  wireShrink();
+  await Promise.all([loadSettings(), loadCosts(), loadDisk()]);
 }
 
 main().catch((err) => {

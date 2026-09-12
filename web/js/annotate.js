@@ -60,7 +60,8 @@ function pctWidget(pct) {
  * @param {string} o.pid
  * @param {object} o.card          GET /projects/{pid}/speakers 的一张卡
  * @param {Array}  o.speakerIndex  全库人员 [{id,name,color}]（用于「选其他人」）
- * @param {Function} [o.onSaved]   保存成功后刷新页面数据
+ * @param {Function} [o.run]       执行改派（调用方包了撤销栈时传这个，返回值同 VS.resolveSpeaker）
+ * @param {Function} [o.onSaved]   保存成功后刷新页面数据（未传 o.run 时的旧契约）
  */
 export async function openSpeakerDialog(o) {
   const pid = o.pid;
@@ -299,7 +300,8 @@ export async function openSpeakerDialog(o) {
     }
     btnSave.disabled = true;
     try {
-      const res = await VS.resolveSpeaker(pid, raw, payload);
+      // S1 T-103：调用方包了撤销栈就交给它执行（它会连带刷新）；没有则退回首版直连。
+      const res = o.run ? await o.run(payload) : await VS.resolveSpeaker(pid, raw, payload);
       if (payload.action === "unassign") toast("已撤销认名，剔除样本 " + (res.revoked_samples || 0) + " 条", "ok");
       else if (!payload.apply_all) toast("已改这一句（手动指定）", "ok");
       else toast("已应用到 " + (res.applied || card.utterance_count) + " 段", "ok");
@@ -317,7 +319,7 @@ export async function openSpeakerDialog(o) {
 
 /**
  * 单句改派弹窗：PATCH /utterances/{uid} → match_state=manual + corrected=1（TC-057）。
- * @param {{pid:string, utt:object, speakerIndex:Array, onSaved?:Function}} o
+ * @param {{pid:string, utt:object, speakerIndex:Array, run?:Function, onSaved?:Function}} o
  */
 export async function openUttDialog(o) {
   const pid = o.pid;
@@ -417,7 +419,8 @@ export async function openUttDialog(o) {
     if (!chosen) { toast("请选择一个人", "error"); return; }
     btnSave.disabled = true;
     try {
-      await VS.patchUtterance(pid, utt.id, { speaker_id: chosen });
+      if (o.run) await o.run({ speaker_id: chosen });
+      else await VS.patchUtterance(pid, utt.id, { speaker_id: chosen });
       toast("已改判（标记为手动指定）", "ok");
       d.close();
       if (o.onSaved) await o.onSaved();

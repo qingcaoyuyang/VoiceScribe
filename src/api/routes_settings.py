@@ -15,7 +15,8 @@ from src.api.schemas import SettingsPutBody, ok, vs
 from src.config import TUNABLE_KEYS, apply_db_overrides
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest
-from src.storage import db, repo_projects
+from src.storage import db, repo_projects, repo_utterances
+from src.storage.files import global_disk_stats, shrink_legacy_derived
 from src.util.ids import now_sec
 
 log = get_logger(__name__)
@@ -88,6 +89,43 @@ async def get_costs(request: Request) -> dict[str, Any]:
     """付费审计（asr_calls 汇总）：总花费、付费次数、复用归档次数、最近明细。"""
 
     return ok(repo_projects.costs_summary())
+
+
+# ---------------- 磁盘看板与保留策略（T-106）----------------
+
+
+@router.get("/api/settings/disk")
+async def get_disk(request: Request) -> dict[str, Any]:
+    """全局磁盘看板：数据目录总量、分项、工程数、是否越过告警阈值。"""
+
+    st = vs(request)
+    out = global_disk_stats(st.settings)
+    out["keep_minimal_slices"] = st.settings.keep_minimal_slices
+    return ok(out)
+
+
+@router.post("/api/settings/shrink")
+async def shrink_disk(request: Request, apply: bool = False) -> dict[str, Any]:
+    """清理老工程的派生文件（切片/波形缓存/旧归一化音频）。
+
+    默认只预演（apply=false，一个字节不动）。真正删除需要两道门：
+      ① 设置里打开「只保留必要切片」（keep_minimal_slices）——默认关，关着就拒绝；
+      ② 显式传 apply=true（前端据此弹二次确认）。
+    """
+
+    st = vs(request)
+    if apply and not st.settings.keep_minimal_slices:
+        raise InvalidRequest(
+            "「只保留必要切片」当前是关闭状态，未删除任何文件。"
+            "确认要清理请先在设置里打开该开关。"
+        )
+    report = shrink_legacy_derived(st.settings.projects_dir, apply=apply)
+    if apply and report["file_count"]:
+        # 切片删了，DB 里的路径一并失效（否则老工程会指向不存在的文件）
+        report["cleared_seg_paths"] = repo_utterances.clear_seg_paths()
+    log.info("磁盘清理 apply=%s 工程 %d 删文件 %d 释放 %d B",
+             apply, report["project_count"], report["file_count"], report["freed_bytes"])
+    return ok(report)
 
 
 # ---------------- 工程状态说明（优化点2：状态判定条件的单一事实源）----------------

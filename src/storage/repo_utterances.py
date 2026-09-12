@@ -137,6 +137,16 @@ def clear_project(project_id: str) -> int:
         return cur.rowcount or 0
 
 
+def clear_seg_paths() -> int:
+    """把所有 utterances.seg_path 置空（切片已删，路径必须失效，T-106 瘦身迁移）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute("UPDATE utterances SET seg_path=NULL WHERE seg_path IS NOT NULL")
+        return cur.rowcount or 0
+
+
 def get(uid: str) -> UttRow | None:
     from src.storage import db
 
@@ -388,4 +398,3 @@ def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttR
               WHERE project_id=? AND speaker_raw=? AND enrollable=1
               ORDER BY (end_ms-start_ms) DESC LIMIT ?"""
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw), n))]
-

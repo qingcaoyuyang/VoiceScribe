@@ -32,8 +32,9 @@ function textUnits(s) {
  * @param {HTMLElement} o.scroller  #scroller
  * @param {HTMLElement} o.vpad      #vpad（高度由本模块撑开）
  * @param {(u:object, ev:MouseEvent)=>void} [o.onRowClick]
- * @param {(u:object)=>void} [o.onRowDblClick]
+ * @param {(u:object)=>Promise<void>} [o.onCommitText] 行内编辑提交（T-105）；不提供则禁用双击编辑
  * @param {(u:object)=>void} [o.onRowEdit]  提供时行内出现 ✎ 校准按钮（优化点1）
+ * @param {(n:number)=>void} [o.onSelectionChange] 多选数量变化（T-104）
  */
 export function createTranscript(o) {
   const scroller = o.scroller;
@@ -53,6 +54,10 @@ export function createTranscript(o) {
   let charsPerLine = 60;
   let pendingMeasure = false;
   let rafId = 0;
+  let selected = new Set();  // 多选（T-104）：批量只作用用户点名的那几句
+  let lastPickIdx = -1;      // Shift 连选的锚点
+  let editing = null;        // 行内编辑态 {u, ta, idx}
+  let finishing = false;
 
   function measureWidth() {
     const w = vpad.clientWidth || scroller.clientWidth || 800;
@@ -112,6 +117,22 @@ export function createTranscript(o) {
 
   function buildRow(u) {
     const head = el("div", { class: "utt-head" });
+    // 多选（T-104）：勾选不能触发「点了就播」，所以自己管状态 + 阻止冒泡。
+    const pick = el("input", { type: "checkbox", class: "utt-pick",
+      title: "选中这一句（按住 Shift 可连选一段）" });
+    pick.checked = selected.has(u.id);
+    pick.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const i = view.findIndex((x) => x.id === u.id);
+      const turnOn = !selected.has(u.id);
+      if (ev.shiftKey && lastPickIdx >= 0 && i >= 0) pickRange(lastPickIdx, i, turnOn);
+      else if (turnOn) selected.add(u.id);
+      else selected.delete(u.id);
+      lastPickIdx = i;
+      syncPicks();
+    });
+    head.appendChild(pick);
     head.appendChild(el("span", { class: "utt-time", text: fmtClock(u.start_ms) }));
     const who = el("span", { class: "utt-who" });
     who.appendChild(el("i", { class: "swatch", style: { background: u.color || "#3b82f6" } }));
@@ -169,10 +190,9 @@ export function createTranscript(o) {
     node.addEventListener("click", (ev) => {
       if (o.onRowClick) o.onRowClick(u, ev);
     });
-    node.addEventListener("dblclick", () => {
-      if (o.onRowDblClick) o.onRowDblClick(u);
-    });
-    return { node, wordNodes };
+    // T-105：双击直接进行内编辑（改文字是最高频动作，不该再弹窗里点一次）
+    node.addEventListener("dblclick", () => openEditor(u));
+    return { node, wordNodes, pick, textNode };
   }
 
   /** 只渲染视口范围内的行；已挂载的行只改 top。 */
@@ -201,6 +221,8 @@ export function createTranscript(o) {
       }
       const top = tops[i];
       m.node.style.top = top + "px";
+      m.node.classList.toggle("selected", selected.has(u.id));
+      if (m.pick) m.pick.checked = selected.has(u.id);
       // 量真实高度回填（只在估算值可疑时量，避免每帧强制布局）
       const est = heights.get(u.id);
       if (est === undefined) {
@@ -217,7 +239,8 @@ export function createTranscript(o) {
       if (u.id === activeId) m.node.classList.add("active");
     }
     for (const [id, m] of mounted) {
-      if (!keep.has(id)) {
+      // 正在编辑的行不回收：用户还在敲字，行被移出 DOM 就白敲了
+      if (!keep.has(id) && (!editing || editing.u.id !== id)) {
         m.node.remove();
         mounted.delete(id);
       }
@@ -264,12 +287,98 @@ export function createTranscript(o) {
 
   // ---------------- 对外 API ----------------
 
+  // ---------------- 多选（T-104） ----------------
+
+  function pickRange(a, b, on) {
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i += 1) {
+      const u = view[i];
+      if (!u) continue;
+      if (on) selected.add(u.id);
+      else selected.delete(u.id);
+    }
+  }
+
+  function syncPicks() {
+    for (const u of view) {
+      const m = mounted.get(u.id);
+      if (!m) continue;
+      if (m.pick) m.pick.checked = selected.has(u.id);
+      m.node.classList.toggle("selected", selected.has(u.id));
+    }
+    if (o.onSelectionChange) o.onSelectionChange(selected.size);
+  }
+
+  function clearSelection() {
+    if (!selected.size) return;
+    selected = new Set();
+    syncPicks();
+  }
+
+  // ---------------- 行内编辑（T-105） ----------------
+
+  function openEditor(u) {
+    if (!o.onCommitText || u.locked) return;
+    if (editing) finishEdit(true, 0);
+    const m = mounted.get(u.id);
+    if (!m || !m.textNode) return;
+    const ta = el("textarea", { class: "utt-inline", rows: "1", spellcheck: "false" });
+    ta.value = u.text || "";
+    m.textNode.replaceWith(ta);
+    editing = { u, ta, idx: view.findIndex((x) => x.id === u.id) };
+    const grow = () => {
+      ta.style.height = "auto";
+      ta.style.height = Math.max(24, ta.scrollHeight) + "px";
+    };
+    grow();
+    ta.addEventListener("input", grow);
+    // Enter 提交并跳到下一句、Tab 同理、Esc 放弃；Shift+Enter 才是换行
+    ta.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); finishEdit(false, 0); }
+      else if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); finishEdit(true, 1); }
+      else if (ev.key === "Tab") { ev.preventDefault(); finishEdit(true, ev.shiftKey ? -1 : 1); }
+    });
+    ta.addEventListener("click", (ev) => ev.stopPropagation());
+    ta.addEventListener("dblclick", (ev) => ev.stopPropagation());
+    ta.addEventListener("blur", () => { if (editing && editing.ta === ta) finishEdit(true, 0); });
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  function startEditAt(idx) {
+    if (idx < 0 || idx >= view.length) return;
+    scrollToPx(tops[idx], { center: true, force: true });
+    render();
+    openEditor(view[idx]);
+  }
+
+  async function finishEdit(commit, moveDir) {
+    if (!editing || finishing) return;
+    const { u, ta, idx } = editing;
+    editing = null;
+    finishing = true;
+    const text = ta.value.trim();
+    const m = mounted.get(u.id);
+    if (m) { mounted.delete(u.id); m.node.remove(); }
+    try {
+      if (commit && text && text !== u.text) {
+        u.text = text;                    // 乐观更新：reload 会以库为准覆盖
+        await o.onCommitText(u, text);    // project.js 负责 PATCH + 重拉
+      }
+    } catch { /* onCommitText 自己 toast 错误 */ }
+    finishing = false;
+    if (moveDir) startEditAt(idx + moveDir);
+    else scheduleRender();
+  }
+
   /**
    * 设置全量行。每行需含：id,start_ms,end_ms,text,words,speaker_raw,
    * color,name,match_state,stateTag,pctText,flags,hasFlags,durationText
    */
   function setRows(next) {
     rows = next || [];
+    // 选中集跟着新数据走：被合并/删除的句子自动掉队，其余保留
+    const ids = new Set(rows.map((u) => u.id));
+    selected = new Set([...selected].filter((x) => ids.has(x)));
     heights = new Map();
     for (const u of rows) delete u._measured;   // 换数据集后必须重新量高
     for (const [, m] of mounted) m.node.remove();
@@ -284,6 +393,8 @@ export function createTranscript(o) {
   let query = "";
 
   function applyFilter() {
+    // 筛选一变，被隐藏句子的「选中」就看不见了 → 宁可清空，也不要误改看不见的句子
+    clearSelection();
     const q = query.trim().toLowerCase();
     view = rows.filter((u) => {
       if (filterFn && !filterFn(u)) return false;
@@ -393,6 +504,9 @@ export function createTranscript(o) {
     setFollow,
     getStats,
     resize,
+    selectedIds: () => [...selected],
+    selectAllVisible() { for (const u of view) selected.add(u.id); syncPicks(); },
+    clearSelection,
     get view() { return view; },
     destroy() {
       if (rafId) cancelAnimationFrame(rafId);

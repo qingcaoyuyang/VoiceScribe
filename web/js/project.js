@@ -20,6 +20,8 @@ import { createPlayer } from "./player.js";
 import { createProgressPanel } from "./progress.js";
 import { createTranscript } from "./transcript.js";
 import { openSpeakerDialog, openTextDialog, openUttDialog } from "./annotate.js";
+import { createUndo } from "./undo.js";
+import { openGlossaryDialog } from "./glossary.js";
 
 const PID = pidFromUrl();
 const byId = (id) => document.getElementById(id);
@@ -34,6 +36,7 @@ const S = {
   player: null,
   list: null,
   progressPanel: null,
+  undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
   filter: { kind: "all", value: null },   // kind: all | speaker | raw | state
   query: "",
 };
@@ -108,9 +111,12 @@ function renderRows() {
       scroller: byId("scroller"),
       vpad: byId("vpad"),
       onRowClick: (u) => onRowClick(u),
-      // 优化点3：双击 = 直接改文字（最高频、要最快）；✎ 按钮 = 完整弹窗（改文字/改说话人）。
-      onRowDblClick: (u) => openTextDialog({ pid: PID, utt: u, onSaved: reload }),
-      onRowEdit: (u) => openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload }),
+      // T-105：双击 = 行内直接改文字（最快路径，见 transcript.js）；Esc 放弃、Tab 下一句。
+      onCommitText: (u, text) =>
+        S.undo.capture("改文字", [u.id], ["text"], () => VS.patchUtterance(PID, u.id, { text })),
+      // ✎ 按钮 = 完整弹窗（改文字 / 改说话人，可试听库里每个人的历史样本）。
+      onRowEdit: (u) => openUttDialog(uttDialogOpts(u, "改判这一句")),
+      onSelectionChange: onSelectionChange,
     });
   }
   S.list.setRows(rows);
@@ -144,6 +150,95 @@ function applyFilterTo() {
   byId("q-info").textContent = q
     ? "命中 " + st.visible + " 句（含「" + q + "」）"
     : (f.kind === "all" ? "" : "已筛选 " + st.visible + " / " + st.total + " 句");
+}
+
+// ---------------- 撤销 / 重做 + 多选批量（S1 T-103 / T-104）----------------
+
+/** 某说话人组（speaker_raw）的全部句子 id —— 整组重认的撤销范围。 */
+function groupUids(raw) {
+  return ((S.transcript && S.transcript.utterances) || [])
+    .filter((u) => u.speaker_raw === raw).map((u) => u.id);
+}
+
+/** 改派会动的三列：说话人 + 认名状态 + 是否人工校准。 */
+const MATCH_FIELDS = ["speaker_id", "match_state", "corrected"];
+
+/** 说话人组弹窗的统一入口：把「执行动作」交给撤销栈包一层（先抓旧值、后抓新值）。 */
+function speakerDialogOpts(card, label) {
+  return {
+    pid: PID, card, speakerIndex: libSpeakers(),
+    run: (body) => S.undo.capture(label, groupUids(card.speaker_raw), MATCH_FIELDS,
+      () => VS.resolveSpeaker(PID, card.speaker_raw, body)),
+  };
+}
+
+/** 单句改判弹窗的统一入口：只回退这一句的认名三列。 */
+function uttDialogOpts(u, label) {
+  return {
+    pid: PID, utt: u, speakerIndex: libSpeakers(),
+    run: (body) => S.undo.capture(label, [u.id], MATCH_FIELDS,
+      () => VS.patchUtterance(PID, u.id, body)),
+  };
+}
+
+function onSelectionChange(n) {
+  const bar = byId("bulk-bar");
+  if (!bar) return;
+  bar.classList.toggle("hidden", n === 0);
+  byId("sel-count").textContent = "已选 " + n + " 句";
+}
+
+async function bulkReassign(action, speakerId, label) {
+  const uids = S.list ? S.list.selectedIds() : [];
+  if (!uids.length) { toast("先勾选要处理的句子", "error"); return; }
+  try {
+    const r = await S.undo.capture(label, uids, MATCH_FIELDS,
+      () => VS.batchReassign(PID, { uids, action, speaker_id: speakerId }));
+    toast(label + "：改动 " + r.changed + " 句、跳过 " + r.skipped + " 句", "ok");
+  } catch (err) { toastError(err); }
+}
+
+/** 批量改派：选一个人，把这批句子一次认给他/她。 */
+function openBulkAssignDialog() {
+  const n = S.list ? S.list.selectedIds().length : 0;
+  if (!n) { toast("先勾选要处理的句子", "error"); return; }
+  const lib = libSpeakers();
+  const body = el("div");
+  if (!lib.length) {
+    body.appendChild(el("div", { class: "small muted", text: "声纹库为空，请先在右侧说话人卡片里建档。" }));
+  } else {
+    body.appendChild(el("div", { class: "small muted", style: { marginBottom: "6px" },
+      text: "把这 " + n + " 句一次认给：" }));
+    const sel = el("select", { style: { width: "100%" } });
+    for (const s of lib) sel.appendChild(el("option", { value: s.id, text: s.name }));
+    body.appendChild(sel);
+    body.appendChild(el("div", { class: "small muted", style: { marginTop: "8px" },
+      text: "只改这 " + n + " 句，不动同组其他句子（短句「是」「好的」误判常用这条修正）。" }));
+    const btn = el("button", { class: "btn primary", text: "改派这 " + n + " 句" });
+    btn.addEventListener("click", async () => { d.close(); await bulkReassign("assign", sel.value, "批量改派"); });
+    body.appendChild(el("div", { class: "row", style: { marginTop: "12px" } }, [btn]));
+  }
+  const d = dialog("批量改派说话人", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() })],
+  });
+}
+
+function wireBulk() {
+  byId("btn-sel-all").addEventListener("click", () => S.list && S.list.selectAllVisible());
+  byId("btn-sel-none").addEventListener("click", () => S.list && S.list.clearSelection());
+  byId("btn-bulk-confirm").addEventListener("click",
+    () => bulkReassign("confirm", undefined, "批量确认认名"));
+  byId("btn-bulk-assign").addEventListener("click", () => openBulkAssignDialog());
+}
+
+/** T-105：Cmd+F 定位搜索框、Cmd+S 提示自动保存（本工具每步都实时落库）。 */
+function wireShortcuts() {
+  document.addEventListener("keydown", (e) => {
+    if (!(e.metaKey || e.ctrlKey)) return;
+    const k = String(e.key).toLowerCase();
+    if (k === "f") { e.preventDefault(); byId("q").focus(); byId("q").select(); }
+    else if (k === "s") { e.preventDefault(); toast("每一步都已实时保存，无需手动保存", "info", 2400); }
+  });
 }
 
 // ---------------- 头部 ----------------
@@ -224,7 +319,7 @@ function renderFilters() {
         class: "chip primary", type: "button",
         text: "✦ 重认这组「" + (card.name || "说话人 " + card.speaker_raw) + "」",
         title: "整组改判：认给库里其他人，或新建人员（应用到全部 " + card.utterance_count + " 段）",
-        onclick: () => openSpeakerDialog({ pid: PID, card, speakerIndex: libSpeakers(), onSaved: reload }),
+        onclick: () => openSpeakerDialog(speakerDialogOpts(card, "整组重认")),
       }));
     }
   }
@@ -311,8 +406,7 @@ function speakerCard(c) {
     class: "btn sm " + (c.speaker_id ? "ghost" : "primary"),
     text: c.speaker_id ? "改标注" : (c.candidates && c.candidates.length ? "确认身份" : "建档命名"),
   });
-  btnMain.addEventListener("click", () =>
-    openSpeakerDialog({ pid: PID, card: c, speakerIndex: libSpeakers(), onSaved: reload }));
+  btnMain.addEventListener("click", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   acts.appendChild(btnMain);
   const btnJump = el("button", { class: "btn sm ghost", text: "跳到首段" });
   btnJump.addEventListener("click", () => {
@@ -321,8 +415,7 @@ function speakerCard(c) {
   });
   acts.appendChild(btnJump);
   node.appendChild(acts);
-  node.addEventListener("dblclick", () =>
-    openSpeakerDialog({ pid: PID, card: c, speakerIndex: libSpeakers(), onSaved: reload }));
+  node.addEventListener("dblclick", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   return node;
 }
 
@@ -358,9 +451,16 @@ function renderMergeHints() {
 
 async function doHint(hid, action) {
   try {
-    await VS.resolveMergeHint(PID, hid, action);
+    if (action === "merge") {
+      // 合并会把被并组的句子改挂到另一组（动 speaker_raw），撤销按整工程快照去重
+      const all = ((S.transcript && S.transcript.utterances) || []).map((u) => u.id);
+      await S.undo.capture("合并说话人", all,
+        ["speaker_raw", ...MATCH_FIELDS], () => VS.resolveMergeHint(PID, hid, action));
+    } else {
+      await VS.resolveMergeHint(PID, hid, action);
+      await reload();
+    }
     toast(action === "merge" ? "已合并两个说话人编号" : "已忽略", "ok");
-    await reload();
   } catch (err) { toastError(err); }
 }
 
@@ -378,6 +478,10 @@ function renderInfo() {
     ["云端模型", "Doubao-录音文件识别 2.0（ssd_version=" + (p.ssd_version || "300") + "）"],
     ["云端副本", p.tos_cleaned ? "已清理（处理完即删）" : "仍在中转桶"],
     ["本工程费用", p.cost_yuan ? "¥" + Number(p.cost_yuan).toFixed(3) : "¥0（本地重算，未调用云端）"],
+    ["磁盘占用", p.disk
+      ? fmtSize(p.disk.total_bytes) + "（源 " + fmtSize(p.disk.source_bytes) +
+        " · 播放音频 " + fmtSize(p.disk.audio_bytes) + "）"
+      : "—"],
     ["热词", (p.hotwords || []).length ? (p.hotwords || []).join("、") : "无（下次处理会自动带上已建档人名）"],
   ];
   const kv = el("dl", { class: "kv" });
@@ -454,7 +558,7 @@ function onRowClick(u, ev) {
   S.player.seekMs(u.start_ms, { play: true });
   if (S.list) S.list.scrollToUtt(u.id);
   if (ev && ev.altKey) {
-    openUttDialog({ pid: PID, utt: u, speakerIndex: libSpeakers(), onSaved: reload });
+    openUttDialog(uttDialogOpts(u, "改判这一句"));
   }
 }
 
@@ -560,14 +664,18 @@ function openReplaceDialog() {
     if (!f.trim()) { toast("请填写要查找的文字", "error"); findIn.focus(); return; }
     if (f === rep) { toast("查找与替换内容相同", "error"); return; }
     const raw = currentRaw();
+    // 撤销范围 = 这次改动真正命中的句子（范围与后端 replace_text 同口径）
+    const uids = ((S.transcript && S.transcript.utterances) || [])
+      .filter((u) => (raw === null || u.speaker_raw === raw) && String(u.text || "").includes(f))
+      .map((u) => u.id);
     btnSave.disabled = true;
     try {
-      const r = await VS.replaceText(PID, {
-        find: f, replace: rep, scope: raw === null ? "all" : "speaker_raw:" + raw,
-      });
+      const r = await S.undo.capture("批量替换「" + f + "→" + rep + "」", uids, ["text"],
+        () => VS.replaceText(PID, {
+          find: f, replace: rep, scope: raw === null ? "all" : "speaker_raw:" + raw,
+        }));
       toast("已替换 " + r.replaced + " 处（" + r.utterances + " 句）", "ok");
       d.close();
-      await reload();
     } catch (err) {
       toastError(err);
     } finally { btnSave.disabled = false; }
@@ -660,7 +768,7 @@ function wireHeader() {
       if (!v) { toast("名称不能为空", "error"); return; }
       btnSave.disabled = true;
       try {
-        await VS.renameProject(PID, v);
+        await VS.patchProject(PID, { name: v });
         d.close();
         toast("已改名", "ok");
         await reload();
@@ -696,6 +804,11 @@ function wireHeader() {
   // 批量替换（优化点3）：全工程或当前筛选说话人范围内，子串批量改字
   byId("btn-replace").addEventListener("click", () => openReplaceDialog());
 
+  // 术语表（T-102）：热词随下次转写请求带给云端 ASR，提升专有名词命中率
+  byId("btn-glossary").addEventListener("click", () => openGlossaryDialog({
+    pid: PID, name: S.project.name, hotwords: S.project.hotwords || [], onSaved: reload,
+  }));
+
   // 打开工程目录（优化点5）：返回路径 + macOS 下在 Finder 中显示
   byId("btn-open-dir").addEventListener("click", async () => {
     const btn = byId("btn-open-dir");
@@ -724,7 +837,15 @@ function wireSearch() {
 async function main() {
   initChrome();
   if (!PID) { location.href = "/"; return; }
+  // 撤销/重做单例（T-103）：所有改认名/改文字的动作都要能被 Cmd+Z 回退
+  S.undo = createUndo({
+    pid: PID,
+    getUtterances: () => (S.transcript && S.transcript.utterances) || [],
+    onApplied: reload,
+  });
   wireHeader();
+  wireBulk();
+  wireShortcuts();
   wireSearch();
   window.addEventListener("resize", () => { if (S.list) S.list.resize(); });
   try {

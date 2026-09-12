@@ -269,6 +269,24 @@ button.chip { font-family: inherit; }
 }
 .utt:hover .utt-edit, .utt-edit:focus-visible { opacity: 1; }
 .utt-edit:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+/* 多选（T-104）：勾选框平时淡一点，选中行整行给个底色，一眼看清批量范围 */
+.utt-pick { flex: none; margin: 0 2px 0 0; cursor: pointer; opacity: 0.35; }
+.utt:hover .utt-pick, .utt-pick:checked { opacity: 1; }
+.utt.selected { background: rgba(59, 130, 246, 0.10); }
+/* 行内编辑（T-105）：双击就地改字，Enter 提交 / Tab 下一句 / Esc 放弃 */
+.utt-inline {
+  width: 100%;
+  min-height: 24px;
+  resize: none;
+  overflow: hidden;
+  background: var(--bg-soft);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  line-height: 1.45;
+}
 
 /* ---------- 说话人卡片 ---------- */
 .spk-list { display: flex; flex-direction: column; gap: 10px; }

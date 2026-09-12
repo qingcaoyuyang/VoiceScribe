@@ -15,6 +15,7 @@ S0 音频层瘦身：工程目录里**没有逐句音频切片**。
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 from pathlib import Path
@@ -194,3 +195,133 @@ def sanitize_ext(ext: str) -> str:
 
     cleaned = "".join(ch for ch in str(ext).lstrip(".").lower() if ch.isalnum())
     return cleaned[:8] or "bin"
+
+
+# ---------------- 磁盘看板与瘦身迁移（T-106）----------------
+
+# S0 之前的三个派生文件：体积花在这里，功能上都不需要（试听走 /segment 即时切片）。
+LEGACY_AUDIO = "audio_16k.wav"    # 旧版归一化 PCM：源的 2~4 倍，常与源逐字节重复
+LEGACY_SEGMENTS = "segments"      # 旧版逐句切片目录
+LEGACY_PEAKS = "peaks.json"       # 波形缓存：换音源后按新源自动重算
+
+
+def tree_bytes(path: Path) -> int:
+    """目录递归体积（读不到的文件跳过，别让看板整体报错）。"""
+
+    if not path.exists():
+        return 0
+    total = 0
+    for p in path.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def global_disk_stats(settings: Any) -> dict[str, Any]:
+    """全局磁盘看板（T-106 设置页）：数据目录总量 + 分项 + 阈值告警。"""
+
+    data_dir = settings.data_dir
+    db_bytes = settings.db_path.stat().st_size if settings.db_path.exists() else 0
+    projects_dir = settings.projects_dir
+    total = tree_bytes(data_dir)
+    warn_bytes = int(max(0.0, float(settings.disk_warn_gb)) * 1024**3)
+    return {
+        "data_dir": str(data_dir),
+        "total_bytes": total,
+        "projects_bytes": tree_bytes(projects_dir),
+        "db_bytes": db_bytes,
+        "models_bytes": tree_bytes(data_dir / "models"),
+        # 导出中转与其它临时文件：看一眼就知道有没有漏删
+        "tmp_bytes": tree_bytes(data_dir / "tmp"),
+        "other_bytes": max(0, total - tree_bytes(projects_dir) - db_bytes
+                           - tree_bytes(data_dir / "models") - tree_bytes(data_dir / "tmp")),
+        "projects_count": (
+            sum(1 for p in projects_dir.iterdir() if p.is_dir())
+            if projects_dir.is_dir() else 0
+        ),
+        "warn_bytes": warn_bytes,   # 0 = 不告警
+        "over_warn": bool(warn_bytes and total > warn_bytes),
+    }
+
+
+def plan_legacy_cleanup(project_dir: Path) -> tuple[list[str], list[tuple[str, str]]]:
+    """→ (将删除的相对路径, 将改名的 (src, dst))。只认上面三个名字，其余一律不碰。"""
+
+    delete: list[str] = []
+    rename: list[tuple[str, str]] = []
+    if (project_dir / LEGACY_AUDIO).exists():
+        if list(project_dir.glob("source.*")):
+            delete.append(LEGACY_AUDIO)
+        else:  # 唯一音源 → 改名保命，绝不留下「一个音频都没有」的工程
+            rename.append((LEGACY_AUDIO, "source.wav"))
+    if (project_dir / LEGACY_SEGMENTS).is_dir():
+        delete.append(LEGACY_SEGMENTS)
+    if (project_dir / LEGACY_PEAKS).exists():
+        delete.append(LEGACY_PEAKS)
+    return delete, rename
+
+
+def shrink_legacy_derived(projects_root: Path, *, apply: bool = False) -> dict[str, Any]:
+    """清理老工程的派生文件（T-106「只保留必要切片」）。
+
+    apply=False 只预演（一个字节都不动），供设置页二次确认时列出将删的文件数与体积。
+    所有删除都限定在 projects_root 之内。返回前后体积，方便核对「省了多少」。
+    """
+
+    root = projects_root.resolve()
+    dirs = sorted(p for p in projects_root.iterdir() if p.is_dir()) if projects_root.is_dir() else []
+    items: list[dict[str, Any]] = []
+    before_bytes = tree_bytes(projects_root)
+    freed_total = 0
+    files_total = 0
+    for pdir in dirs:
+        delete, rename = plan_legacy_cleanup(pdir)
+        if not delete and not rename:
+            continue
+        targets = [pdir / rel for rel in delete]
+        freed = 0
+        n_files = 0
+        for target in targets:
+            if target.is_dir():
+                for f in target.rglob("*"):
+                    if f.is_file():
+                        n_files += 1
+                        with contextlib.suppress(OSError):
+                            freed += f.stat().st_size
+            elif target.exists():
+                n_files += 1
+                freed += target.stat().st_size
+        if apply:
+            for src, dst in rename:  # 兜底改名先做，再删
+                (pdir / src).replace(pdir / dst)
+            for target in targets:
+                resolved = target.resolve()
+                if root != resolved and root not in resolved.parents:  # 越界保护
+                    raise ValueError(f"拒绝越界操作：{resolved}")
+                if resolved.is_dir():
+                    shutil.rmtree(resolved)
+                elif resolved.exists():
+                    resolved.unlink()
+        freed_total += freed
+        files_total += n_files
+        items.append({
+            "project_id": pdir.name,
+            "before_bytes": tree_bytes(pdir) + (freed if apply else 0),
+            "freed_bytes": freed,
+            "file_count": n_files,
+            "delete": delete,
+            "rename": [list(r) for r in rename],
+        })
+    return {
+        "applied": bool(apply),
+        "projects": items,
+        "project_count": len(items),
+        "file_count": files_total,
+        "freed_bytes": freed_total,
+        "before_bytes": before_bytes,
+        "after_bytes": before_bytes - freed_total if apply else before_bytes,
+    }

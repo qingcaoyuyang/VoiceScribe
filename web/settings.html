@@ -59,6 +59,20 @@
         </div>
         <div id="cleanup-result" style="margin-top:10px;"></div>
       </section>
+
+      <section class="card">
+        <h2 style="margin-top:0;">磁盘占用</h2>
+        <p class="small muted">
+          一段录音 = 一个工程目录，占用 ≈ 源文件本身（S0 之后不再生成逐句切片，
+          试听走即时切片、定位走时间轴）。关掉下面的开关时，本页只会报告，绝不动你磁盘上的文件。
+        </p>
+        <div id="disk"></div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn ghost" id="btn-shrink-preview">检查可清理的老派生文件</button>
+          <button class="btn warn" id="btn-shrink-apply">立即清理</button>
+        </div>
+        <div id="shrink-result" style="margin-top:10px;"></div>
+      </section>
     </div>
   </main>
 

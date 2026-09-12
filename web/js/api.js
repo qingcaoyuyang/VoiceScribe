@@ -64,7 +64,8 @@ export const VS = {
   },
   createProject: (form) => api.postForm("/api/projects", form),
   getProject: (pid) => api.get(`/api/projects/${pid}`),
-  renameProject: (pid, name) => api.patch(`/api/projects/${pid}`, { name }),
+  /** PATCH 白名单：name / hotwords / scene（后端校验，见 routes_projects）。 */
+  patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
   importProject: (form) => api.postForm("/api/projects/import", form),
   exportProject: async (pid) => {
@@ -101,6 +102,10 @@ export const VS = {
   patchUtterance: (pid, uid, body) => api.patch(`/api/projects/${pid}/utterances/${uid}`, body),
   /** 批量替换逐字稿文本（优化点3）：scope = "all" | "speaker_raw:N"。 */
   replaceText: (pid, body) => api.post(`/api/projects/${pid}/utterances/replace-text`, body),
+  /** 多选批量改派/确认/撤销（S1 T-104）：action = assign | confirm | unassign。 */
+  batchReassign: (pid, body) => api.post(`/api/projects/${pid}/utterances/reassign`, body),
+  /** 撤销/重做的唯一写库入口（S1 T-103）：只写请求体里出现过的列。 */
+  restoreUtterances: (pid, items) => api.post(`/api/projects/${pid}/utterances/restore`, { items }),
   /** 工程目录（优化点5）：reveal=true 时后端在 Finder 中显示（仅 macOS）。 */
   openFolder: (pid, reveal = false) =>
     api.post(`/api/projects/${pid}/open-folder${reveal ? "?reveal=1" : ""}`, {}),
@@ -135,6 +140,10 @@ export const VS = {
   settings: () => api.get("/api/settings"),
   putSettings: (values) => api.put("/api/settings", { values }),
   costs: () => api.get("/api/settings/costs"),
+  // T-106 磁盘看板与保留策略：shrink 默认只预演，apply=true 才真删（后端还有开关闸门）
+  disk: () => api.get("/api/settings/disk"),
+  shrinkDisk: (apply = false) =>
+    api.post("/api/settings/shrink?apply=" + (apply ? "true" : "false"), {}),
   /** 工程状态判定条件（优化点2）：❓ 弹窗的单一事实源。 */
   statusHelp: () => api.get("/api/meta/status-help"),
   tosCleanup: (projectId = null) => {

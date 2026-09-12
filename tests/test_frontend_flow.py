@@ -24,11 +24,12 @@ WEB = REPO_ROOT / "web"
 
 PAGES = ["index.html", "project.html", "settings.html", "speakers.html"]
 JS_FILES = ["api.js", "list.js", "project.js", "settings.js", "speakers.js",
-            "player.js", "progress.js", "transcript.js", "annotate.js"]
+            "player.js", "progress.js", "transcript.js", "annotate.js",
+            "undo.js", "glossary.js"]
 
 
 def test_web_files_exist() -> None:
-    """4 个页面 + 9 个 JS + CSS + vendor 全部在位（交付完整性）。"""
+    """4 个页面 + 11 个 JS + CSS + vendor 全部在位（交付完整性）。"""
 
     for page in PAGES:
         p = WEB / page
@@ -43,7 +44,7 @@ def test_web_files_exist() -> None:
 
 
 def test_js_syntax_with_node() -> None:
-    """node --check：9 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
+    """node --check：11 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
 
     node = shutil.which("node")
     if node is None:

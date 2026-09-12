@@ -44,6 +44,8 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "ssd_version",
     "max_concurrent_tasks",
     "karaoke_enabled",
+    "keep_minimal_slices",
+    "disk_warn_gb",
 )
 
 
@@ -95,6 +97,10 @@ class Settings:
     # 并发与体验
     max_concurrent_tasks: int = 1        # C7：默认串行 1 个
     karaoke_enabled: bool = True         # C6：词级卡拉OK 默认开启，可在设置里关
+    # T-106 磁盘保留策略：默认关 —— 开着才允许清理老工程里的派生文件（切片/波形缓存），
+    # 关着时清理接口直接拒绝，绝不擅自删用户磁盘上的东西。
+    keep_minimal_slices: bool = False
+    disk_warn_gb: float = 20.0           # 全局占用超过此值 → 设置页/工程页顶部告警
 
     @property
     def db_path(self) -> Path:
@@ -138,6 +144,8 @@ class Settings:
             "softmax_t": self.softmax_t,
             "model_version": self.model_version,
             "model_exists": self.model_path.exists(),
+            "keep_minimal_slices": self.keep_minimal_slices,
+            "disk_warn_gb": self.disk_warn_gb,
         }
 
 
@@ -211,6 +219,8 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         model_version=_env("VS_MODEL_VERSION", "sherpa-onnx-1.13.7/campplus-zh-cn-16k"),
         max_concurrent_tasks=_as_int(_env("VS_MAX_CONCURRENT_TASKS", "1"), 1),
         karaoke_enabled=_as_bool(_env("VS_KARAOKE", "true"), True),
+        keep_minimal_slices=_as_bool(_env("VS_KEEP_MINIMAL_SLICES", "false"), False),
+        disk_warn_gb=_as_float(_env("VS_DISK_WARN_GB", "20"), 20.0),
     )
 
     if strict:
@@ -248,6 +258,8 @@ def _validate(s: Settings) -> None:
         raise ConfigError(f"VS_SOFTMAX_T 需 > 0（当前 {s.softmax_t}）")
     if s.port < 1 or s.port > 65535:
         raise ConfigError(f"VS_PORT 非法（当前 {s.port}）")
+    if s.disk_warn_gb < 0:
+        raise ConfigError(f"VS_DISK_WARN_GB 需 >= 0（当前 {s.disk_warn_gb}；0 = 不告警）")
 
 
 def apply_db_overrides(s: Settings, rows: dict[str, str]) -> Settings:

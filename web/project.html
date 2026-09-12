@@ -32,6 +32,7 @@
       <button class="btn ghost sm" id="btn-export-pdf">导出PDF</button>
       <button class="btn ghost sm" id="btn-rematch">重新认名</button>
       <button class="btn ghost sm" id="btn-replace" title="批量替换逐字稿文本（如 尹总→颖总）">批量替换</button>
+      <button class="btn ghost sm" id="btn-glossary" title="术语表（热词）：提高人名/专有名词的识别率">术语表</button>
       <button class="btn ghost sm" id="btn-open-dir" title="在 Finder 中打开工程目录">📂 文件夹</button>
       <button class="btn ghost sm" id="btn-rename">改名</button>
       <button class="btn bad sm" id="btn-delete">删除</button>
@@ -69,6 +70,15 @@
           <div class="row" style="margin-bottom:10px;">
             <input type="text" id="q" placeholder="搜索逐字稿内容…" style="flex:1;min-width:200px;" />
             <span class="small muted" id="q-info"></span>
+          </div>
+          <!-- 多选批量条（T-104）：只在真正勾了句子时出现，没选中就不占地方 -->
+          <div class="row hidden" id="bulk-bar" style="margin-bottom:10px;gap:6px;">
+            <span class="small" id="sel-count">已选 0 句</span>
+            <button class="btn xs primary" id="btn-bulk-assign">批量改派</button>
+            <button class="btn xs ghost" id="btn-bulk-confirm">批量确认</button>
+            <button class="btn xs ghost" id="btn-sel-all">全选可见</button>
+            <button class="btn xs ghost" id="btn-sel-none">取消选择</button>
+            <span class="small muted">Shift 点击可连选一段</span>
           </div>
           <div class="scroller" id="scroller"><div class="vpad" id="vpad"></div></div>
           <div class="small muted" style="margin-top:8px;" id="t-foot"></div>
