@@ -69,6 +69,46 @@ class ReplaceTextBody(BaseModel):
     scope: str = Field(default="all", pattern="^(all|speaker_raw:\\d+)$")
 
 
+class UttBatchBody(BaseModel):
+    """POST /api/projects/{id}/utterances/reassign：多选批量改派 / 确认 / 撤销认名。
+
+    只作用 uids 里点名的句子（用户原话：批量只作用「当前选中项」）。
+      assign   → speaker_id 必填，选中句改为该人（manual + corrected）
+      confirm  → 保留机器给的 speaker_id，只是锁死为人工确认（manual + corrected）
+      unassign → 清空 speaker_id，回到「说话人N」（new + corrected）
+    """
+
+    uids: list[str] = Field(min_length=1)
+    action: str = Field(pattern="^(assign|confirm|unassign)$")
+    speaker_id: str | None = None
+
+
+class RestoreItem(BaseModel):
+    """一条「回到旧值」的还原指令（T-103 撤销/重做的数据单元）。
+
+    只写**出现在请求体里**的字段（Pydantic v2 的 model_fields_set），
+    所以 speaker_id=null 表示「清空归属」，字段缺省表示「别动这一列」。
+    """
+
+    uid: str
+    text: str | None = None
+    speaker_id: str | None = None
+    match_state: str | None = None
+    corrected: bool | None = None
+    speaker_raw: int | None = None
+
+
+class UttRestoreBody(BaseModel):
+    """POST /api/projects/{id}/utterances/restore —— 撤销/重做的唯一写库入口。
+
+    设计理由（《05》§2.2 T-103）：撤销 = 用旧值发起一次新的写库操作，不做前端快照回滚。
+    与其为「批量替换 / 整组重认 / 单句改派 / 合并拆分」各写一套逆运算（四种近似、
+    四种边界），不如给一个通用的「按 uid 还原若干列」原语 —— 四种操作的撤销都是它。
+    """
+
+    items: list[RestoreItem] = Field(min_length=1, max_length=3000)
+
+
 class MergeHintResolveBody(BaseModel):
     action: str = Field(pattern="^(merge|dismiss)$")
 

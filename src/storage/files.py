@@ -108,6 +108,40 @@ class ProjectFiles:
     def stage_file(self, stage: int) -> Path:
         return self.dir / f"stage_{stage}.json"
 
+    def disk_stats(self) -> dict[str, Any]:
+        """工程目录分项体积（T-106 磁盘看板）。
+
+        S0 之后工程目录只剩「源音频 + 几个 JSON」，segments 一般恒为 0 ——
+        这一项保留是为了让老工程（迁移前留下的）一眼看出体积花在哪、
+        并给「清理派生文件」按钮一个可核对的目标。
+        """
+
+        total = source_bytes = audio_bytes = segments_bytes = 0
+        segment_files = 0
+        for p in self.dir.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:  # 文件刚好被删/无权限：跳过，别让看板整个报错
+                continue
+            total += size
+            rel_parts = p.relative_to(self.dir).parts
+            if len(rel_parts) > 1 and rel_parts[0] == "segments":
+                segments_bytes += size
+                segment_files += 1
+            elif p.name.startswith("source."):
+                source_bytes += size
+            elif p.name.startswith("audio_play."):
+                audio_bytes += size
+        return {
+            "source_bytes": source_bytes,
+            "audio_bytes": audio_bytes,
+            "segments_bytes": segments_bytes,
+            "segment_files": segment_files,
+            "total_bytes": total,
+        }
+
     # ---------- JSON 读写 ----------
     def write_json(self, path: Path, data: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

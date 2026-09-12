@@ -12,7 +12,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from src.api.schemas import ReplaceTextBody, UttPatchBody, ok, vs
+from src.api.schemas import ReplaceTextBody, UttBatchBody, UttPatchBody, UttRestoreBody, ok, vs
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
@@ -175,6 +175,151 @@ async def patch_utterance(
         raise InvalidRequest("没有需要更新的字段")
     repo_utterances.update_utt(uid, **fields)
     return ok(_utt_view(repo_utterances.get(uid) or u))
+
+
+@router.post("/api/projects/{pid}/utterances/reassign")
+async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict[str, Any]:
+    """多选批量改派 / 确认 / 撤销认名（S1 T-104）。
+
+    与单句改派（patch_utterance）同语义：manual + corrected=1 + 撤销该句自动入库的样本。
+    区别只在「循环作用于选中项」，且老中心按说话人**去重后重算一次**，不是每句重算一次。
+    批量只作用选中句 —— 用户点名的那 N 句，不动同组其他句子。
+    """
+
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+
+    target_id: str | None = None
+    if body.action == "assign":
+        if not body.speaker_id:
+            raise InvalidRequest("批量改派必须指定 speaker_id")
+        sp = repo_speakers.get_speaker(body.speaker_id)
+        if sp is None or sp.archived:
+            raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
+        target_id = sp.id
+
+    uids = list(dict.fromkeys(body.uids))  # 去重保序：同一句被点两次也只写一次
+    stale_centers: set[str] = set()
+    changed = skipped = 0
+    for uid in uids:
+        u = repo_utterances.get(uid)
+        if u is None or u.project_id != pid:
+            skipped += 1
+            continue
+        old_sid = u.speaker_id
+        if body.action == "assign":
+            if old_sid == target_id and u.corrected:
+                skipped += 1
+                continue
+            repo_utterances.update_utt(
+                uid, speaker_id=target_id, match_state=MatchState.MANUAL.value, corrected=True
+            )
+        elif body.action == "confirm":
+            if old_sid is None:
+                skipped += 1  # 没人可确认：这句现在是「说话人N」
+                continue
+            repo_utterances.update_utt(uid, match_state=MatchState.MANUAL.value, corrected=True)
+        else:  # unassign
+            if old_sid is None and u.corrected:
+                skipped += 1
+                continue
+            repo_utterances.update_utt(
+                uid, speaker_id=None, match_state=MatchState.NEW.value, corrected=True
+            )
+        repo_speakers.revoke_by_utterance(uid)
+        if old_sid and old_sid != target_id:
+            stale_centers.add(old_sid)
+        changed += 1
+
+    for sid in stale_centers:
+        _rebuild_center(sid)
+    if target_id:
+        repo_speakers.touch_seen(target_id, pid)
+    _refresh_status(pid)
+    log.info(
+        "批量改派 project=%s action=%s 选中=%d 改动=%d 跳过=%d 重算中心=%d",
+        pid, body.action, len(uids), changed, skipped, len(stale_centers),
+    )
+    return ok({
+        "action": body.action,
+        "selected": len(uids),
+        "changed": changed,
+        "skipped": skipped,
+        "centers_rebuilt": len(stale_centers),
+        "match_states": repo_utterances.match_state_counts(pid),
+    })
+
+
+@router.post("/api/projects/{pid}/utterances/restore")
+async def restore_utterances(
+    request: Request, pid: str, body: UttRestoreBody
+) -> dict[str, Any]:
+    """按 uid 把若干列还原到旧值（S1 T-103：撤销 / 重做的唯一写库入口）。
+
+    只有出现在请求体里的字段会被写（model_fields_set），其余列一律不动 ——
+    撤销「只改文字」的操作不会顺手把说话人状态也改了。
+    改文字同样清空词级时间戳（与 patch_utterance 同口径：旧词切分已不匹配新文本）。
+    涉及 speaker_id 变化时，与改派同口径做样本撤销 + 中心重算 + 状态刷新。
+    """
+
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+
+    stale_centers: set[str] = set()
+    touched_people: set[str] = set()
+    changed = skipped = 0
+    valid_states = {m.value for m in MatchState}
+
+    for item in body.items:
+        u = repo_utterances.get(item.uid)
+        if u is None or u.project_id != pid:
+            skipped += 1
+            continue
+        given = item.model_fields_set
+        fields: dict[str, Any] = {}
+        if "text" in given and item.text is not None:
+            fields["text"] = item.text.strip()
+            fields["words_json"] = "[]"
+        if "speaker_raw" in given and item.speaker_raw is not None:
+            fields["speaker_raw"] = int(item.speaker_raw)
+        if "match_state" in given and item.match_state in valid_states:
+            fields["match_state"] = item.match_state
+        if "corrected" in given and item.corrected is not None:
+            fields["corrected"] = item.corrected
+        if "speaker_id" in given:
+            sid = item.speaker_id
+            if sid is not None:
+                sp = repo_speakers.get_speaker(sid)
+                if sp is None or sp.archived:
+                    skipped += 1
+                    continue
+                touched_people.add(sid)
+            if sid != u.speaker_id:
+                fields["speaker_id"] = sid
+                repo_speakers.revoke_by_utterance(item.uid)
+                if u.speaker_id:
+                    stale_centers.add(u.speaker_id)
+        if not fields:
+            skipped += 1
+            continue
+        repo_utterances.update_utt(item.uid, **fields)
+        changed += 1
+
+    for sid in stale_centers:
+        _rebuild_center(sid)
+    for sid in touched_people:
+        repo_speakers.touch_seen(sid, pid)
+    _refresh_status(pid)
+    log.info(
+        "还原逐字稿 project=%s 条目=%d 改动=%d 跳过=%d 重算中心=%d",
+        pid, len(body.items), changed, skipped, len(stale_centers),
+    )
+    return ok({
+        "requested": len(body.items),
+        "changed": changed,
+        "skipped": skipped,
+        "match_states": repo_utterances.match_state_counts(pid),
+    })
 
 
 @router.post("/api/projects/{pid}/utterances/replace-text")

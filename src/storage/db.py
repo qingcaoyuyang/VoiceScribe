@@ -33,7 +33,72 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "merge_hints",
     "settings",
     "asr_calls",
+    "migrations",
+    "llm_providers",
+    "llm_calls",
+    "notes",
+    "consents",
+    "audit_log",
 )
+
+
+# schema v1 → v2 增量迁移（《05》§8）。全部 ADD COLUMN / CREATE TABLE，
+# 不改现有列、不重建表，因此回退代码不影响数据结构。
+# ponytail: 幂等靠「重复列名静默跳过」，不逐列 PRAGMA 探查 —— 少一轮查询；
+# schema.sql 已含全部新列（新库直接建好，老库靠 ALTER 补齐）。
+MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("M-01", "ALTER TABLE projects ADD COLUMN scene TEXT NOT NULL DEFAULT ''"),
+    ("M-02a", "ALTER TABLE utterances ADD COLUMN recheck_flag TEXT"),
+    ("M-02b", "ALTER TABLE utterances ADD COLUMN recheck_delta REAL"),
+    ("M-03", "ALTER TABLE speaker_samples ADD COLUMN scene TEXT"),
+    ("M-04a", "ALTER TABLE speakers ADD COLUMN role TEXT NOT NULL DEFAULT ''"),
+    ("M-04b", "ALTER TABLE speakers ADD COLUMN org TEXT NOT NULL DEFAULT ''"),
+    ("M-05a", "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'pipeline'"),
+    ("M-05b", "ALTER TABLE tasks ADD COLUMN ref_id TEXT"),
+    ("M-08", "ALTER TABLE speakers ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _apply_migrations(con: sqlite3.Connection, *, backup: bool = True) -> list[str]:
+    """按序执行未应用的迁移，返回本次新应用的 id 列表。幂等，可重复调用。"""
+
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)"
+    )
+    done = {str(r[0]) for r in con.execute("SELECT id FROM migrations").fetchall()}
+    pending = [(mid, sql) for mid, sql in MIGRATIONS if mid not in done]
+    if not pending:
+        return []
+    if backup:
+        _backup_db(con)
+    applied: list[str] = []
+    for mid, sql in pending:
+        try:
+            con.execute(sql)
+        except sqlite3.OperationalError as exc:
+            # 新库由 schema.sql 直接建好全部列 → ADD COLUMN 报「重复列名」，视为已应用
+            if "duplicate column name" not in str(exc).lower():
+                raise
+        con.execute(
+            "INSERT OR REPLACE INTO migrations(id,applied_at) VALUES(?,strftime('%s','now'))",
+            (mid,),
+        )
+        applied.append(mid)
+    log.info("DB 迁移完成：%s", ",".join(applied))
+    return applied
+
+
+def _backup_db(con: sqlite3.Connection) -> None:
+    """迁移前落一份 .bak（VACUUM INTO 是 SQLite 原生的安全拷备，不走文件复制）。"""
+
+    path = get_db_path()
+    bak = path.with_suffix(path.suffix + ".bak")
+    try:
+        if bak.exists():
+            bak.unlink()
+        con.execute("VACUUM INTO ?", (str(bak),))
+    except sqlite3.Error as exc:  # 备份失败不阻塞启动，但必须留痕
+        log.warning("迁移前备份失败（继续执行）：%s", exc)
 
 
 def init_db(path: Path) -> None:
@@ -52,6 +117,7 @@ def init_db(path: Path) -> None:
     # executescript 内的 PRAGMA 在部分驱动下不进 transaction，显式再确认一次
     with connect() as c:
         _ensure_meta(c)
+        _apply_migrations(c)
         jm = c.execute("PRAGMA journal_mode").fetchone()[0]
         if str(jm).lower() != "wal":
             c.execute("PRAGMA journal_mode=WAL")

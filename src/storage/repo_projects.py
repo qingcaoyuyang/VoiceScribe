@@ -25,6 +25,7 @@ class ProjectRow:
     language_hint: str
     ssd_version: str
     hotwords: list[str]
+    scene: str
     status: str
     last_stage: int
     error: str | None
@@ -49,6 +50,7 @@ class ProjectRow:
             language_hint=r["language_hint"] or "",
             ssd_version=r["ssd_version"] or "300",
             hotwords=json.loads(r["hotwords_json"] or "[]"),
+            scene=r["scene"] or "",
             status=r["status"],
             last_stage=r["last_stage"] or 0,
             error=r["error"],
@@ -65,6 +67,8 @@ class TaskRow:
     id: str
     project_id: str
     stage: int
+    kind: str
+    ref_id: str | None
     progress: float
     stage_label: str | None
     asr_task_id: str | None
@@ -83,6 +87,8 @@ class TaskRow:
             id=r["id"],
             project_id=r["project_id"],
             stage=r["stage"],
+            kind=r["kind"] or "pipeline",
+            ref_id=r["ref_id"],
             progress=float(r["progress"] or 0.0),
             stage_label=r["stage_label"],
             asr_task_id=r["asr_task_id"],
@@ -99,7 +105,7 @@ class TaskRow:
 
 _PROJ_COLS = (
     "id,name,source_path,source_kind,source_ext,duration_ms,size_bytes,sample_rate,channels,"
-    "language_hint,ssd_version,hotwords_json,status,last_stage,error,tos_cleaned,cost_yuan,"
+    "language_hint,ssd_version,hotwords_json,scene,status,last_stage,error,tos_cleaned,cost_yuan,"
     "owner_id,created_at,updated_at"
 )
 

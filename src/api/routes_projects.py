@@ -23,6 +23,7 @@ from src.storage import files as files_mod
 from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.util import ffmpeg
 from src.util.ids import new_id
+from src.voice import hotwords
 
 log = get_logger(__name__)
 
@@ -53,6 +54,7 @@ def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) ->
         "language_hint": row.language_hint,
         "ssd_version": row.ssd_version,
         "hotwords": row.hotwords,
+        "scene": row.scene,
         "status": row.status,
         "last_stage": row.last_stage,
         "error": row.error,
@@ -150,21 +152,60 @@ async def list_projects(
 
 @router.get("/api/projects/{pid}")
 async def get_project(request: Request, pid: str) -> dict[str, Any]:
-    return ok(_project_view(_proj(pid), with_stats=True))
+    view = _project_view(_proj(pid), with_stats=True)
+    st = vs(request)
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    view["disk"] = pf.disk_stats() if pf.exists() else None
+    return ok(view)
 
 
 @router.patch("/api/projects/{pid}")
-async def rename_project(request: Request, pid: str, body: dict[str, Any]) -> dict[str, Any]:
-    """改名（前端 #btn-rename 需要）。只允许改 name，其余字段不开放写入。"""
+async def patch_project(request: Request, pid: str, body: dict[str, Any]) -> dict[str, Any]:
+    """改名 + 术语表（#btn-rename / #btn-glossary 需要）。白名单字段，其余一律不写。"""
 
     _proj(pid)
-    name = str(body.get("name", "")).strip()
-    if not name:
-        raise InvalidRequest("工程名不能为空")
-    name = name[:120]
-    repo_projects.update_project(pid, name=name)
-    log.info("工程改名 project=%s", pid)
+    fields: dict[str, Any] = {}
+    if "name" in body:
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise InvalidRequest("工程名不能为空")
+        fields["name"] = name[:120]
+    if "hotwords" in body:
+        fields["hotwords"] = _clean_hotwords(body.get("hotwords"))
+    if "scene" in body:
+        scene = str(body.get("scene") or "").strip()
+        if scene not in ("", "meeting", "training", "daily"):
+            raise InvalidRequest("scene 只能是 meeting / training / daily 或留空")
+        fields["scene"] = scene
+    if not fields:
+        raise InvalidRequest("没有可更新的字段（支持 name / hotwords / scene）")
+    repo_projects.update_project(pid, **fields)
+    log.info("工程更新 project=%s 字段=%s", pid, ",".join(fields))
     return ok(_project_view(_proj(pid), with_stats=True))
+
+
+MAX_HOTWORDS = 200
+
+
+def _clean_hotwords(raw: Any) -> list[str]:
+    """术语表写入前清洗。规则只此一处：复用 src/voice/hotwords 的 _clean/_valid。"""
+
+    if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+        raise InvalidRequest("hotwords 必须是字符串数组")
+    if len(raw) > MAX_HOTWORDS:
+        raise InvalidRequest(f"术语表最多 {MAX_HOTWORDS} 条，请先精简到 {MAX_HOTWORDS} 条以内")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        term = hotwords._clean(item)
+        if not hotwords._valid(term):
+            continue  # 单字/超长：与下发时同一套规则，这里直接滤掉
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(term)
+    return out
 
 
 @router.delete("/api/projects/{pid}")

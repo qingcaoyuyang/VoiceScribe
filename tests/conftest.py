@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -116,6 +117,40 @@ def golden() -> Iterator[dict[str, Any]]:
         "settings": _settings_for(root),
         "db_path": root / "voicescribe.db",
     }
+
+
+@pytest.fixture(scope="module")
+def golden_copy(golden: dict[str, Any], request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
+    """golden 的**隔离副本**（每个测试模块一份，互不污染 session 级 golden）。
+
+    会真实改库的用例（标注 / 改名 / 合并 / 撤销）必须用它，而不是直接用 golden_db。
+    复制前先 WAL checkpoint(TRUNCATE) 落盘，再只拷主库文件（不拷 -wal/-shm），
+    避免副本带着旧 WAL 出现「库与日志不一致」。
+    """
+
+    src_dir = Path(golden["data_dir"])
+    from src.storage import db
+
+    work = src_dir.parent / (src_dir.name + "-" + request.module.__name__.rsplit(".", 1)[-1])
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    con = sqlite3.connect(src_dir / "voicescribe.db")
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+
+    shutil.copytree(src_dir / "projects", work / "projects")
+    shutil.copyfile(src_dir / "voicescribe.db", work / "voicescribe.db")
+
+    settings = _settings_for(work)
+    db.close_thread_connection()
+    db.init_db(settings.db_path)
+
+    yield {"pid": GOLDEN_PID, "settings": settings, "data_dir": work}
+
+    db.close_thread_connection()
+    shutil.rmtree(work, ignore_errors=True)
 
 
 @pytest.fixture

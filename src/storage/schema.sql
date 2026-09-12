@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS projects (
   language_hint  TEXT DEFAULT '',           -- 空 = 自动中英（R6）
   ssd_version    TEXT DEFAULT '300',
   hotwords_json  TEXT DEFAULT '[]',         -- 本项目术语表（C9 优先级①）
+  scene          TEXT NOT NULL DEFAULT '',  -- M-01 会议/培训/日常（S2 阈值预设）
   status         TEXT NOT NULL DEFAULT 'created',
   last_stage     INTEGER DEFAULT 0,         -- 断点续跑用（1..8）
   error          TEXT,
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   id             TEXT PRIMARY KEY,
   project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   stage          INTEGER NOT NULL,          -- 当前/失败所在阶段 1..8
+  kind           TEXT NOT NULL DEFAULT 'pipeline', -- M-05 pipeline|notes|recheck
+  ref_id         TEXT,                      -- notes → notes.id
   progress       REAL NOT NULL DEFAULT 0,   -- 0..1（映射架构 §4.1 区间）
   stage_label    TEXT,
   asr_task_id    TEXT,                      -- ⚠️ = X-Api-Request-Id，必须落库
@@ -55,7 +58,10 @@ CREATE TABLE IF NOT EXISTS speakers (
   id               TEXT PRIMARY KEY,
   name             TEXT NOT NULL,
   note             TEXT DEFAULT '',          -- 部门/角色
+  role             TEXT NOT NULL DEFAULT '', -- M-04 角色（主持人/参会人…）
+  org              TEXT NOT NULL DEFAULT '', -- M-04 单位/职务
   color            TEXT NOT NULL,            -- #RRGGBB，跨工程一致
+  enc_version      INTEGER NOT NULL DEFAULT 0, -- M-08 0=明文历史 1=AES-GCM
   center_embedding BLOB NOT NULL,            -- ⚠️ 时长加权中心，比对唯一依据（M2/H4）
   center_version   INTEGER NOT NULL DEFAULT 1,
   total_dur_ms     INTEGER NOT NULL DEFAULT 0,
@@ -91,6 +97,8 @@ CREATE TABLE IF NOT EXISTS utterances (
   quality        REAL,                       -- ∈ (0,1]，RMS/SNR 评分
   enrollable     INTEGER NOT NULL DEFAULT 0, -- seg_dur_ms >= min_seg_sec*1000
   corrected      INTEGER NOT NULL DEFAULT 0,
+  recheck_flag   TEXT,                       -- M-02 疑似错分标记（可空）
+  recheck_delta  REAL,                       -- M-02 best-own 的 Δ
   embedding_blob BLOB                        -- 192 × float32 = 768 字节
 );
 CREATE INDEX IF NOT EXISTS idx_utt_project_seq ON utterances(project_id, seq);
@@ -109,6 +117,7 @@ CREATE TABLE IF NOT EXISTS speaker_samples (
   quality        REAL,
   snr            REAL,
   source         TEXT NOT NULL,              -- auto_enroll|user_confirmed|user_created
+  scene          TEXT,                       -- M-03 样本来源场景，供分层重算
   revoked        INTEGER NOT NULL DEFAULT 0, -- 被纠正的误判样本，不参与重算
   created_at     INTEGER NOT NULL
 );
@@ -145,3 +154,90 @@ CREATE TABLE IF NOT EXISTS asr_calls (
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_calls_project ON asr_calls(project_id, created_at DESC);
+
+-- ===================== schema v2 新增（S1–S6，逐条见《05》§8）=====================
+
+-- M-09 迁移元数据：已应用的迁移 id
+CREATE TABLE IF NOT EXISTS migrations (
+  id         TEXT PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
+-- M-06 大模型 Provider（用户自备，可配多个，一个默认）
+CREATE TABLE IF NOT EXISTS llm_providers (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  protocol      TEXT NOT NULL,                -- openai_compatible | ollama
+  base_url      TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  api_key_enc   BLOB,                         -- AES-GCM 密文（H11），Ollama 可空
+  temperature   REAL NOT NULL DEFAULT 0.3,
+  timeout_sec   INTEGER NOT NULL DEFAULT 120,
+  max_tokens    INTEGER NOT NULL DEFAULT 4096,
+  extra_headers TEXT DEFAULT '{}',
+  price_in      REAL NOT NULL DEFAULT 0,      -- 元/百万 token
+  price_out     REAL NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  is_default    INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+
+-- M-06 H12：每一次大模型调用都必须落这里，不允许绕过
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id                TEXT PRIMARY KEY,
+  project_id        TEXT,
+  provider_id       TEXT NOT NULL,
+  provider_name     TEXT NOT NULL,            -- 冗余：Provider 删了记录仍可读
+  model             TEXT NOT NULL,
+  purpose           TEXT NOT NULL,            -- connectivity_test | notes_minutes | ...
+  request_json      TEXT NOT NULL,
+  response_text     TEXT,
+  prompt_tokens     INTEGER,
+  completion_tokens INTEGER,
+  total_tokens      INTEGER,
+  latency_ms        INTEGER,
+  cost_yuan         REAL,
+  status            TEXT NOT NULL,            -- ok | error | timeout
+  error             TEXT,
+  created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_project ON llm_calls(project_id, created_at DESC);
+
+-- M-06 纪要（一次生成一条，可多版本）
+CREATE TABLE IF NOT EXISTS notes (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  provider_id  TEXT,
+  provider_name TEXT,
+  model        TEXT,
+  template     TEXT NOT NULL DEFAULT 'minutes',
+  content_json TEXT NOT NULL,
+  markdown     TEXT,
+  llm_call_id  TEXT,
+  status       TEXT NOT NULL DEFAULT 'ok',
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id, created_at DESC);
+
+-- M-07 知情同意（S6）：建档 / 录样本前必须勾选
+CREATE TABLE IF NOT EXISTS consents (
+  id          TEXT PRIMARY KEY,
+  speaker_id  TEXT,
+  kind        TEXT NOT NULL,                  -- enroll | sample
+  method      TEXT NOT NULL DEFAULT 'ui',     -- ui | api
+  note        TEXT DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+
+-- M-07 审计日志（S6）：创建/确认/改派/合并/拆分/删除/导出
+CREATE TABLE IF NOT EXISTS audit_log (
+  id         TEXT PRIMARY KEY,
+  action     TEXT NOT NULL,
+  target     TEXT,
+  project_id TEXT,
+  detail     TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
