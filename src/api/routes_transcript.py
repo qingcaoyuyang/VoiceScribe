@@ -16,7 +16,7 @@ from src.api.schemas import ReplaceTextBody, UttBatchBody, UttPatchBody, UttRest
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
-from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
 from src.util.timefmt import ms_to_clock
 from src.voice import matcher
 
@@ -208,6 +208,10 @@ async def patch_utterance(
             "单句改派 project=%s utt=%s %s→%s revoked=%d",
             pid, uid, old_sid, sp.id, revoked,
         )
+        repo_audit.record(
+            "utterance_reassign", target=uid, project_id=pid,
+            detail=f"单句改派 → {sp.name}({sp.id}) · 撤销样本 {revoked}",
+        )
         _refresh_status(pid)
         return ok(_utt_view(repo_utterances.get(uid) or u))
 
@@ -279,6 +283,10 @@ async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict
     log.info(
         "批量改派 project=%s action=%s 选中=%d 改动=%d 跳过=%d 重算中心=%d",
         pid, body.action, len(uids), changed, skipped, len(stale_centers),
+    )
+    repo_audit.record(
+        "utterance_reassign", target=f"批量 {body.action}", project_id=pid,
+        detail=f"选中 {len(uids)} · 改动 {changed} · 跳过 {skipped}",
     )
     return ok({
         "action": body.action,
@@ -493,6 +501,7 @@ async def export_transcript_txt(request: Request, pid: str) -> Response:
     name, lines = _transcript_lines(pid)
     body = (name + "\n\n" + "\n".join(lines) + "\n").encode("utf-8")
     log.info("导出逐字稿 txt project=%s 行=%d", pid, len(lines))
+    repo_audit.record("export", target="逐字稿.txt", project_id=pid, detail=f"{len(lines)} 行")
     return _download(body, f"{_safe_filename(name, pid)}.txt", "text/plain; charset=utf-8")
 
 
@@ -502,6 +511,7 @@ async def export_transcript_pdf(request: Request, pid: str) -> Response:
 
     name, lines = _transcript_lines(pid)
     log.info("导出逐字稿 pdf project=%s 行=%d", pid, len(lines))
+    repo_audit.record("export", target="逐字稿.pdf", project_id=pid, detail=f"{len(lines)} 行")
     return _download(make_pdf(name, lines), f"{_safe_filename(name, pid)}.pdf",
                      "application/pdf")
 
@@ -541,6 +551,7 @@ async def export_transcript_srt(request: Request, pid: str) -> Response:
         for i, u in enumerate(rows, 1)
     ]
     log.info("导出逐字稿 srt project=%s 行=%d", pid, len(rows))
+    repo_audit.record("export", target="字幕.srt", project_id=pid, detail=f"{len(rows)} 行")
     return _download("\n".join(blocks).encode("utf-8"),
                      f"{_safe_filename(name, pid)}.srt", "application/x-subrip; charset=utf-8")
 
@@ -556,6 +567,7 @@ async def export_transcript_vtt(request: Request, pid: str) -> Response:
     ]
     body = "WEBVTT\n\n" + "\n".join(blocks)
     log.info("导出逐字稿 vtt project=%s 行=%d", pid, len(rows))
+    repo_audit.record("export", target="字幕.vtt", project_id=pid, detail=f"{len(rows)} 行")
     return _download(body.encode("utf-8"),
                      f"{_safe_filename(name, pid)}.vtt", "text/vtt; charset=utf-8")
 
@@ -568,6 +580,7 @@ async def export_transcript_docx(request: Request, pid: str) -> Response:
     blocks = [("title", name), ("meta", f"共 {len(lines)} 句")]
     blocks += [("p", line) for line in lines]
     log.info("导出逐字稿 docx project=%s 行=%d", pid, len(lines))
+    repo_audit.record("export", target="逐字稿.docx", project_id=pid, detail=f"{len(lines)} 行")
     return _download(
         make_docx(blocks), f"{_safe_filename(name, pid)}.docx",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

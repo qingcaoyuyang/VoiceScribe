@@ -7,9 +7,11 @@ H9：TOS 删除走 TosClient（cloud/），非付费调用。
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import FileResponse
 
 from src.api.schemas import SettingsPutBody, ok, vs
 from src.config import TUNABLE_KEYS, apply_db_overrides
@@ -22,6 +24,17 @@ from src.util.ids import now_sec
 log = get_logger(__name__)
 
 router = APIRouter(tags=["settings"])
+
+PRIVACY_DOC = Path(__file__).resolve().parents[2] / "docs" / "隐私声明.md"
+
+
+@router.get("/privacy", include_in_schema=False)
+async def privacy_statement() -> FileResponse:
+    """隐私声明（T-165）：docs/隐私声明.md 原样给浏览器，不引 Markdown 渲染依赖。"""
+
+    if not PRIVACY_DOC.is_file():
+        raise InvalidRequest("隐私声明文件缺失（docs/隐私声明.md）")
+    return FileResponse(PRIVACY_DOC, media_type="text/plain; charset=utf-8")
 
 
 def _db_overrides() -> dict[str, str]:

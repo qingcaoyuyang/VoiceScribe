@@ -268,6 +268,13 @@ export async function openSpeakerDialog(o) {
   body.appendChild(el("div", { class: "small muted", style: { marginTop: "4px" },
     text: "取消勾选 → 只改最长的那一句，标记为「手动指定」（不影响整组）。" }));
 
+  // ---- 知情同意（T-162）----
+  // 建档 / 确认认名会把这段声音写进本地声纹库：先要一句「已获得本人同意」，并留痕可查。
+  const consentBox = el("input", { type: "checkbox", style: { marginRight: "6px" } });
+  body.appendChild(el("label", { class: "chip", style: { marginTop: "8px" } }, [
+    consentBox, document.createTextNode("已获得该说话人同意，其声音可存入本地声纹库"),
+  ]));
+
   const btnSave = el("button", { class: "btn primary", text: "保存" });
   const d = dialog(title, body, {
     wide: true,
@@ -297,6 +304,13 @@ export async function openSpeakerDialog(o) {
       }
       payload.action = "confirm";
       payload.speaker_id = choice;
+    }
+    if (payload.action === "new" || payload.action === "confirm") {
+      if (!consentBox.checked) {
+        toast("请先勾选「已获得说话人同意」（同意记录会留痕、可查）", "error");
+        return;
+      }
+      payload.consent = true;
     }
     btnSave.disabled = true;
     try {

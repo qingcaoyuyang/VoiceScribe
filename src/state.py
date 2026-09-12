@@ -75,6 +75,15 @@ class AppState:
             repo_speakers.set_secret_box(get_box(self._settings.data_dir))
         except Exception:
             log.warning("主密钥初始化失败，声纹将按明文落库", exc_info=True)
+        else:
+            # T-161：老库的明文向量在这里一次性补加密（失败不阻塞启动 —— 读时按魔数识别，
+            # 明文行照样能用，只是脚本验不到「0 命中」）。
+            try:
+                n = repo_speakers.encrypt_legacy()
+                if n:
+                    log.info("存量声纹向量补加密：%d 行", n)
+            except Exception:
+                log.warning("存量声纹向量补加密失败（本次按明文继续）", exc_info=True)
         orch = self.orchestrator
         # S5 T-151：上次进程遗留 running 任务 → 标 interrupted 并自动续跑
         await self._resume_interrupted(orch)

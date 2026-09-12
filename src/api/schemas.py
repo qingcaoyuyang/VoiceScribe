@@ -45,6 +45,7 @@ class ResolveBody(BaseModel):
     name: str | None = None
     note: str = ""
     color: str | None = None
+    consent: bool = False   # T-162：confirm / new 会入库样本，必须为 true（未同意 → 400）
 
 
 class UttPatchBody(BaseModel):

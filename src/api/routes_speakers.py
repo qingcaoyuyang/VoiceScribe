@@ -25,6 +25,7 @@ from src.api.schemas import (
 from src.constants import MatchState, SampleSource, TaskKind, palette_color
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
+    ConsentRequired,
     DuplicateSpeakerName,
     InvalidRequest,
     NoEnrollableSegment,
@@ -32,7 +33,7 @@ from src.pipeline.errors import (
     SpeakerNotFound,
     VoiceScribeError,
 )
-from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb
 from src.util import ffmpeg
 from src.util.ids import new_id
@@ -189,6 +190,12 @@ async def resolve_speaker(
             raise InvalidRequest(f"逐字稿条目不存在：{body.utterance_id}")
         target = [single]
 
+    # T-162：confirm / new 都会把这段声音写进本地声纹库 —— 先要一句「已获得本人同意」。
+    if body.action in ("confirm", "new") and not body.consent:
+        raise ConsentRequired(
+            "建档或确认认名会把这段声音存入本地声纹库，请先勾选「已获得说话人同意」"
+        )
+
     if body.action == "confirm":
         return ok(_do_confirm(pid, raw, target, body, single is not None, st.settings.emb_update_w))
     if body.action == "new":
@@ -251,6 +258,11 @@ def _do_confirm(
         log.info("确认写回中心 speaker=%s cos=%.4f 新样本=%d",
                  sp.id, cos(sp.center, new_center), added)
     repo_speakers.touch_seen(sp.id, pid)
+    repo_speakers.add_consent(speaker_id=sp.id, kind="enroll", note=f"project={pid}")
+    repo_audit.record(
+        "speaker_confirm", target=f"{sp.name}({sp.id})", project_id=pid,
+        detail=f"说话人{raw} · {len(target)} 句 · 剔除旧样本 {revoked}",
+    )
     _refresh_status(pid)
     return {
         "action": "confirm", "speaker_id": sp.id, "name": sp.name,
@@ -288,6 +300,11 @@ def _do_new(
     )
     added = _enroll_group(pid, sid, group_rows, SampleSource.USER_CREATED.value)
     repo_speakers.recount_speaker(sid)
+    repo_speakers.add_consent(speaker_id=sid, kind="enroll", note=f"project={pid}")
+    repo_audit.record(
+        "speaker_create", target=f"{name}({sid})", project_id=pid,
+        detail=f"说话人{raw} · 样本 {added}",
+    )
     log.info("新建人员 project=%s raw=%d → %s(%s) 样本=%d", pid, raw, name, sid, added)
     _refresh_status(pid)
     return {"action": "new", "speaker_id": sid, "name": name, "applied": len(group_rows),
@@ -310,6 +327,10 @@ def _do_unassign(
     )
     for osid in old_sids:
         _rebuild_center(osid)
+    repo_audit.record(
+        "speaker_unassign", target=f"说话人{raw}", project_id=pid,
+        detail=f"撤销 {len(target)} 句 · 剔除样本 {revoked}",
+    )
     _refresh_status(pid)
     log.info("撤销认名 project=%s raw=%d revoked=%d", pid, raw, revoked)
     return {"action": "unassign", "speaker_raw": raw, "revoked_samples": revoked}
@@ -356,6 +377,9 @@ async def resolve_merge_hint(
             u.id, speaker_raw=keep, speaker_id=sid, match_state=state, corrected=True
         )
     log.info("合并组 project=%s %d←%d", pid, keep, drop)
+    repo_audit.record(
+        "speaker_group_merge", target=f"{keep}←{drop}", project_id=pid, detail=f"合并提示 {hid}"
+    )
     _refresh_status(pid)
     return ok({"action": "merge", "hint_id": hid, "merged_into": keep, "merged_from": drop})
 
@@ -481,6 +505,9 @@ async def merge_groups(request: Request, pid: str, body: GroupMergeBody) -> dict
         _rebuild_center(sid)
     _refresh_status(pid)
     log.info("并组 project=%s %d<-%d 句数=%d", pid, keep, drop, moved)
+    repo_audit.record(
+        "speaker_group_merge", target=f"{keep}←{drop}", project_id=pid, detail=f"移动 {moved} 句"
+    )
     return ok({
         "merged_into": keep,
         "merged_from": drop,
@@ -516,6 +543,9 @@ async def split_group(
     relabeled = _relabel_groups(pid, [raw, new_raw], st.settings)
     _refresh_status(pid)
     log.info("拆组 project=%s %d->%d 句数=%d", pid, raw, new_raw, moved)
+    repo_audit.record(
+        "speaker_split", target=f"{raw}→{new_raw}", project_id=pid, detail=f"拆分 {moved} 句"
+    )
     return ok({
         "raw": raw,
         "new_raw": new_raw,
@@ -564,6 +594,7 @@ async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
     samples = repo_speakers.list_samples(sid)
     return ok({
         **_speaker_view(s),
+        "consents": repo_speakers.list_consents(sid),   # T-162：同意记录可查
         "samples": [
             {"id": sm.id, "project_id": sm.project_id, "utterance_id": sm.utterance_id,
              "duration_ms": sm.duration_ms, "quality": sm.quality, "source": sm.source,
@@ -644,6 +675,10 @@ async def merge_speakers(request: Request, body: SpeakerMergeBody) -> dict[str, 
     _rebuild_center(dst.id)
     repo_speakers.archive_speaker(src.id)
     log.info("合并人员 %s→%s 样本=%d 重指向=%d", src.id, dst.id, moved, reassigned)
+    repo_audit.record(
+        "speaker_merge", target=f"{src.name}({src.id})→{dst.name}({dst.id})",
+        detail=f"迁移样本 {moved} · 重指向 {reassigned}",
+    )
     return ok({
         "source_id": src.id, "target_id": dst.id, "moved_samples": moved,
         "reassigned_utterances": reassigned,
@@ -691,19 +726,56 @@ async def archive_speaker(
     if s is None:
         raise SpeakerNotFound(f"声纹档案不存在：{sid}")
     if purge:
-        reset_n, pids = repo_utterances.reset_speaker_global(sid)
-        for p in pids:
-            _refresh_status(p)
-        deleted_samples = repo_speakers.delete_samples(sid)
-        repo_speakers.delete_speaker(sid)
-        log.info(
-            "物理删除人员 %s(%s) 重置片段=%d 受影响工程=%s 删样本=%d",
-            s.name, sid, reset_n, pids, deleted_samples,
-        )
-        return ok({
-            "purged": sid, "name": s.name, "reset_utterances": reset_n,
-            "affected_projects": pids, "deleted_samples": deleted_samples,
-        })
+        return ok(_purge_speaker(s))
     repo_speakers.archive_speaker(sid)
+    repo_audit.record("speaker_archive", target=f"{s.name}({s.id})")
     log.info("归档人员 %s(%s)", s.name, sid)
     return ok({"archived": sid, "name": s.name})
+
+
+def _purge_speaker(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
+    """物理抹除（T-163）：工程内引用回到「未标识」→ 删样本 → 删同意记录 → 删档案行。
+
+    S0 起不再落切片文件（试听按时间轴即时切片），所以「删切片」这一步天然为空。
+    audit_log 留一条 speaker_purge（姓名 + 计数）：人没了，但「确实抹除过」要查得到。
+    """
+
+    reset_n, pids = repo_utterances.reset_speaker_global(s.id)
+    for p in pids:
+        _refresh_status(p)
+    deleted_samples = repo_speakers.delete_samples(s.id)
+    deleted_consents = repo_speakers.delete_consents(s.id)
+    repo_speakers.delete_speaker(s.id)
+    repo_audit.record(
+        "speaker_purge", target=f"{s.name}({s.id})",
+        detail=f"重置片段 {reset_n} · 删样本 {deleted_samples} · 影响工程 {len(pids)}",
+    )
+    log.info(
+        "物理删除人员 %s(%s) 重置片段=%d 受影响工程=%s 删样本=%d 删同意=%d",
+        s.name, s.id, reset_n, pids, deleted_samples, deleted_consents,
+    )
+    return {
+        "purged": s.id, "name": s.name, "reset_utterances": reset_n,
+        "affected_projects": pids, "deleted_samples": deleted_samples,
+        "deleted_consents": deleted_consents,
+    }
+
+
+@router.post("/api/speakers/{sid}/erase")
+async def erase_speaker(request: Request, sid: str) -> dict[str, Any]:
+    """一键抹除（T-163）：DELETE ?purge=true 的同义接口，名字更直白（撤回同意 → 全删）。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    return ok(_purge_speaker(s))
+
+
+@router.get("/api/audit-log")
+async def get_audit_log(
+    request: Request, limit: int = 100, project_id: str | None = None
+) -> dict[str, Any]:
+    """审计日志（T-164）：创建 / 确认 / 改派 / 合并 / 拆分 / 删除 / 导出。"""
+
+    items = repo_audit.list_recent(limit=limit, project_id=project_id)
+    return ok({"items": items, "total": len(items), "actions": repo_audit.ACTIONS})

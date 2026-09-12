@@ -306,7 +306,8 @@ def test_reassign_utterance_to_other_raw_group(client: TestClient, golden_copy: 
     target, src = groups[0], groups[1]
     # 先给目标组建档命名 —— 只有这样才谈得上「并进去要继承身份」
     _data(client.post(f"/api/projects/{pid}/speakers/{target['speaker_raw']}/resolve",
-                      json={'action': 'new', 'name': '复核测试目标', 'apply_all': True}))
+                      json={'action': 'new', 'name': '复核测试目标', 'apply_all': True,
+                            'consent': True}))
     rep2 = _data(client.get(f'/api/projects/{pid}/separation-report'))
     tgt = next(g for g in rep2['groups'] if g['speaker_raw'] == target['speaker_raw'])
     assert tgt['speaker_id'], '建档后目标组应带上 speaker_id'

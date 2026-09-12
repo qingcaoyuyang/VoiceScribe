@@ -369,6 +369,23 @@ def test_restore_sh_refuses_pack_without_database(tmp_path: Path) -> None:
 
 
 @needs_bash
+def test_restore_sh_refuses_multiple_packs(tmp_path: Path) -> None:
+    """一次只认一个包：glob 展开成多个时静默取第一个 = 恢复错包（真事故，见 restore.sh 注释）。"""
+
+    script = _place_script(tmp_path, "restore.sh")
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    packs = [tmp_path / f"{n}.tar.gz" for n in ("a", "b")]
+    for p in packs:
+        p.write_bytes(b"not-a-tar")
+
+    r = subprocess.run([_bash(), str(script), *map(str, packs)], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=60, errors="replace")
+    combined = r.stdout + r.stderr
+    assert r.returncode == 2, combined
+    assert "只接受一个" in combined, combined
+
+
+@needs_bash
 def test_diagnose_sh_delegates_to_redacting_python_pack() -> None:
     """诊断包的内容必须由 src.diag 生成（shell 里做不了子串级脱敏），并支持健康快照。"""
 

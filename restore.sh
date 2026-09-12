@@ -16,6 +16,13 @@ if [[ -z "${file}" || ! -f "${file}" ]]; then
   exit 2
 fi
 
+# 一次只认一个包：`restore.sh backups/*.tar.gz` 展开成多个时，静默取第一个会恢复错包
+# —— 老的、明文声纹的包被恢复上去，用户看到的是「声纹库莫名回退」（真事故）。
+if [[ $# -ne 1 ]]; then
+  echo "✗ 只接受一个备份包（收到 $# 个）：请明确指定要恢复的那一个。" >&2
+  exit 2
+fi
+
 # 1) 服务必须停着：运行中的库被整文件替换，等于读到半截数据
 if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
   echo "✗ 服务正在运行（PID $(cat "${PID_FILE}")），请先 ./stop.sh 再恢复。" >&2

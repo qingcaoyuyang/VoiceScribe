@@ -681,21 +681,21 @@ def test_resolve_rejects_bad_input(client: TestClient, pid: str) -> None:
     """标注接口的入参关卡：缺 name / 缺 speaker_id / 未知编号 / 单句缺 uid → 400。"""
 
     url = f"/api/projects/{pid}/speakers/1/resolve"
-    r = client.post(url, json={"action": "new"})
+    r = client.post(url, json={"action": "new", "consent": True})
     assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
     assert "name" in _err(r)["message"]
 
-    r = client.post(url, json={"action": "new", "name": "   "})
+    r = client.post(url, json={"action": "new", "name": "   ", "consent": True})
     assert r.status_code == 400, "全空白姓名等同缺 name"
 
-    r = client.post(url, json={"action": "confirm"})
+    r = client.post(url, json={"action": "confirm", "consent": True})
     assert r.status_code == 400 and "speaker_id" in _err(r)["message"]
 
-    r = client.post(url, json={"action": "new", "name": "谁", "apply_all": False})
+    r = client.post(url, json={"action": "new", "name": "谁", "apply_all": False, "consent": True})
     assert r.status_code == 400 and "utterance_id" in _err(r)["message"]
 
     r = client.post(f"/api/projects/{pid}/speakers/99/resolve",
-                    json={"action": "new", "name": "谁"})
+                    json={"action": "new", "name": "谁", "consent": True})
     assert r.status_code == 400 and "99" in _err(r)["message"]
 
     r = client.post(url, json={"action": "随便"})
@@ -709,7 +709,8 @@ def test_resolve_new_enrolls_and_rejects_duplicate_name(client: TestClient, pid:
     """T-045 + TC-056：建档 → center_version=1、样本 ≤12、整组 146 句同步；同名 409。"""
 
     d = _data(client.post(f"/api/projects/{pid}/speakers/1/resolve",
-                          json={"action": "new", "name": "张三月会", "note": "月会主讲"}))
+                          json={"action": "new", "name": "张三月会", "note": "月会主讲",
+                                "consent": True}))
     sid = d["speaker_id"]
     STATE["zhang"] = sid
     assert d["action"] == "new" and d["name"] == "张三月会"
@@ -731,7 +732,7 @@ def test_resolve_new_enrolls_and_rejects_duplicate_name(client: TestClient, pid:
 
     # TC-056：同名活跃档案唯一
     r = client.post(f"/api/projects/{pid}/speakers/4/resolve",
-                    json={"action": "new", "name": "张三月会"})
+                    json={"action": "new", "name": "张三月会", "consent": True})
     assert r.status_code == 409
     e = _err(r)
     assert e["error_code"] == "DUPLICATE_SPEAKER_NAME"
@@ -748,7 +749,7 @@ def test_confirm_writes_back_center_incrementally(client: TestClient, pid: str) 
     old_center, old_ver, old_dur = old.center.copy(), old.center_version, old.total_dur_ms
 
     d = _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
-                          json={"action": "confirm", "speaker_id": sid}))
+                          json={"action": "confirm", "speaker_id": sid, "consent": True}))
     assert d["action"] == "confirm" and d["speaker_id"] == sid and d["name"] == "张三月会"
     assert d["applied"] == 7 and d["match_state"] == "auto"
 
@@ -812,7 +813,8 @@ def test_second_speaker_and_single_utterance_reassign(client: TestClient, pid: s
     """TC-057：建第二个人 + 单句改派 → manual/corrected，原主样本 revoked 且中心重算。"""
 
     d = _data(client.post(f"/api/projects/{pid}/speakers/2/resolve",
-                          json={"action": "new", "name": "李四", "color": "#10B981"}))
+                          json={"action": "new", "name": "李四", "color": "#10B981",
+                                "consent": True}))
     li = d["speaker_id"]
     STATE["li"] = li
     assert d["applied"] == 46 and d["samples"] == 12
@@ -986,10 +988,11 @@ def test_project_status_transitions_to_finalized(client: TestClient, pid: str) -
     assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
     # 先把早前用例里被撤销的 raw3 认回张三，再处理剩下三组
     _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
-                      json={"action": "confirm", "speaker_id": str(STATE["zhang"])}))
+                      json={"action": "confirm", "speaker_id": str(STATE["zhang"]),
+                            "consent": True}))
     for raw, name in ((4, "王五"), (5, "赵六"), (6, "钱七")):
         d = _data(client.post(f"/api/projects/{pid}/speakers/{raw}/resolve",
-                              json={"action": "new", "name": name}))
+                              json={"action": "new", "name": name, "consent": True}))
         assert d["applied"] > 0 and d["samples"] > 0
         STATE[name] = d["speaker_id"]
 
@@ -1005,7 +1008,8 @@ def test_project_status_transitions_to_finalized(client: TestClient, pid: str) -
     assert _data(client.get(f"/api/projects/{pid}"))["status"] == "completed_need_review"
     # 再认回来 → 重新 finalized
     _data(client.post(f"/api/projects/{pid}/speakers/6/resolve",
-                      json={"action": "confirm", "speaker_id": str(STATE["钱七"])}))
+                      json={"action": "confirm", "speaker_id": str(STATE["钱七"]),
+                            "consent": True}))
     assert _data(client.get(f"/api/projects/{pid}"))["status"] == "finalized"
 
 
@@ -1268,7 +1272,7 @@ def test_purge_speaker_resets_utterances_then_rematch_and_restore(
     # 恢复：重新建档赵六，工程回到 finalized、库里回到 4 人
     # （后续 test_export_then_import_roundtrip 依赖 {张三,王五,赵六,钱七} 与工程数 1）
     r = _data(client.post(f"/api/projects/{pid}/speakers/5/resolve",
-                          json={"action": "new", "name": "赵六"}))
+                          json={"action": "new", "name": "赵六", "consent": True}))
     assert r["applied"] == 7 and r["samples"] == expect_samples
     STATE["赵六"] = r["speaker_id"]
     assert r["speaker_id"] != sid, "重建必须是全新档案，不能复活已删的 id"

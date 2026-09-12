@@ -136,8 +136,10 @@ export const VS = {
     api.post("/api/speakers/merge", { source_id: sourceId, target_id: targetId }),
   rebuildSpeaker: (sid) => api.post(`/api/speakers/${sid}/rebuild`, {}),
   archiveSpeaker: (sid) => api.del(`/api/speakers/${sid}`),
-  /** 物理删除声纹档案（优化点4）：不可恢复，全部工程里该人的标注回到「未标识」。 */
-  purgeSpeaker: (sid) => api.del(`/api/speakers/${sid}?purge=true`),
+  /** 一键抹除（T-163）：中心向量 + 样本 + 同意记录一起删；相关发言回到「未标识」。 */
+  eraseSpeaker: (sid) => api.post(`/api/speakers/${sid}/erase`, {}),
+  /** 审计日志（T-164）：建档 / 确认 / 改派 / 合并 / 拆分 / 抹除 / 导出。 */
+  auditLog: (limit = 100) => api.get(`/api/audit-log?limit=${limit}`),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),

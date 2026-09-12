@@ -15,7 +15,7 @@ import numpy as np
 
 from src.constants import EMBED_DIM
 from src.util.crypto import CryptoError
-from src.util.ids import now_sec
+from src.util.ids import new_id, now_sec
 
 
 def emb_to_blob(vec: np.ndarray) -> bytes:
@@ -62,6 +62,45 @@ def _spk_vec(blob: bytes | None) -> np.ndarray | None:
             raise CryptoError("声纹库已加密，但主密钥不可用：请检查钥匙串或 data/.keyfile")
         return np.frombuffer(_BOX.decrypt_bytes(bytes(blob[4:])), dtype=np.float32).copy()
     return blob_to_emb(blob)
+
+
+def encrypt_legacy() -> int:
+    """存量明文向量一次性补加密（T-161 老库迁移）。返回改写的行数，无密钥则原样返回 0。
+
+    启动时调一次：老库靠「有没有魔数头」识别，不重写也能读，但只有重写之后
+    scripts/verify_no_plaintext_embedding.py 才能验到「0 命中」。幂等 —— 已加密的行跳过。
+    """
+
+    if _BOX is None:
+        return 0
+    from src.storage import db
+
+    n = 0
+    with db.transaction() as c:
+        for r in c.execute(
+            "SELECT id,center_embedding FROM speakers "
+            "WHERE enc_version=0 AND center_embedding IS NOT NULL"
+        ).fetchall():
+            raw = bytes(r["center_embedding"])
+            if raw[:4] != _ENC_MAGIC:
+                c.execute(
+                    "UPDATE speakers SET center_embedding=? WHERE id=?",
+                    (_ENC_MAGIC + _BOX.encrypt_bytes(raw), r["id"]),
+                )
+                n += 1
+            c.execute("UPDATE speakers SET enc_version=1 WHERE id=?", (r["id"],))
+        for r in c.execute(
+            "SELECT id,embedding FROM speaker_samples WHERE embedding IS NOT NULL"
+        ).fetchall():
+            raw = bytes(r["embedding"])
+            if raw[:4] == _ENC_MAGIC:
+                continue
+            c.execute(
+                "UPDATE speaker_samples SET embedding=? WHERE id=?",
+                (_ENC_MAGIC + _BOX.encrypt_bytes(raw), r["id"]),
+            )
+            n += 1
+    return n
 
 
 @dataclass
@@ -443,3 +482,53 @@ def recount_speaker(sid: str) -> None:
         (sid,),
     )
     update_speaker(sid, sample_count=int(r["n"]) if r else 0, total_dur_ms=int(r["d"] or 0) if r else 0)
+
+
+# ---------------- 知情同意（T-162，S6）----------------
+# 录的是别人的声音，「有没有征得本人同意」必须留痕、可查，并随档案一起抹除。
+# kind：enroll（建档）/ sample（后续补样本）；method：ui（界面勾选）/ api（程序调用）。
+
+
+def add_consent(*, speaker_id: str | None, kind: str, method: str = "ui", note: str = "") -> str:
+    """记一条同意，返回 consent id。speaker_id 允许为空（留痕但不指向具体档案）。"""
+
+    from src.storage import db
+
+    cid = new_id()
+    db.execute(
+        "INSERT INTO consents(id,speaker_id,kind,method,note,created_at) VALUES(?,?,?,?,?,?)",
+        (cid, speaker_id, kind, method, note, now_sec()),
+    )
+    return cid
+
+
+def list_consents(speaker_id: str | None = None) -> list[dict[str, Any]]:
+    from src.storage import db
+
+    sql = "SELECT * FROM consents"
+    params: tuple[Any, ...] = ()
+    if speaker_id:
+        sql += " WHERE speaker_id=?"
+        params = (speaker_id,)
+    sql += " ORDER BY created_at DESC LIMIT 200"
+    return [
+        {
+            "id": str(r["id"]),
+            "speaker_id": r["speaker_id"],
+            "kind": str(r["kind"]),
+            "method": str(r["method"]),
+            "note": str(r["note"] or ""),
+            "created_at": int(r["created_at"]),
+        }
+        for r in db.query(sql, params)
+    ]
+
+
+def delete_consents(speaker_id: str) -> int:
+    """抹除档案时一并清掉。「确实取得过同意」这件事留在 audit_log 里。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute("DELETE FROM consents WHERE speaker_id=?", (speaker_id,))
+        return cur.rowcount or 0

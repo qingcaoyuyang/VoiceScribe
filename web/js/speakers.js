@@ -267,12 +267,12 @@ function doArchive(s) {
 // ---------------- 物理删除（优化点4）----------------
 
 function doPurge(s) {
-  const btnOk = el("button", { class: "btn bad", text: "确认永久删除" });
+  const btnOk = el("button", { class: "btn bad", text: "确认永久抹除" });
   const d = dialog("删除人员", el("div", {}, [
     el("p", { text: "永久删除「" + s.name + "」及其 " + (s.sample_count || 0) + " 条声纹样本？" }),
     el("p", { class: "small muted",
-      text: "物理删除，不可恢复。所有工程里已标为这个人的发言都会回到「未标识」，" +
-            "需要重新认名或手动标注。" }),
+      text: "物理删除中心向量、全部样本与同意记录，不可恢复。所有工程里已标为这个人的发言" +
+            "都会回到「未标识」，需要重新认名或手动标注。" }),
     el("p", { class: "small muted",
       text: "只是不想让它参与新录音的认名？用「归档」，历史关联会保留。" }),
   ]), {
@@ -282,10 +282,11 @@ function doPurge(s) {
   btnOk.addEventListener("click", async () => {
     btnOk.disabled = true;
     try {
-      const r = await VS.purgeSpeaker(s.id);
+      const r = await VS.eraseSpeaker(s.id);
       d.close();
-      toast("已删除「" + r.name + "」：" + r.reset_utterances + " 句发言回到未标识，" +
-            "涉及 " + r.affected_projects.length + " 个工程", "ok", 5200);
+      toast("已抹除「" + r.name + "」：" + r.reset_utterances + " 句发言回到未标识，" +
+            "涉及 " + r.affected_projects.length + " 个工程 · 删同意记录 " +
+            (r.deleted_consents || 0) + " 条", "ok", 5200);
       refresh({ silent: true });
     } catch (err) {
       toastError(err);
@@ -295,6 +296,38 @@ function doPurge(s) {
 }
 
 // ---------------- 合并人员 ----------------
+
+// ---------------- 审计日志（T-164）----------------
+
+/** 谁在什么时候动了谁的声纹：建档 / 确认 / 改派 / 合并 / 拆分 / 抹除 / 导出。 */
+async function openAuditDialog() {
+  const body = el("div");
+  const d = dialog("审计日志", body, { wide: true });
+  body.appendChild(el("div", { class: "small muted", text: "加载中…" }));
+  try {
+    const items = (await VS.auditLog(200)).items || [];
+    if (!items.length) {
+      body.replaceChildren(el("div", { class: "small muted", text: "还没有记录。" }));
+      return d;
+    }
+    body.replaceChildren(el("div", { class: "small muted", style: { marginBottom: "8px" },
+      text: "最近 " + items.length + " 条 · 只记动作与计数，不含逐字稿原文与音频" }));
+    for (const it of items) {
+      body.appendChild(el("div", { class: "listen-row" }, [
+        el("span", { class: "small muted mono", text: fmtDate(it.created_at) }),
+        el("span", { class: "tag", text: it.label || it.action }),
+        el("div", { class: "grow" }, [
+          el("div", { text: it.target || "—" }),
+          it.detail ? el("div", { class: "small muted", text: it.detail }) : null,
+        ]),
+      ]));
+    }
+  } catch (err) {
+    body.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
+    toastError(err);
+  }
+  return d;
+}
 
 function openMergeDialog(source) {
   const targets = S.items.filter((s) => !s.archived && s.id !== source.id);
@@ -377,6 +410,7 @@ async function main() {
     refresh({ silent: true });
   });
   byId("btn-merge").addEventListener("click", openGlobalMerge);
+  byId("btn-audit").addEventListener("click", openAuditDialog);
   await refresh();
 }
 

@@ -18,7 +18,7 @@ from src.llm import prompts
 from src.llm import registry as llm_registry
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound
-from src.storage import repo_llm, repo_projects, repo_utterances
+from src.storage import repo_audit, repo_llm, repo_projects, repo_utterances
 
 log = get_logger(__name__)
 
@@ -142,6 +142,7 @@ async def export_notes_docx(request: Request, pid: str) -> Response:
 
     body = make_docx(_note_blocks(proj.name, _content_of(notes[0]), notes[0]))
     log.info("导出纪要 docx project=%s note=%s", pid, notes[0].id)
+    repo_audit.record("export", target="纪要.docx", project_id=pid, detail=f"note={notes[0].id}")
     return _download(
         body, f"{_safe_filename(proj.name, pid)}-纪要.docx",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

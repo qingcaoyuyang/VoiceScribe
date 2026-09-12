@@ -37,6 +37,7 @@ from src.logging_setup import get_logger, setup_logging
 from src.pipeline.errors import VoiceScribeError
 from src.state import AppState
 from src.storage import db
+from src.util.crypto import CryptoError
 
 log = get_logger(__name__)
 
@@ -119,6 +120,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         log.warning("业务异常 path=%s code=%s msg=%s", request.url.path, exc.error_code, exc.message)
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+    @app.exception_handler(CryptoError)
+    async def _crypto_error(request: Request, exc: CryptoError) -> JSONResponse:
+        """T-183：主密钥不可用时说人话 —— 用户能做的是恢复钥匙串或 data/.keyfile。"""
+
+        log.error("主密钥不可用 path=%s", request.url.path)
+        return JSONResponse(status_code=500, content={
+            "ok": False,
+            "error_code": str(ErrorCode.CRYPTO_UNAVAILABLE),
+            "message": "主密钥不可用，加密数据打不开：请恢复 macOS 钥匙串条目或 data/.keyfile",
+            "retryable": False,
+        })
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
