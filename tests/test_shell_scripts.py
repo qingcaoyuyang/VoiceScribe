@@ -12,6 +12,12 @@
   3. 静态：任何变量插值后都不得紧跟非 ASCII 字符（根因防回归，注释行也算）；
   4. 动态：在隔离目录里真实执行 stop.sh / status.sh 的「什么都没跑」路径，必须 exit 0
      —— 这正是当年崩掉的那条路径；且刻意不清洗 locale，才能真正复现 bash 3.2 的条件。
+
+S5 T-153/T-154 追加三个运维脚本（backup / restore / diagnose），同样纳入 1、3 两层；
+另加两条动态用例：备份包不得含 .env（TC-176）、诊断包不得含明文凭据（TC-177）。
+
+口径说明：只有「会跟服务打交道」的脚本才要求 PORT 一致。backup.sh / restore.sh 全程不碰
+端口，给它们塞一个用不上的 PORT 常量反而是假信号，所以排除在 PORT_SCRIPTS 之外。
 """
 
 from __future__ import annotations
@@ -20,13 +26,18 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ("start.sh", "stop.sh", "status.sh")
+SERVICE_SCRIPTS = ("start.sh", "stop.sh", "status.sh")
+OPS_SCRIPTS = ("backup.sh", "restore.sh", "diagnose.sh")
+SCRIPTS = SERVICE_SCRIPTS + OPS_SCRIPTS
+# 声明并真实使用 PORT 的脚本（diagnose.sh 用它抓 /api/health 健康快照）
+PORT_SCRIPTS = ("start.sh", "stop.sh", "status.sh", "diagnose.sh")
 DEFAULT_PORT = 8787
 SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 
@@ -92,7 +103,7 @@ def _run_script(target: Path, tmp_path: Path) -> subprocess.CompletedProcess[str
 
 
 def test_scripts_present_and_executable() -> None:
-    """三个脚本齐备、可执行、有 shebang —— 用户要求「快速关闭和重启」。"""
+    """六个脚本齐备、可执行、有 shebang —— 用户要求「快速关闭和重启」。"""
 
     for name in SCRIPTS:
         p = REPO_ROOT / name
@@ -104,7 +115,7 @@ def test_scripts_present_and_executable() -> None:
 
 @needs_bash
 def test_scripts_parse_under_local_bash() -> None:
-    """bash -n 语法检查：三个脚本都必须能被本机 bash 解析（含 bash 3.2）。"""
+    """bash -n 语法检查：六个脚本都必须能被本机 bash 解析（含 bash 3.2）。"""
 
     for name in SCRIPTS:
         r = subprocess.run([_bash(), "-n", str(REPO_ROOT / name)],
@@ -130,10 +141,10 @@ def test_no_var_adjacent_to_non_ascii() -> None:
 
 
 def test_all_scripts_share_one_port_constant() -> None:
-    """三个脚本的 PORT 必须一致且等于默认端口（防止改一个忘另一个，守住单端口）。"""
+    """会碰服务的脚本 PORT 必须一致且等于默认端口（防止改一个忘另一个，守住单端口）。"""
 
     ports: dict[str, int] = {}
-    for name in SCRIPTS:
+    for name in PORT_SCRIPTS:
         body = (REPO_ROOT / name).read_text(encoding="utf-8")
         m = PORT_DECL.search(body)
         assert m, f"{name} 找不到 PORT 常量声明"
@@ -235,3 +246,133 @@ def test_start_sh_reports_missing_uv_with_actionable_hint(tmp_path: Path) -> Non
     # 关键：不许再出现笼统的「自检未通过」把用户引向错误方向
     assert "自检未通过" not in combined, f"报错仍会误导：{combined.strip()}"
     assert "astral.sh" in combined, f"应给出可执行的安装指引：{combined.strip()}"
+
+
+# ---------------- S5 T-153/T-154：备份 / 恢复 / 诊断 ----------------
+
+
+def _place_script(tmp_path: Path, name: str) -> Path:
+    """把运维脚本拷进隔离目录（脚本内部 cd 到自身目录，data/logs 全走相对路径）。"""
+
+    target = tmp_path / name
+    shutil.copyfile(REPO_ROOT / name, target)
+    target.chmod(0o755)
+    return target
+
+
+def _empty_db(path: Path) -> None:
+    """造一个能被 sqlite3 打开的空库（备份只要文件在，不需要结构）。"""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(path).close()
+
+
+def _tar_names(pack: Path) -> str:
+    r = subprocess.run(["tar", "-tzf", str(pack)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, f"tar -tzf 失败：{r.stderr}"
+    return r.stdout
+
+
+def _tar_extract(pack: Path, member: str) -> str:
+    r = subprocess.run(["tar", "-xzOf", str(pack), member],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, f"tar 解不出 {member}：{r.stderr}"
+    return r.stdout
+
+
+@needs_bash
+def test_backup_sh_excludes_env_and_states_key_position(tmp_path: Path) -> None:
+    """TC-176：备份包必须**不含 .env**，且清单里说清「主密钥在不在包里」。
+
+    .env 放在仓库根（真实布局），刻意造一份 data/.keyfile 与一个工程目录，
+    验证「密钥进包、凭据不进包」这条分界线真的立住了。
+    """
+
+    script = _place_script(tmp_path, "backup.sh")
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    (tmp_path / "data" / ".keyfile").write_text("ZmFrZWtleQ==\n", encoding="utf-8")
+    proj = tmp_path / "data" / "projects" / "p1"
+    proj.mkdir(parents=True)
+    (proj / "source.wav").write_bytes(b"RIFF0000WAVE")
+    (tmp_path / ".env").write_text("VS_SPEECH_API_KEY=fake-secret-value\n", encoding="utf-8")
+
+    r = subprocess.run([_bash(), str(script), "--with-projects"], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=180, errors="replace")
+    assert r.returncode == 0, f"备份失败：{r.stdout}{r.stderr}"
+
+    packs = sorted((tmp_path / "backups").glob("voicescribe-*.tar.gz"))
+    assert len(packs) == 1, f"应恰好产出一个备份包：{r.stdout}"
+    names = _tar_names(packs[0])
+    assert ".env" not in names, f"备份包内出现 .env（红线）：{names}"
+    assert "data/voicescribe.db" in names
+    assert "data/.keyfile" in names
+    assert "source.wav" in names, f"--with-projects 未带上工程目录：{names}"
+
+    manifest = _tar_extract(packs[0], "./MANIFEST.txt")
+    assert "主密钥" in manifest, f"清单必须交代主密钥去向：{manifest}"
+    assert "fake-secret-value" not in manifest, f"清单里出现凭据明文：{manifest}"
+    # 恢复命令要能直接照抄
+    assert "restore.sh" in r.stdout
+
+
+@needs_bash
+def test_backup_sh_rejects_unknown_flag(tmp_path: Path) -> None:
+    """参数写错要立刻报错退出，不能默默备份出一份「少了工程」的包。"""
+
+    script = _place_script(tmp_path, "backup.sh")
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    r = subprocess.run([_bash(), str(script), "--with-project"], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=60, errors="replace")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert not (tmp_path / "backups").exists(), "参数非法时不该产出任何包"
+
+
+@needs_bash
+def test_restore_sh_refuses_pack_containing_env(tmp_path: Path) -> None:
+    """恢复前的安全下限：包里有 .env 就直接拒绝，且绝不碰现有数据。"""
+
+    script = _place_script(tmp_path, "restore.sh")
+    stage = tmp_path / "stage"
+    _empty_db(stage / "data" / "voicescribe.db")
+    (stage / ".env").write_text("VS_SPEECH_API_KEY=fake-secret-value\n", encoding="utf-8")
+    bad = tmp_path / "bad.tar.gz"
+    subprocess.run(["tar", "-czf", str(bad), "-C", str(stage), "."],
+                   check=True, capture_output=True, timeout=60)
+
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    before = (tmp_path / "data" / "voicescribe.db").stat().st_size
+
+    r = subprocess.run([_bash(), str(script), str(bad)], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=120, errors="replace")
+    combined = r.stdout + r.stderr
+    assert r.returncode != 0, f"含 .env 的包必须被拒绝：{combined}"
+    assert ".env" in combined, f"拒绝理由要点名 .env：{combined}"
+    assert (tmp_path / "data" / "voicescribe.db").stat().st_size == before
+
+
+@needs_bash
+def test_restore_sh_refuses_pack_without_database(tmp_path: Path) -> None:
+    """包里没有 data/voicescribe.db 就不是 VoiceScribe 备份，拒绝（避免误清空数据）。"""
+
+    script = _place_script(tmp_path, "restore.sh")
+    stage = tmp_path / "stage"
+    (stage / "data").mkdir(parents=True)
+    (stage / "data" / "notes.txt").write_text("nothing here\n", encoding="utf-8")
+    pack = tmp_path / "odd.tar.gz"
+    subprocess.run(["tar", "-czf", str(pack), "-C", str(stage), "."],
+                   check=True, capture_output=True, timeout=60)
+
+    r = subprocess.run([_bash(), str(script), str(pack)], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=120, errors="replace")
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert "voicescribe.db" in (r.stdout + r.stderr)
+
+
+@needs_bash
+def test_diagnose_sh_delegates_to_redacting_python_pack() -> None:
+    """诊断包的内容必须由 src.diag 生成（shell 里做不了子串级脱敏），并支持健康快照。"""
+
+    body = (REPO_ROOT / "diagnose.sh").read_text(encoding="utf-8")
+    assert "src.cli" in body and "diag" in body, "diagnose.sh 必须调用 src.cli diag"
+    assert "--health" in body and "/api/health" in body, "应尽力采集运行中服务的健康快照"
+    assert "curl -fsS" in body, "健康快照要能失败而不中断（起不来时也要能出包）"

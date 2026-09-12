@@ -54,6 +54,10 @@ STAGE_FUNCS: dict[int, Any] = {
 }
 
 
+# T-152：阶段层退避（≠ asr_client 的传输层网络抖动重试）。只在「重跑当前阶段不额外花钱」时用。
+STAGE_RETRY_DELAYS: tuple[float, ...] = (1.0, 4.0, 16.0)
+
+
 @dataclass
 class StageResult:
     """阶段产物（H10：阶段只返回数据，不写 DB）。"""
@@ -369,7 +373,7 @@ class TaskOrchestrator:
                 task_id, stage=stage, stage_label=_label(stage), progress=_lo(stage)
             )
             try:
-                result = await self._run_stage(ctx, stage)
+                result = await self._run_stage_with_retry(ctx, stage)
             except PresignedUrlExpired as exc:
                 # 自动重签重提交一次，不让用户看到失败（《01》§11.3）
                 if presign_retry_used:
@@ -412,6 +416,45 @@ class TaskOrchestrator:
         if isinstance(raw, dict):
             return StageResult(detail=raw)
         return StageResult()
+
+    async def _run_stage_with_retry(self, ctx: TaskContext, stage: int) -> StageResult:
+        """T-152：阶段层退避重试（1s/4s/16s，共 3 次）。
+
+        重试安全的依据是 ctx 全程复用 —— TRANSCRIBE 的 asr_task_id 还在（续查免费）、
+        UPLOAD 的 tos_key 还在（同 key 覆写不重复计费）、其余阶段纯本地。
+        退避前只有一条判断：retryable。配额/鉴权类为 False，一次都不重试。
+        PresignedUrlExpired 直接上抛 —— 它由 _execute 专职重签，睡觉解决不了过期。
+        """
+
+        for attempt in range(len(STAGE_RETRY_DELAYS) + 1):
+            try:
+                return await self._run_stage(ctx, stage)
+            except (PresignedUrlExpired, KeyboardInterrupt):
+                raise
+            except VoiceScribeError as exc:
+                if not exc.retryable or attempt >= len(STAGE_RETRY_DELAYS):
+                    raise
+                last = exc
+            except Exception:
+                # 未预期异常没有「可重试」的语义，留栈后交给上层分类
+                log.exception("阶段未预期异常 task=%s stage=%d", ctx.task_id, stage)
+                raise
+
+            delay = STAGE_RETRY_DELAYS[attempt]
+            log.warning(
+                "阶段重试 %d/%d stage=%d %.0fs 后（%s）：%s",
+                attempt + 1, len(STAGE_RETRY_DELAYS), stage, delay, last.error_code, last.message,
+            )
+            self._emit(ctx, stage, _lo(stage), {
+                "retrying": attempt + 1,
+                "retry_total": len(STAGE_RETRY_DELAYS),
+                "in_sec": delay,
+                "error_code": str(last.error_code),
+                "message": last.message,
+            })
+            await asyncio.sleep(delay)
+
+        raise RuntimeError("阶段重试循环应在上方的 return/raise 结束")  # pragma: no cover
 
     async def _run_job(self, ctx: TaskContext, task_id: str, kind: str) -> None:
         """非流水线作业：单步执行完就结束。

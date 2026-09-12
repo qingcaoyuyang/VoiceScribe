@@ -9,6 +9,7 @@
   embed-only <project_id>   P4 只跑 ⑤⑥⑦（声纹迭代用，零付费）
   recalibrate <project_id>  阈值复校
   costs                     付费审计
+  diag [--out DIR]          一键诊断包（脱敏 zip，S5 T-154）
   serve                     起服务（单端口 8787，H7）
 
 P-2 原则落地：--no-cloud / replay / embed-only / import-sample 绝不触碰付费接口。
@@ -478,6 +479,35 @@ def cmd_costs(_args: argparse.Namespace) -> int:
     return 0
 
 
+# ==================== diag ====================
+
+
+def cmd_diag(args: argparse.Namespace) -> int:
+    """S5 T-154：一键诊断包。配置读不出来也要出包 —— 那正是最需要诊断的时刻。"""
+
+    from src.diag import members, write_zip
+
+    try:
+        s = load_settings(strict=False)
+    except ConfigError as exc:
+        print(f"[警告] 配置读取异常，诊断包只含环境与库信息：{str(exc).splitlines()[0]}",
+              file=sys.stderr)
+        s = Settings()
+    setup_logging(s)
+
+    health: str | None = None
+    if args.health:
+        hp = Path(args.health)
+        if hp.is_file():
+            health = hp.read_text(encoding="utf-8", errors="replace")
+
+    out = write_zip(s, Path(args.out), health=health)
+    print(f"[诊断包] {out}")
+    print(f"[内容] {' / '.join(members(out))}")
+    print("[提示] 包内不含明文凭据、音频、逐字稿与声纹向量，可安全转发。")
+    return 0
+
+
 # ==================== serve ====================
 
 
@@ -531,6 +561,12 @@ def build_parser() -> argparse.ArgumentParser:
     pc.set_defaults(func=cmd_recalibrate)
 
     sub.add_parser("costs", help="付费审计").set_defaults(func=cmd_costs)
+
+    pdiag = sub.add_parser("diag", help="一键诊断包（脱敏 zip）")
+    pdiag.add_argument("--out", default="logs", help="输出目录（默认 logs/）")
+    pdiag.add_argument("--health", default=None, help="运行中服务的 /api/health 快照文件")
+    pdiag.set_defaults(func=cmd_diag)
+
     sub.add_parser("serve", help="起服务（单端口 8787）").set_defaults(func=cmd_serve)
     return p
 

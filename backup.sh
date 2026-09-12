@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# backup.sh —— 一键备份（S5 T-153）
+# 内容：数据库（含声纹库）+ 主密钥 + 可选工程目录；**绝不含 .env**。
+# 用法：./backup.sh [--with-projects]      产物：backups/voicescribe-<时间戳>.tar.gz
+set -euo pipefail
+cd "$(dirname "$0")"
+
+DATA_DIR="data"
+DB_FILE="${DATA_DIR}/voicescribe.db"
+KEY_FILE="${DATA_DIR}/.keyfile"
+PROJECTS_DIR="${DATA_DIR}/projects"
+BACKUP_DIR="backups"
+WITH_PROJECTS=0
+
+for arg in "$@"; do
+  case "${arg}" in
+    --with-projects) WITH_PROJECTS=1 ;;
+    -h|--help) echo "用法：./backup.sh [--with-projects]"; exit 0 ;;
+    *) echo "✗ 未知参数：${arg}（只支持 --with-projects）" >&2; exit 2 ;;
+  esac
+done
+
+command -v tar >/dev/null 2>&1 || { echo "✗ 缺少 tar" >&2; exit 1; }
+[[ -f "${DB_FILE}" ]] || { echo "✗ 找不到数据库 ${DB_FILE}（服务还没启动过？）" >&2; exit 1; }
+
+PYTHON=""
+if [[ -x ".venv/bin/python" ]]; then
+  PYTHON=".venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON="python3"
+fi
+
+# WAL 落盘：不 checkpoint 的话，最新写入还留在 -wal 里，备份出来是「上一次的库」
+if [[ -n "${PYTHON}" ]]; then
+  "${PYTHON}" - <<'PY'
+import sqlite3
+
+con = sqlite3.connect("data/voicescribe.db", timeout=10)
+try:
+    row = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+finally:
+    con.close()
+if row and int(row[0]) != 0:
+    print("… 数据库正被占用，WAL 未完全落盘（备份仍可用，但可能略旧）")
+PY
+else
+  echo "… 未找到 python，跳过 WAL 落盘（备份可能略旧）" >&2
+fi
+
+ts="$(date +%Y%m%d-%H%M%S)"
+# 版本号纯属清单里的说明文字：取不到（比如脚本被单独拷出去跑）也不该让备份失败
+version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/__init__.py 2>/dev/null || true)"
+version="${version:-未知}"
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo '非-git-工作区')"
+
+mkdir -p "${BACKUP_DIR}"
+out="${BACKUP_DIR}/voicescribe-${ts}.tar.gz"
+
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+
+mkdir -p "${stage}/data"
+cp -p "${DB_FILE}" "${stage}/data/voicescribe.db"
+
+key_note="未包含（data/.keyfile 不存在）"
+if [[ -f "${KEY_FILE}" ]]; then
+  cp -p "${KEY_FILE}" "${stage}/data/.keyfile"
+  chmod 600 "${stage}/data/.keyfile"
+  key_note="已包含 data/.keyfile"
+fi
+
+proj_note="未包含（需要时加 --with-projects）"
+if [[ "${WITH_PROJECTS}" == "1" ]]; then
+  if [[ -d "${PROJECTS_DIR}" ]]; then
+    mkdir -p "${stage}/data/projects"
+    cp -R -p "${PROJECTS_DIR}/." "${stage}/data/projects/"
+    proj_note="已包含 data/projects（$(du -sh "${PROJECTS_DIR}" | cut -f1)）"
+  else
+    proj_note="目录不存在，跳过"
+  fi
+fi
+
+{
+  echo "VoiceScribe 备份清单"
+  echo "生成时间: ${ts}"
+  echo "版本: ${version}"
+  echo "Git 提交: ${commit}"
+  echo "数据库: data/voicescribe.db（$(du -h "${DB_FILE}" | cut -f1)）"
+  echo "主密钥: ${key_note}"
+  echo "工程目录: ${proj_note}"
+  echo "备份范围不含 .env —— 凭据永不进备份包"
+} > "${stage}/MANIFEST.txt"
+
+tar -czf "${out}" -C "${stage}" .
+
+# 红线自检：包内出现 .env 就自毁产物（TC-176）
+if tar -tzf "${out}" | grep -q '\.env'; then
+  rm -f "${out}"
+  echo "✗ 备份包内出现 .env，已删除该产物。请把这条当缺陷上报。" >&2
+  exit 1
+fi
+
+echo "✓ 备份完成：${out}（$(du -h "${out}" | cut -f1)）"
+echo "  主密钥：${key_note}"
+echo "  工程：${proj_note}"
+if [[ -f "${KEY_FILE}" ]]; then
+  echo "  ⚠ 声纹库与主密钥绑定：请把 data/.keyfile 与备份包一起保存，缺了它声纹库无法恢复。"
+elif [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "  ⚠ 主密钥在 macOS 钥匙串里（不在备份包内）：换机恢复前先在钥匙串恢复该密钥。"
+fi
+echo "  恢复：./restore.sh ${out}"

@@ -32,7 +32,13 @@ from src.constants import (
     TRANSCRIBE_PROGRESS_CAP,
 )
 from src.logging_setup import get_logger
-from src.pipeline.errors import AuthFailed, CloudError, CloudTimeout, PresignedUrlExpired
+from src.pipeline.errors import (
+    AuthFailed,
+    CloudError,
+    CloudTimeout,
+    PresignedUrlExpired,
+    cloud_error,
+)
 from src.util.secret import mask_url
 
 log = get_logger(__name__)
@@ -185,7 +191,7 @@ class AsrClient:
             raise AuthFailed()
         if sc == ASR_CODE_URL_EXPIRED:
             raise PresignedUrlExpired(msg)
-        raise CloudError(sc, msg)
+        raise cloud_error(sc, msg)
 
     async def _post_retry(
         self, url: str, task_id: str, body: dict[str, Any], *, retries: int = NET_RETRIES
@@ -225,7 +231,7 @@ class AsrClient:
             raise PresignedUrlExpired(msg)
         if sc == "45000005":
             raise AuthFailed()
-        raise CloudError(sc, msg)
+        raise cloud_error(sc, msg)
 
     async def poll(
         self,

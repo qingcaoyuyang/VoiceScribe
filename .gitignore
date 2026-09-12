@@ -9,6 +9,7 @@ secrets/
 # ===== 运行数据（音频、工程文件、声纹库、模型权重）=====
 data/
 logs/
+backups/
 *.pid
 *.db
 *.sqlite

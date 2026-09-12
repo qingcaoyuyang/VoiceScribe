@@ -112,6 +112,26 @@ class CloudError(VoiceScribeError):
         self.detail = {"status_code": status_code_str}
 
 
+class CloudQuotaExceeded(VoiceScribeError):
+    """配额 / 限流（T-152）：退避重试只会继续撞墙，唯一正确的动作是立刻停。
+
+    retryable=False 是这条错误的全部意义 —— 编排器看到它一次都不重试。
+    """
+
+    error_code = ErrorCode.CLOUD_QUOTA_EXCEEDED
+    retryable = False
+    status_code = 429
+
+    def __init__(self, status_code_str: str = "", message: str = "") -> None:
+        super().__init__(
+            "云端配额不足或触发限流（未做任何重试，不产生额外费用）。"
+            "请到火山引擎控制台确认语音服务的额度/并发，或稍后再试"
+            + (f"；原始返回：{message}" if message else "")
+            + (f"（状态码 {status_code_str}）" if status_code_str else "")
+        )
+        self.detail = {"status_code": status_code_str}
+
+
 class ParseFailed(VoiceScribeError):
     error_code = ErrorCode.PARSE_FAILED
     retryable = False
@@ -250,6 +270,27 @@ ASR_STATUS_EXPLAIN: dict[str, str] = {
     "45000007": "服务端处理失败",
     "55000001": "服务内部错误",
 }
+
+
+# 配额/限流信号：火山对超配额不一定用固定状态码，故同时看状态码与文案（T-152）
+_QUOTA_HINTS: tuple[str, ...] = ("quota", "rate limit", "too many requests", "限流", "配额")
+
+
+def is_quota_error(status_code_str: str, message: str = "") -> bool:
+    """状态码 429 开头，或文案里出现配额/限流字样 → 判定为配额错误。"""
+
+    if status_code_str.startswith("429"):
+        return True
+    blob = f"{status_code_str} {message}".lower()
+    return any(h in blob for h in _QUOTA_HINTS)
+
+
+def cloud_error(status_code_str: str, message: str = "") -> VoiceScribeError:
+    """云端状态码 → 最贴切的一类异常。配额类的绝不能当网络抖动退避重试。"""
+
+    if is_quota_error(status_code_str, message):
+        return CloudQuotaExceeded(status_code_str, message)
+    return CloudError(status_code_str, message)
 
 
 def classify(exc: Exception) -> VoiceScribeError:

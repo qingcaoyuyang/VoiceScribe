@@ -109,6 +109,20 @@ def _file_put(path: Path, key: bytes) -> None:
 # ---------------- 对外入口 ----------------
 
 
+def key_status(data_dir: Path | str) -> str:
+    """主密钥来源（**不生成、不读取内容**）：'keychain' | 'file' | 'missing'。
+
+    给诊断包用：只回答「钥匙在哪」，绝不回答「钥匙是什么」。与 SecretBox.key() 的区别是
+    没有任何副作用 —— 诊断不该顺手把密钥造出来（那会让「密钥是否还在」这个判断失真）。
+    """
+
+    if _keychain_get() is not None:
+        return "keychain"
+    if _file_get(Path(data_dir) / KEYFILE_NAME) is not None:
+        return "file"
+    return "missing"
+
+
 class SecretBox:
     """一个数据目录对应一把主密钥；密钥在实例内缓存（避免每次调用都 spawn security）。"""
 
