@@ -22,6 +22,7 @@ from src.pipeline.errors import AudioUnsupported
 from src.util import ffmpeg
 
 if TYPE_CHECKING:  # 运行时不导入 orchestrator：避免 orchestrator ↔ stage 的循环依赖
+    from src.pipeline.events import ProgressEvent
     from src.pipeline.orchestrator import TaskContext
 
 log = get_logger(__name__)
@@ -107,7 +108,7 @@ def _emit_sync(ctx: TaskContext, ratio: float, detail: dict[str, Any]) -> None:
         ctx.bus.publish(_make(ctx, Stage.INGEST, ratio, detail))
 
 
-def _make(ctx: TaskContext, stage: int, ratio: float, detail: dict[str, Any]):  # type: ignore[no-untyped-def]
+def _make(ctx: TaskContext, stage: int, ratio: float, detail: dict[str, Any]) -> ProgressEvent:
     from src.pipeline.events import make_event
 
     return make_event(ctx.project_id, ctx.task_id, stage, ratio, detail)

@@ -325,19 +325,6 @@ def bulk_update_match(
         return cur.rowcount or 0
 
 
-def reassign_speaker(project_id: str, old_speaker_id: str, new_speaker_id: str) -> int:
-    """人员合并时批量重指向（T-048）。"""
-
-    from src.storage import db
-
-    with db.transaction() as c:
-        cur = c.execute(
-            "UPDATE utterances SET speaker_id=?, corrected=1 WHERE project_id=? AND speaker_id=?",
-            (new_speaker_id, project_id, old_speaker_id),
-        )
-        return cur.rowcount or 0
-
-
 def reassign_speaker_global(old_speaker_id: str, new_speaker_id: str) -> int:
     """跨全部工程重指向（合并档案时历史关联也要跟着走）。"""
 
@@ -402,13 +389,3 @@ def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttR
               ORDER BY (end_ms-start_ms) DESC LIMIT ?"""
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw), n))]
 
-
-def distinct_speaker_raws(project_id: str) -> list[int]:
-    from src.storage import db
-
-    rows = db.query(
-        """SELECT DISTINCT speaker_raw FROM utterances WHERE project_id=?
-           ORDER BY CAST(speaker_raw AS INTEGER) ASC""",
-        (project_id,),
-    )
-    return [int(r["speaker_raw"]) for r in rows]

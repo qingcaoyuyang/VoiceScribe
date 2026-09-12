@@ -101,10 +101,6 @@ class Settings:
         return self.data_dir / "voicescribe.db"
 
     @property
-    def models_dir(self) -> Path:
-        return self.data_dir / "models"
-
-    @property
     def projects_dir(self) -> Path:
         return self.data_dir / "projects"
 

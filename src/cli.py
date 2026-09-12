@@ -220,7 +220,6 @@ async def _run_async(s: Settings, audio: Path, *, name: str | None, no_cloud: bo
                 return
             if (
                 ev.stage == int(Stage.CLEANUP)
-                and float(ev.ratio if hasattr(ev, "ratio") else 1.0) >= 0
                 and (
                     ev.detail.get("done")
                     or ev.detail.get("finished")

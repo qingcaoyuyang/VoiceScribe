@@ -10,7 +10,7 @@
  */
 "use strict";
 
-import { VS, el, fmtClock, toast } from "./api.js";
+import { VS, fmtClock, toast } from "./api.js";
 
 const REGION_GAP_SEC = 2.0;    // 同一说话人相邻发言间隔小于此值 → 合并成一个色块
 const MIN_REGION_SEC = 0.35;   // 短于此的色块也画出来（否则短发言看不见）
@@ -84,13 +84,11 @@ export async function createPlayer(o) {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   }
 
-  const media = ws.getMediaElement ? ws.getMediaElement() : null;
   ws.on("play", startLoop);
   ws.on("pause", () => { stopLoop(); emit(ws.getCurrentTime()); });
   ws.on("finish", () => { stopLoop(); emit(ws.getCurrentTime()); });
   ws.on("seeking", () => emit(ws.getCurrentTime()));
   ws.on("timeupdate", (t) => emit(t));
-  if (media) media.addEventListener("ratechange", () => {});
 
   let ready = false;
   await new Promise((resolve) => {
@@ -156,13 +154,9 @@ export async function createPlayer(o) {
 
   function setRegionsVisible(v) {
     if (!regionsPlugin) return;
-    for (const [, node] of regionMap) { void node; }
-    const parts = o.container.querySelectorAll("[data-id^='r']");
-    for (const n of parts) n.style.display = v ? "" : "none";
-    // wavesurfer 把 region 渲染成 part 元素；兜底再遍历一次子节点
-    if (parts.length === 0) {
-      const all = o.container.querySelectorAll(".wavesurfer-region, [part*='region']");
-      for (const n of all) n.style.display = v ? "" : "none";
+    // 必须走插件 API：region 元素在 wavesurfer 的 shadow root 内，container.querySelectorAll 看不到
+    for (const r of regionsPlugin.getRegions()) {
+      if (r.element) r.element.style.display = v ? "" : "none";
     }
   }
 
@@ -195,10 +189,7 @@ export async function createPlayer(o) {
       paintBtn();
     }
     if (btnBack) btnBack.addEventListener("click", () => nudge(-5));
-    if (btnFwd) btnBackNudge(btnFwd);
-    function btnBackNudge(node) {
-      node.addEventListener("click", () => nudge(5));
-    }
+    if (btnFwd) btnFwd.addEventListener("click", () => nudge(5));
     if (selRate) {
       selRate.addEventListener("change", () => setRate(parseFloat(selRate.value) || 1));
       setRate(parseFloat(selRate.value) || 1);
@@ -246,14 +237,10 @@ export async function createPlayer(o) {
 
   return {
     ws,
-    regions: regionsPlugin,
-    get isReady() { return ready; },
-    get durationSec() { return ws.getDuration() || durationSec || 0; },
     getTime: () => ws.getCurrentTime(),
     isPlaying: () => ws.isPlaying(),
     play: () => ws.play(),
     pause: () => ws.pause(),
-    toggle: () => ws.playPause(),
     seekTo,
     seekMs: (ms, opt) => seekTo(ms / 1000, opt),
     nudge,
@@ -263,7 +250,6 @@ export async function createPlayer(o) {
     onRegionClick,
     wireToolbar,
     onTime: (cb) => { timeCbs.add(cb); return () => timeCbs.delete(cb); },
-    hexToRgba,
     destroy() {
       stopLoop();
       timeCbs.clear();
@@ -329,6 +315,3 @@ export function observeResize(node, fn) {
   ro.observe(node);
   return () => ro.disconnect();
 }
-
-/** 占位：确保 el/fmtClock 被引用（tree-shaking 无关，但避免未使用告警）。 */
-void el;

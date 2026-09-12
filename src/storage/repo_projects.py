@@ -258,16 +258,6 @@ def latest_task(project_id: str) -> TaskRow | None:
     return TaskRow.from_row(r) if r else None
 
 
-def list_tasks(project_id: str, limit: int = 20) -> list[TaskRow]:
-    from src.storage import db
-
-    rows = db.query(
-        "SELECT * FROM tasks WHERE project_id=? ORDER BY started_at DESC LIMIT ?",
-        (project_id, limit),
-    )
-    return [TaskRow.from_row(r) for r in rows]
-
-
 def update_task(tid: str, **fields: Any) -> None:
     from src.storage import db
 
@@ -298,12 +288,6 @@ def finish_task(
         finished_at=now_sec(),
         duration_ms=dur,
     )
-
-
-def running_task_count() -> int:
-    from src.storage import db
-
-    return int(db.scalar("SELECT COUNT(*) FROM tasks WHERE status='running'", (), 0))
 
 
 def reconcile_interrupted() -> dict[str, int]:

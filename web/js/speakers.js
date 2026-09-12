@@ -14,7 +14,7 @@ import { VS, dialog, el, fmtDate, fmtDur, initChrome, toast, toastError } from "
 import { COLOR_CHOICES } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
-const S = { items: [], showArchived: false, details: new Map() };
+const S = { items: [], showArchived: false };
 
 // ---------------- 加载与渲染 ----------------
 
@@ -109,9 +109,7 @@ function card(s) {
 // ---------------- 详情（按需） ----------------
 
 async function detail(sid) {
-  const d = await VS.speaker(sid);
-  S.details.set(sid, d);
-  return d;
+  return await VS.speaker(sid);
 }
 
 // ---------------- 试听 ----------------
@@ -212,7 +210,6 @@ function openEditDialog(s) {
     btnSave.disabled = true;
     try {
       await VS.patchSpeaker(s.id, { name: nm, note: noteInput.value.trim(), color });
-      S.details.delete(s.id);
       toast("已保存", "ok");
       d.close();
       refresh({ silent: true });
@@ -231,7 +228,6 @@ async function doRebuild(s, btn) {
   btn.disabled = true;
   try {
     const r = await VS.rebuildSpeaker(s.id);
-    S.details.delete(s.id);
     toast("已用 " + r.samples + " 条样本重算中心（新旧余弦 " + r.cos_old_new + "，版本 v" + r.center_version + "）", "ok", 4600);
     refresh({ silent: true });
   } catch (err) {
@@ -287,7 +283,6 @@ function doPurge(s) {
     btnOk.disabled = true;
     try {
       const r = await VS.purgeSpeaker(s.id);
-      S.details.delete(s.id);
       d.close();
       toast("已删除「" + r.name + "」：" + r.reset_utterances + " 句发言回到未标识，" +
             "涉及 " + r.affected_projects.length + " 个工程", "ok", 5200);
@@ -324,8 +319,6 @@ function openMergeDialog(source) {
     btnOk.disabled = true;
     try {
       const r = await VS.mergeSpeakers(source.id, sel.value);
-      S.details.delete(source.id);
-      S.details.delete(r.target_id);
       toast("合并完成：迁移样本 " + r.moved_samples + " 条，重指向发言 " + r.reassigned_utterances + " 句", "ok", 4600);
       d.close();
       refresh({ silent: true });

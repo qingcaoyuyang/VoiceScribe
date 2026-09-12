@@ -122,6 +122,7 @@ class TaskOrchestrator:
         self.app = app_state
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._cancelled: set[str] = set()
+        self._no_cloud: set[str] = set()
         self._shutdown = asyncio.Event()
         self._running_tasks: dict[str, str] = {}   # project_id -> task_id
 
@@ -160,8 +161,6 @@ class TaskOrchestrator:
         log.info("任务入队 project=%s task=%s from_stage=%d no_cloud=%s",
                  project_id, tid, from_stage, no_cloud)
         return tid
-
-    _no_cloud: set[str] = set()
 
     async def retry(self, task_id: str) -> str:
         """从失败阶段继续。

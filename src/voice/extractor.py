@@ -9,10 +9,8 @@ sherpa-onnx SpeakerEmbeddingExtractor：fbank 80 维 → 192 维 embedding。
 
 from __future__ import annotations
 
-import asyncio
 import time
 import wave
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Final
 
@@ -23,8 +21,6 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import ModelMissing
 
 log = get_logger(__name__)
-
-ProgressCb = Callable[[int, int], Awaitable[None] | None] | None
 
 _EPS: Final[float] = 1e-12
 
@@ -78,11 +74,6 @@ class EmbeddingExtractor:
         stream.input_finished()
         return l2_normalize(np.asarray(self._ex.compute(stream), dtype=np.float32))
 
-    def embed_wav(self, path: Path) -> np.ndarray:
-        """→ shape (192,) float32，已 L2 归一化（‖v‖=1±1e-5）。"""
-
-        return self.embed_pcm(read_wav_pcm(Path(path)))
-
     def embed_slice(self, full_pcm: np.ndarray, start_ms: int, end_ms: int) -> np.ndarray:
         """从整段 PCM 里按 ms 切片提取（⑤⑥ 阶段免落盘路径）。
 
@@ -98,40 +89,3 @@ class EmbeddingExtractor:
         seg = full_pcm[s0:s1]
         pcm = seg.astype(np.float32) / 32768.0 if int16_in else seg
         return self.embed_pcm(pcm)
-
-    def embed_batch(self, paths: list[Path], *, on_progress: ProgressCb = None) -> np.ndarray:
-        """→ shape (N,192)。同步版（供 executor 调用）。"""
-
-        out = np.zeros((len(paths), EMBED_DIM), dtype=np.float32)
-        for i, p in enumerate(paths):
-            out[i] = self.embed_wav(p)
-            if on_progress is not None:
-                res = on_progress(i + 1, len(paths))
-                if asyncio.iscoroutine(res):
-                    # 同步上下文里不能 await：忽略（executor 路径用 async 版）
-                    res.close()
-        return out
-
-    async def embed_batch_async(
-        self, paths: list[Path], *, on_progress: ProgressCb = None, chunk: int = 20
-    ) -> np.ndarray:
-        """异步批量：分块丢 executor，每块回一次进度（避免长时间占住事件循环）。"""
-
-        if not paths:
-            return np.zeros((0, EMBED_DIM), dtype=np.float32)
-        loop = asyncio.get_running_loop()
-        out = np.zeros((len(paths), EMBED_DIM), dtype=np.float32)
-        done = 0
-        for i in range(0, len(paths), chunk):
-            part = paths[i : i + chunk]
-            res = await loop.run_in_executor(None, self.embed_batch, part)
-            out[i : i + len(part)] = res
-            done += len(part)
-            if on_progress is not None:
-                cb = on_progress(done, len(paths))
-                if asyncio.iscoroutine(cb):
-                    await cb
-        return out
-
-    async def embed_pcm_async(self, pcm: np.ndarray) -> np.ndarray:
-        return await asyncio.get_running_loop().run_in_executor(None, self.embed_pcm, pcm)

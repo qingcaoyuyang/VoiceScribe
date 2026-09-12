@@ -134,7 +134,6 @@ function applyFilterTo() {
   if (!S.list) return;
   const f = S.filter;
   S.list.setFilter((u) => {
-    if (f.kind === "speaker") return u.speaker_id === f.value;
     if (f.kind === "raw") return u.speaker_raw === f.value;
     if (f.kind === "state") return u.match_state === f.value;
     return true;
@@ -580,12 +579,12 @@ function openReplaceDialog() {
 }
 function wireHeader() {
   // 逐字稿导出（优化点2）：txt / pdf，文件名 = 工程名（后端下发 content-disposition）
-  for (const [id, fmt, busy] of [["btn-export-txt", "txt", "导出中…"], ["btn-export-pdf", "pdf", "导出中…"]]) {
+  for (const [id, fmt] of [["btn-export-txt", "txt"], ["btn-export-pdf", "pdf"]]) {
     byId(id).addEventListener("click", async () => {
       const btn = byId(id);
       const label = btn.textContent;
       btn.disabled = true;
-      btn.textContent = busy;
+      btn.textContent = "导出中…";
       try {
         const { blob, filename } = await VS.exportTranscript(PID, fmt);
         const url = URL.createObjectURL(blob);

@@ -327,7 +327,3 @@ def validate_limits(info: AudioInfo) -> None:
 def is_supported_ext(ext: str) -> bool:
     e = ext.lstrip(".").lower()
     return e in AUDIO_EXTS or e in VIDEO_EXTS
-
-
-def ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None

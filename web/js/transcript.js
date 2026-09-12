@@ -387,7 +387,6 @@ export function createTranscript(o) {
     setRows,
     setFilter,
     setQuery,
-    markFlags,
     onTime,
     scrollToUtt,
     setKaraoke,
@@ -395,8 +394,6 @@ export function createTranscript(o) {
     getStats,
     resize,
     get view() { return view; },
-    get rows() { return rows; },
-    get activeId() { return activeId; },
     destroy() {
       if (rafId) cancelAnimationFrame(rafId);
       for (const [, m] of mounted) m.node.remove();

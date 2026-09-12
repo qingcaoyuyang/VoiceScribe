@@ -47,12 +47,6 @@ class ProjectFiles:
             shutil.rmtree(self.dir, ignore_errors=True)
 
     # ---------- 固定文件 ----------
-    @property
-    def legacy_audio_16k(self) -> Path:
-        """⚠️ 旧版归一化 PCM（v0.1 遗留）。不再产出，仅供迁移脚本清理。"""
-
-        return self.dir / "audio_16k.wav"
-
     def play_derived(self, ext: str = "mp3") -> Path:
         """派生播放/上传音频（只在源容器不可直用时才存在）。"""
 
@@ -114,15 +108,6 @@ class ProjectFiles:
     def stage_file(self, stage: int) -> Path:
         return self.dir / f"stage_{stage}.json"
 
-    def resolve_rel(self, rel: str) -> Path:
-        """把库里的相对路径解析回绝对路径。防止越界（../）访问。"""
-
-        cand = (self.dir / rel).resolve()
-        base = self.dir.resolve()
-        if base not in cand.parents and cand != base:
-            raise ValueError(f"非法相对路径（越界）：{rel}")
-        return cand
-
     # ---------- JSON 读写 ----------
     def write_json(self, path: Path, data: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,28 +154,9 @@ class ProjectFiles:
                 out.append(stage)
         return out
 
-    def write_meta(self, payload: dict[str, Any]) -> None:
-        payload.setdefault("schema_version", SCHEMA_VERSION)
-        self.write_json(self.meta, payload)
-
-    def list_files(self) -> dict[str, int]:
-        """工程目录清单（导出/体检用）：相对路径 → 字节数。"""
-
-        out: dict[str, int] = {}
-        if not self.dir.exists():
-            return out
-        for p in sorted(self.dir.rglob("*")):
-            if p.is_file():
-                out[str(p.relative_to(self.dir))] = p.stat().st_size
-        return out
-
 
 def sanitize_ext(ext: str) -> str:
     """扩展名白名单化：去掉点与路径分隔符，只留字母数字（防路径穿越/中文名事故）。"""
 
     cleaned = "".join(ch for ch in str(ext).lstrip(".").lower() if ch.isalnum())
     return cleaned[:8] or "bin"
-
-
-def projects_root(data_dir: Path) -> Path:
-    return Path(data_dir) / "projects"
