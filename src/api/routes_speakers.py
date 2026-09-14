@@ -22,7 +22,13 @@ from src.api.schemas import (
     ok,
     vs,
 )
-from src.constants import MatchState, SampleSource, TaskKind, palette_color
+from src.constants import (
+    AUTO_ENROLL_MAX_SAMPLES,
+    MatchState,
+    SampleSource,
+    TaskKind,
+    palette_color,
+)
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
     ConsentRequired,
@@ -65,7 +71,7 @@ def _enroll_group(
         reverse=True,
     )
     n = 0
-    for row in usable[:12]:
+    for row in usable[:AUTO_ENROLL_MAX_SAMPLES]:
         vec = blob_to_emb(row.embedding)
         if vec is None:
             continue

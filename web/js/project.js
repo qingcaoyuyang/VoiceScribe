@@ -589,7 +589,9 @@ async function waitTask(tid, tries = 75) {
   for (let i = 0; i < tries; i += 1) {
     const snap = await VS.progress(PID).catch(() => null);
     const t = snap && snap.task;
-    if (t && t.id === tid && ["done", "failed", "cancelled"].includes(t.status)) return snap;
+    // 后端 TaskStatus 的终态是 succeeded / failed / cancelled（src/constants.py），
+    // 写成 "done" 会让成功的复核被误判成「没跑完」。
+    if (t && t.id === tid && ["succeeded", "failed", "cancelled"].includes(t.status)) return snap;
     await new Promise((r) => setTimeout(r, 400));
   }
   return null;
@@ -708,8 +710,8 @@ async function renderSeparation() {
       const r = await VS.recheck(PID);
       const snap = await waitTask(r.task_id);
       const st = snap && snap.task ? snap.task.status : null;
-      if (st !== "done") {
-        toast("复核没有跑完（" + (st || "超时") + "），可在进度面板重试", "error");
+      if (st !== "succeeded") {
+        toast("复核没有跑完（" + (st || "超时") + "），可在进度面板「从失败处续跑」", "error");
         return;
       }
       await reload();
@@ -1004,8 +1006,11 @@ function openReplaceDialog() {
   return d;
 }
 function wireHeader() {
-  // 逐字稿导出（优化点2）：txt / pdf，文件名 = 工程名（后端下发 content-disposition）
-  for (const [id, fmt] of [["btn-export-txt", "txt"], ["btn-export-pdf", "pdf"]]) {
+  // 逐字稿导出（优化点2）：txt / pdf / srt / vtt / docx
+  // 后端五个格式早就都在（routes_transcript.py:499-600），这里只是把门打开。
+  // 文件名 = 工程名（后端下发 content-disposition）。
+  for (const [id, fmt] of [["btn-export-txt", "txt"], ["btn-export-pdf", "pdf"],
+    ["btn-export-srt", "srt"], ["btn-export-vtt", "vtt"], ["btn-export-docx", "docx"]]) {
     byId(id).addEventListener("click", async () => {
       const btn = byId(id);
       const label = btn.textContent;
@@ -1332,7 +1337,7 @@ async function openNotesDialog() {
       const r = await VS.createNote(PID, {});
       const snap = await waitTask(r.task_id, 900);
       const t = snap && snap.task;
-      if (!t || t.status !== "done") {
+      if (!t || t.status !== "succeeded") {
         throw new Error(t && (t.error || t.stage_label) ||
           "生成超时，可到「设置 → AI 交互记录」看调用过程");
       }

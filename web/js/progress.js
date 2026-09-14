@@ -188,8 +188,9 @@ export function createProgressPanel(host, pid, { onTerminal } = {}) {
     const tid = lastSnap?.task?.id;
     if (!tid) return;
     try {
-      await VS.cancelTask(tid);
-      toast("已请求取消", "info");
+      // 后端对已终态的任务会回 cancelled=false（没什么可取消的，别报「已请求」）
+      const d = await VS.cancelTask(tid);
+      toast(d && d.cancelled === false ? "任务已经结束了，无需取消" : "已请求取消", "info");
       await refresh();
     } catch (err) { toastError(err); }
   });

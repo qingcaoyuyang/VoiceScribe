@@ -17,7 +17,9 @@ from src.config import Settings, apply_scene
 from src.constants import (
     ASR_PRICE_YUAN_PER_HOUR,
     STAGE_NOTES,
+    STAGE_PROFILE,
     STAGE_RECHECK,
+    ProjectStatus,
     Stage,
     TaskKind,
     TaskStatus,
@@ -213,13 +215,17 @@ class TaskOrchestrator:
         return new_tid
 
     async def cancel(self, task_id: str) -> bool:
-        self._cancelled.add(task_id)
         row = repo_projects.get_task(task_id)
         if row is None:
             return False
-        if row.status == TaskStatus.RUNNING.value:
-            # 排队中或执行中：置 cancelled，worker 在每个阶段边界检查
-            repo_projects.finish_task(task_id, TaskStatus.CANCELLED)
+        # 已终态（succeeded / failed / cancelled / interrupted）没有可取消的东西：
+        # 返回 False 让前端说实话，别弹「已请求取消」却什么也没发生。
+        # 队列中与执行中的任务在库里都是 running（见 repo_projects.create_task），同一分支覆盖。
+        if row.status != TaskStatus.RUNNING.value:
+            log.info("任务已终态，忽略取消请求 task=%s status=%s", task_id, row.status)
+            return False
+        self._cancelled.add(task_id)
+        repo_projects.finish_task(task_id, TaskStatus.CANCELLED)
         return True
 
     def snapshot(self, project_id: str) -> dict[str, Any]:
@@ -344,7 +350,7 @@ class TaskOrchestrator:
         if kind != TaskKind.PIPELINE:
             await self._run_job(ctx, task_id, kind)
             return
-        repo_projects.set_status(project_id, "processing", error=None)
+        repo_projects.set_status(project_id, ProjectStatus.PROCESSING, clear_error=True)
 
         start_stage = max(1, int(row.stage or 1))
         # 断点续跑：ctx 是全新的，音频元信息与计费凭证都要从库里补回来（见函数注释）。
@@ -362,7 +368,9 @@ class TaskOrchestrator:
             if task_id in self._cancelled:
                 ctx.cancelled = True
                 repo_projects.finish_task(task_id, TaskStatus.CANCELLED)
-                repo_projects.set_status(project_id, "created")
+                # 回到「已创建」= 没在跑、可原样重排续跑（前端把 cancelled 也显示成可续跑）。
+                # clear_error：取消的工程不该继续挂着上次失败的原因。
+                repo_projects.set_status(project_id, ProjectStatus.CREATED, clear_error=True)
                 log.info("任务已取消 task=%s", task_id)
                 return
 
@@ -465,16 +473,28 @@ class TaskOrchestrator:
           * 失败只标任务失败 —— 工程数据仍然完好，不让用户以为工程坏了。
         """
 
-        stage = STAGE_RECHECK if kind == TaskKind.RECHECK.value else STAGE_NOTES
+        # 三个 kind 显式分支。老写法是「if RECHECK else NOTES」，任何没实现的 kind
+        # （例如已定义枚举但尚未落地的 TaskKind.PROFILE）都会静默落进 NOTES 分支，
+        # 交出一份会议纪要充当人物画像 —— 静默的错误结果比明确失败更坏。
+        if kind == TaskKind.RECHECK.value:
+            stage = STAGE_RECHECK
+            from src.voice import recheck
+
+            job_run = recheck.run
+        elif kind == TaskKind.NOTES.value:
+            stage = STAGE_NOTES
+            from src.notes import runner
+
+            job_run = runner.run
+        else:
+            self._job_failed(
+                ctx,
+                STAGE_PROFILE if kind == TaskKind.PROFILE.value else STAGE_NOTES,
+                VoiceScribeError(f"暂不支持的作业类型：{kind}（本期未实现）"),
+            )
+            return
         try:
-            if kind == TaskKind.RECHECK.value:
-                from src.voice import recheck
-
-                result = await recheck.run(ctx)
-            else:
-                from src.notes import runner
-
-                result = await runner.run(ctx)
+            result = await job_run(ctx)
         except VoiceScribeError as exc:
             self._job_failed(ctx, stage, exc)
             return

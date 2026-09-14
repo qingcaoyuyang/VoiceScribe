@@ -10,7 +10,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from src.config import Settings, apply_db_overrides
+from src.config import ConfigError, Settings, apply_db_overrides
 from src.logging_setup import get_logger
 from src.pipeline.events import EventBus
 from src.storage import db, repo_projects, repo_speakers
@@ -44,7 +44,12 @@ class AppState:
             }
         except Exception:
             rows = {}
-        self._settings = apply_db_overrides(self._settings, rows)
+        try:
+            self._settings = apply_db_overrides(self._settings, rows)
+        except ConfigError as exc:
+            # 库里存着互相冲突的在线参数（老版本允许保存的组合）时不能让进程起不来：
+            # 保留上一次生效的 Settings，把冲突的那组参数当作没写，用户可在设置页改回来。
+            log.warning("settings 表覆盖参数非法，本次覆盖已忽略：%s", exc)
         return self._settings
 
     # ---------- 声纹提取器（惰性单例，模型加载实测 0.21s）----------

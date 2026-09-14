@@ -71,6 +71,7 @@ def _full_env(monkeypatch: pytest.MonkeyPatch) -> None:
         ({"softmax_t": -1.0}, "T <= 0"),
         ({"port": 0}, "port < 1"),
         ({"port": 70000}, "port > 65535"),
+        ({"min_pct_show": 0.7}, "min_pct_show >= auto_confirm_pct"),
     ],
 )
 def test_validate_rejects_bad_combos(

@@ -236,3 +236,79 @@ def test_project_stats_shape(tmp_db: Path) -> None:
     assert st["speaker_count"] == 2
     assert st["char_count"] == 5  # 你好世界 + 嗨
     assert st["short_seg_count"] == 1
+
+
+def test_count_by_project_matches_list_under_every_filter(tmp_db: Path) -> None:
+    """分页 total 与列表共用同一套 WHERE（回归：「列表 37 条、total 352 条」）。
+
+    q（搜索词）与 speaker_raw（原声组）曾只过滤列表、不过滤总数，
+    前端于是显示全工程的句数，翻页永远翻不到头。
+    """
+
+    pid = _proj(tmp_db)
+    repo_utterances.bulk_upsert(
+        [_utt(pid, i, text=f"会议第{i}句", speaker_raw=1, match_state="new") for i in range(3)]
+        + [_utt(pid, 3 + i, text=f"客户沟通{i}", speaker_raw=2, match_state="auto") for i in range(2)]
+        + [_utt(pid, 5, text="会议总结", speaker_raw=2, match_state="manual")]
+    )
+
+    for kw in (
+        {},
+        {"speaker_raw": 1},
+        {"speaker_raw": 2},
+        {"match_state": "auto"},
+        {"q": "会议"},
+        {"speaker_raw": 2, "q": "会议"},
+        {"speaker_raw": 2, "match_state": "manual", "q": "总结"},
+        {"q": "zz查不到zz"},          # 命中 0：total 也必须是 0，不能退回全量
+    ):
+        listed = repo_utterances.list_by_project(pid, **kw)
+        assert repo_utterances.count_by_project(pid, **kw) == len(listed), f"口径漂移：{kw}"
+
+    assert repo_utterances.count_by_project(pid) == 6      # 无筛选时 = 全工程
+
+
+def test_add_sample_idempotent_per_utterance(tmp_db: Path) -> None:
+    """同 (speaker_id, utterance_id) 只入一条样本（回归：阶段⑦重跑把中心越推越偏）。"""
+
+    pid = _proj(tmp_db)
+    sid = new_id()
+    repo_speakers.create_speaker(
+        sid=sid, name="甲", center=l2(np.random.default_rng(1).standard_normal(192)),
+        color="#111", model_version="mv",
+    )
+    u = _utt(pid, 0)
+    repo_utterances.bulk_upsert([u])
+    v = np.random.default_rng(2).standard_normal(192).astype(np.float32)
+    for _ in range(3):
+        repo_speakers.add_sample(
+            sample_id=new_id(), speaker_id=sid, embedding=v, duration_ms=3000,
+            project_id=pid, utterance_id=u.id,
+        )
+    sp = repo_speakers.get_speaker(sid)
+    assert sp is not None and sp.sample_count == 1 and sp.total_dur_ms == 3000
+    assert len(repo_speakers.list_samples(sid)) == 1
+
+    # 用户手动确认/建档不带 utterance_id：那是「又确认了一次」的显式动作，仍照收
+    repo_speakers.add_sample(
+        sample_id=new_id(), speaker_id=sid, embedding=v, duration_ms=3000, project_id=pid,
+    )
+    sp2 = repo_speakers.get_speaker(sid)
+    assert sp2 is not None and sp2.sample_count == 2
+
+
+def test_set_status_clear_error(tmp_db: Path) -> None:
+    """取消/重跑能抹掉上次失败文案（回归：取消后工程仍挂着早就不成立的错误）。"""
+
+    pid = _proj(tmp_db)
+    repo_projects.set_status(pid, "failed", error="AUDIO_UNSUPPORTED：格式不支持")
+    row = repo_projects.get_project(pid)
+    assert row is not None and row.error is not None
+
+    repo_projects.set_status(pid, "processing")        # 不传 error：保留原文案
+    row = repo_projects.get_project(pid)
+    assert row is not None and row.error is not None
+
+    repo_projects.set_status(pid, "created", clear_error=True)
+    row = repo_projects.get_project(pid)
+    assert row is not None and row.status == "created" and row.error is None

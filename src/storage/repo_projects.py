@@ -208,10 +208,23 @@ def update_project(pid: str, **fields: Any) -> None:
 
 
 def set_status(
-    pid: str, status: ProjectStatus | str, *, error: str | None = None, last_stage: int | None = None
+    pid: str,
+    status: ProjectStatus | str,
+    *,
+    error: str | None = None,
+    last_stage: int | None = None,
+    clear_error: bool = False,
 ) -> None:
+    """写工程状态。
+
+    error 只在非 None 时写入（= 不动）；要**抹掉**上次失败留下的文案，
+    得显式 `clear_error=True` —— 否则取消/重跑后工程会挂着一条早就不成立的错误。
+    """
+
     fields: dict[str, Any] = {"status": status.value if isinstance(status, ProjectStatus) else status}
-    if error is not None:
+    if clear_error:
+        fields["error"] = None
+    elif error is not None:
         fields["error"] = error
     if last_stage is not None:
         fields["last_stage"] = last_stage

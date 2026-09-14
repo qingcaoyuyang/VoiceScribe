@@ -224,7 +224,10 @@ export async function openSpeakerDialog(o) {
   nameInput.addEventListener("input", pickNew);
   nameInput.addEventListener("focus", pickNew);
   newRadio.addEventListener("change", () => { mode = "new"; });
-  let chosenColor = card.color || COLOR_CHOICES[(raw - 1) % COLOR_CHOICES.length];
+  // raw 可能是 0（ASR 没给 speaker 字段时 stage_parse 默认 0）：JS 的 -1 % 10 是 -1，
+  // 会取到 undefined —— 色板一个都不亮、新建档用什么颜色看不见。取模后归一到非负。
+  const colorIdx = ((raw - 1) % COLOR_CHOICES.length + COLOR_CHOICES.length) % COLOR_CHOICES.length;
+  let chosenColor = card.color || COLOR_CHOICES[colorIdx];
   const colorRow = el("div", { class: "row", style: { marginTop: "8px", gap: "6px" } });
   const swatches = [];
   for (const c of COLOR_CHOICES) {

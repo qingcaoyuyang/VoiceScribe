@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from src.constants import ErrorCode
+from src.constants import MAX_AUDIO_MS, MAX_UPLOAD_BYTES, ErrorCode
 from src.util.secret import scrub
 
 
@@ -45,12 +45,14 @@ class AudioTooLarge(VoiceScribeError):
 
     def __init__(self, duration_ms: int | None = None, size_bytes: int | None = None) -> None:
         parts: list[str] = []
-        if duration_ms is not None and duration_ms > 5 * 3600_000:
+        if duration_ms is not None and duration_ms > MAX_AUDIO_MS:
             parts.append(f"时长 {duration_ms / 3600_000:.1f} 小时")
-        if size_bytes is not None and size_bytes > 512 * 1024**2:
+        if size_bytes is not None and size_bytes > MAX_UPLOAD_BYTES:
             parts.append(f"体积 {size_bytes / 1048576:.0f}MB")
+        # 上限文案从常量拼，避免「改了常量忘了改文案」（H5：阈值只此一处）
+        cap = f"{MAX_AUDIO_MS // 3600_000} 小时 / {MAX_UPLOAD_BYTES // 1024**2}MB"
         super().__init__(
-            "音频超过云端上限（5 小时 / 512MB）"
+            f"音频超过云端上限（{cap}）"
             + (f"：{('、'.join(parts))}" if parts else "")
             + "，请裁剪后重试"
         )

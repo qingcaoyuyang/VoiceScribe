@@ -163,20 +163,19 @@ def get(uid: str) -> UttRow | None:
     return UttRow.from_row(r) if r else None
 
 
-def list_by_project(
+def _filter_clause(
     project_id: str,
     *,
-    limit: int = 500,
-    offset: int = 0,
     speaker_id: str | None = None,
     speaker_raw: int | None = None,
     match_state: str | None = None,
     q: str | None = None,
-    order_by_seq: bool = True,
-) -> list[UttRow]:
-    from src.storage import db
+) -> tuple[str, list[Any]]:
+    """分页查询与计数**共用**的 WHERE 构造（两个函数各写一遍必然漂移：
+    曾出现「列表按筛选出 37 条、total 却是全工程 352」的口径不一致）。
+    """
 
-    sql = f"SELECT {_COLS} FROM utterances WHERE project_id=?"
+    sql = " FROM utterances WHERE project_id=?"
     params: list[Any] = [project_id]
     if speaker_id:
         sql += " AND speaker_id=?"
@@ -190,6 +189,27 @@ def list_by_project(
     if q:
         sql += " AND text LIKE ?"
         params.append(f"%{q}%")
+    return sql, params
+
+
+def list_by_project(
+    project_id: str,
+    *,
+    limit: int = 500,
+    offset: int = 0,
+    speaker_id: str | None = None,
+    speaker_raw: int | None = None,
+    match_state: str | None = None,
+    q: str | None = None,
+    order_by_seq: bool = True,
+) -> list[UttRow]:
+    from src.storage import db
+
+    where, params = _filter_clause(
+        project_id, speaker_id=speaker_id, speaker_raw=speaker_raw,
+        match_state=match_state, q=q,
+    )
+    sql = f"SELECT {_COLS}{where}"
     # ⚠️ speaker_raw 是 int，排序为数值序（TC-020：不出现 1,10,2 字典序）
     sql += " ORDER BY seq ASC" if order_by_seq else " ORDER BY start_ms ASC"
     sql += " LIMIT ? OFFSET ?"
@@ -204,16 +224,23 @@ def all_by_project(project_id: str) -> list[UttRow]:
     return [UttRow.from_row(r) for r in db.query(sql, (project_id,))]
 
 
-def count_by_project(project_id: str, **filters: Any) -> int:
+def count_by_project(
+    project_id: str,
+    *,
+    speaker_id: str | None = None,
+    speaker_raw: int | None = None,
+    match_state: str | None = None,
+    q: str | None = None,
+) -> int:
+    """与 list_by_project **同一套筛选**下的总数（前端「共 N 句」）。"""
+
     from src.storage import db
 
-    sql = "SELECT COUNT(*) FROM utterances WHERE project_id=?"
-    params: list[Any] = [project_id]
-    for k, v in filters.items():
-        if v is None:
-            continue
-        sql += f" AND {k}=?"
-        params.append(v)
+    where, params = _filter_clause(
+        project_id, speaker_id=speaker_id, speaker_raw=speaker_raw,
+        match_state=match_state, q=q,
+    )
+    sql = f"SELECT COUNT(*){where}"
     return int(db.scalar(sql, tuple(params), 0))
 
 

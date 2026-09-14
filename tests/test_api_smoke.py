@@ -1497,3 +1497,109 @@ def test_replace_text_all_and_scoped(client: TestClient, pid: str) -> None:
     r = client.post("/api/projects/nope/utterances/replace-text",
                     json={"find": "x", "replace": "y"})
     assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_upload_over_limit_is_rejected_early(
+    client: TestClient, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TC-016 / H3：超限上传在**落盘阶段**就被拦下（400 AUDIO_TOO_LARGE），且不留孤儿目录。
+
+    真实上限是 512MB（src/constants.py），测试把它临时调小，免得真上传半个 GB。
+    回归点：这里曾按 600MB 判、解析阶段按 512MB 判 → 512~600MB 的文件
+    「上传成功、转写阶段才失败」，用户白等一场，还留下一个工程目录。
+    """
+
+    from src.api import routes_projects
+
+    monkeypatch.setattr(routes_projects, "MAX_UPLOAD_BYTES", 200)
+    projects_dir = Path(env["data_dir"]) / "projects"
+    before = {p.name for p in projects_dir.iterdir()}
+
+    r = client.post("/api/projects", files={"file": ("big.wav", _silent_wav(0.5), "audio/wav")})
+    assert r.status_code == 400, r.text[:200]
+    err = _err(r)
+    assert err["error_code"] == "AUDIO_TOO_LARGE"
+    assert "云端上限" in err["message"] and err["retryable"] is False
+
+    assert {p.name for p in projects_dir.iterdir()} == before, "超限的工程目录必须回滚干净"
+    costs = _data(client.get("/api/settings/costs"))
+    assert costs["paid_calls"] == 0, "本地就该拦下，绝不产生云端调用"
+
+
+def test_empty_project_import_audio_keeps_project_on_failure(
+    client: TestClient, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S8a T-171/T-172 + H3：空工程导入音频 —— 超限时工程留着、半截音频删掉。
+
+    与上传建工程的区别在回滚粒度：建工程失败连目录一起销毁，
+    导入失败只能删文件（工程是用户刚建的，必须还在）。
+    """
+
+    from src.api import routes_projects
+
+    d = _data(client.post("/api/projects/empty", json={"name": "空工程-限额测试"}))
+    proj = d["project"]
+    pid2 = proj["id"]
+    assert proj["status"] == "empty" and proj["source_kind"] == "empty"
+    assert d["task_id"] is None, "空工程没有音频可转写，绝不该入队"
+
+    pdir = Path(env["data_dir"]) / "projects" / pid2
+    assert pdir.is_dir()
+    try:
+        # ① 超限 → 400；工程仍在 empty 态，且不留任何 source.*
+        monkeypatch.setattr(routes_projects, "MAX_UPLOAD_BYTES", 200)
+        r = client.post(f"/api/projects/{pid2}/import-audio",
+                        files={"file": ("big.wav", _silent_wav(0.5), "audio/wav")})
+        assert r.status_code == 400
+        assert _err(r)["error_code"] == "AUDIO_TOO_LARGE"
+
+        after = _data(client.get(f"/api/projects/{pid2}"))   # 详情视图就是顶层
+        assert after["status"] == "empty" and after["source_kind"] == "empty"
+        assert not list(pdir.glob("source.*")), "半截音频残留会让下次导入行为不可预测"
+
+        # ② 合法文件 → 转 created 并入队（入队打桩，绝不触发 TOS/ASR 付费调用）
+        monkeypatch.setattr(routes_projects, "MAX_UPLOAD_BYTES", 512 * 1024**2)
+        st = client.app.state.vs
+        real_enqueue = st.orchestrator.enqueue
+        calls: list[str] = []
+
+        async def _stub_enqueue(project_id: str, **kw: Any) -> str:
+            calls.append(project_id)
+            return "stub-task-id"
+
+        st.orchestrator.enqueue = _stub_enqueue  # type: ignore[method-assign]
+        try:
+            d2 = _data(client.post(f"/api/projects/{pid2}/import-audio",
+                                   files={"file": ("small.wav", _silent_wav(0.3), "audio/wav")}))
+            assert d2["task_id"] == "stub-task-id" and calls == [pid2]
+            assert d2["project"]["status"] == "created"
+            assert d2["project"]["source_kind"] == "audio"
+            assert d2["project"]["source_ext"] == "wav"
+            assert (pdir / "source.wav").exists()
+        finally:
+            st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
+
+        # ③ 已经有音频的空工程不能再塞第二个音频（时间轴会错位）
+        r3 = client.post(f"/api/projects/{pid2}/import-audio",
+                         files={"file": ("again.wav", _silent_wav(0.3), "audio/wav")})
+        assert r3.status_code == 400 and _err(r3)["error_code"] == "INVALID_REQUEST"
+    finally:
+        client.delete(f"/api/projects/{pid2}")
+
+
+def test_cancel_finished_task_reports_not_cancelled(client: TestClient, pid: str) -> None:
+    """M4：已终态的任务回 cancelled=false（前端据此把文案说准），状态不被改写。"""
+
+    st = client.app.state.vs
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    row = repo_projects.create_task(tid=new_id(), project_id=pid, stage=5)
+    repo_projects.finish_task(row.id, TaskStatus.SUCCEEDED)
+
+    d = _data(client.post(f"/api/tasks/{row.id}/cancel"))
+    assert d["task_id"] == row.id and d["cancelled"] is False
+
+    db.close_thread_connection()
+    db.init_db(st.settings.db_path)
+    after = repo_projects.get_task(row.id)
+    assert after is not None and after.status == "succeeded", "终态任务不得被取消改写"

@@ -76,7 +76,7 @@ async def list_utterances(
         speaker_raw=speaker_raw, match_state=match_state, q=q,
     )
     total = repo_utterances.count_by_project(
-        pid, speaker_id=speaker_id, match_state=match_state
+        pid, speaker_id=speaker_id, speaker_raw=speaker_raw, match_state=match_state, q=q
     )
     return ok({
         "items": [_utt_view(r) for r in rows],

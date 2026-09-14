@@ -322,6 +322,16 @@ def _validate(s: Settings) -> None:
         raise ConfigError(f"VS_AUTO_NAME_MIN_MS 需 >= 0（当前 {s.auto_name_min_ms}）")
     if not (0.0 <= s.min_pct_show < 1.0):
         raise ConfigError(f"VS_MIN_PCT_SHOW 需在 [0,1) 内（当前 {s.min_pct_show}）")
+    # T-114 口径：展示下限必须严格小于自动认名下限，否则「待确认」区间
+    # [min_pct_show, auto_confirm_pct) 为空 —— 相对可能性夹在两值之间的候选要么被隐藏成
+    # 「说话人N」、要么被直接自动认名，「逐个听判」队列静默消失。设置页仍写着
+    # 「0.30~0.60 会进队列」，用户照提示调参反而把安全网调没了（B18）。
+    if s.min_pct_show >= s.auto_confirm_pct:
+        raise ConfigError(
+            "阈值配置非法：需满足 VS_MIN_PCT_SHOW < VS_AUTO_CONFIRM_PCT"
+            f"（当前 min_pct_show={s.min_pct_show} auto_confirm_pct={s.auto_confirm_pct}）"
+            "；展示人名的最低可能性 ≥ 自动认名相对可能性时，没有「待确认」区间可走"
+        )
     if s.notes_chunk_chars < 1000:
         raise ConfigError(f"VS_NOTES_CHUNK_CHARS 需 >= 1000（当前 {s.notes_chunk_chars}）")
     if s.llm_calls_keep < 0:

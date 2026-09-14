@@ -55,7 +55,9 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         _emit(ctx, 1.0, {"reused": reused, "extracted": 0})
         return {"extracted": 0, "reused": reused, "enrollable": len(rows), "rtf": 0.0}
 
-    ex = ctx.app_state.extractor if hasattr(ctx, "app_state") else _extractor(ctx)
+    # app_state 是 TaskContext 的 dataclass 字段，恒存在 —— 只能判值不能判属性，
+    # 否则 `hasattr` 恒为真，CLI 直跑（app_state=None）会 AttributeError 而不是走兜底。
+    ex = ctx.app_state.extractor if ctx.app_state is not None else _extractor(ctx)
     loop = asyncio.get_running_loop()
     t0 = time.perf_counter()
 

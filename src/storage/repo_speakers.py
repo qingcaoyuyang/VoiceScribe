@@ -374,8 +374,23 @@ def add_sample(
     snr: float | None = None,
     source: str = "auto_enroll",
     scene: str = "",
-) -> None:
+) -> bool:
+    """入库一条声纹样本（并同步 sample_count / total_dur_ms 统计）。
+
+    ⚠️ 幂等键 = (speaker_id, utterance_id)：同一个人同一句只入一次。
+       少了这道闸，阶段⑦重跑（重试 / 重新认名后再跑流水线）会把同一批向量
+       重复入库，并让该说话人的中心被同一批样本反复推偏（越跑越偏）。
+       用户手动确认/建档不走这个键（utterance_id 为空 → 每次都入）。
+    """
+
     from src.storage import db
+
+    if utterance_id and db.scalar(
+        "SELECT COUNT(*) FROM speaker_samples WHERE speaker_id=? AND utterance_id=?",
+        (speaker_id, utterance_id),
+        0,
+    ):
+        return False        # 已有这条：不重复入库，也不动 sample_count
 
     emb_blob, _ = _spk_blob(np.asarray(embedding, dtype=np.float32).reshape(-1))
     db.execute(
@@ -404,6 +419,8 @@ def add_sample(
             sample_count=sp.sample_count + 1,
             total_dur_ms=sp.total_dur_ms + int(duration_ms),
         )
+
+    return True         # 真入了库：调用方据此报「新增几条样本」
 
 
 def list_samples(

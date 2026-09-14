@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from src.constants import MatchState, SampleSource, Stage
+from src.constants import AUTO_ENROLL_MAX_SAMPLES, MatchState, SampleSource, Stage
 from src.logging_setup import get_logger
 from src.pipeline.events import make_event
 from src.storage import repo_projects, repo_speakers, repo_utterances
@@ -36,10 +36,6 @@ if TYPE_CHECKING:
     from src.pipeline.orchestrator import TaskContext
 
 log = get_logger(__name__)
-
-# 自动认名时每人每工程最多入库的样本数：样本只用于审计与全量重算（不参与比对），
-# 取「时长×质量」最高的若干段已足够稳定，同时避免声纹库随工程数线性膨胀。
-AUTO_ENROLL_MAX_SAMPLES = 12
 
 
 async def run(ctx: TaskContext) -> dict[str, Any]:

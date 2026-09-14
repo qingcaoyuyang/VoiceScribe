@@ -148,23 +148,11 @@ async def create_project(
     pid = new_id()
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     pf.ensure()
-    dst = pf.source_path(ext)
-
-    written = 0
-    with dst.open("wb") as out:
-        while True:
-            chunk = await file.read(CHUNK)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > MAX_UPLOAD_BYTES:
-                pf.destroy()
-                raise VoiceScribeError("文件过大（超过 600MB 上限）")
-            out.write(chunk)
-
-    if written == 0:
+    try:
+        written = await _write_upload(pf, file, ext)
+    except VoiceScribeError:
         pf.destroy()
-        raise AudioUnsupported("上传文件为空")
+        raise
 
     kind = "video" if ext in ffmpeg.VIDEO_EXTS else "audio"
     disp = name or Path(file.filename or pid).stem
