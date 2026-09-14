@@ -4,7 +4,7 @@
   1. 文件齐全 + node --check 语法过关（有 node 才跑，没有则跳过语法层）；
   2. JS 里引用的 DOM id 必须真实存在于对应 HTML（wireToolbar 的映射也算引用）；
   3. 全部前端资源同源：不允许出现任何外部 http(s)/CDN 引用（离线可用，H7）。
-再用 TestClient 验证 FastAPI 静态挂载真的把 4 个页面 + /js + /css /vendor 挂上了。
+再用 TestClient 验证 FastAPI 静态挂载真的把 5 个页面 + /js + /css /vendor 挂上了。
 """
 
 from __future__ import annotations
@@ -22,14 +22,14 @@ from src.config import Settings
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
-PAGES = ["index.html", "project.html", "settings.html", "speakers.html"]
+PAGES = ["index.html", "project.html", "record.html", "settings.html", "speakers.html"]
 JS_FILES = ["api.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
-            "undo.js", "glossary.js"]
+            "undo.js", "glossary.js", "record.js"]
 
 
 def test_web_files_exist() -> None:
-    """4 个页面 + 11 个 JS + CSS + vendor 全部在位（交付完整性）。"""
+    """5 个页面 + 12 个 JS + CSS + vendor 全部在位（交付完整性）。"""
 
     for page in PAGES:
         p = WEB / page
@@ -44,7 +44,7 @@ def test_web_files_exist() -> None:
 
 
 def test_js_syntax_with_node() -> None:
-    """node --check：11 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
+    """node --check：12 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
 
     node = shutil.which("node")
     if node is None:
@@ -120,7 +120,7 @@ def test_js_dom_ids_exist_in_html() -> None:
 
 
 def test_static_mount_serves_pages(tmp_path: Path) -> None:
-    """FastAPI 把 web/ 挂在 /：4 个页面 + JS/CSS/vendor 都能同源取到。"""
+    """FastAPI 把 web/ 挂在 /：5 个页面 + JS/CSS/vendor 都能同源取到。"""
 
     from src.api.app import create_app
 

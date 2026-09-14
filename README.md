@@ -30,6 +30,10 @@ Python 3.12 与全部依赖由 `uv sync` 自动管理；声纹模型（CAM++ ONN
 
 ## 使用流程
 
+想边说边出字，先从首页 **🎙️ 实时录制** 进 `record.html`：浏览器采集麦克风（本地同时留一份 WAV，
+上行不通也照样能存），音频按 200ms 一包上行到流式识别，文字实时上屏 —— **实时只出字、不出说话人名**，
+谁在说要等保存成工程后的声纹比对。点「结束 → 保存为工程」后，这段录音走与上传完全相同的 8 阶段流水线。
+
 1. **上传**：首页拖入音频/视频（mp3/m4a/wav/mp4/mov 等；视频自动分离音轨）。支持中文文件名与空格。
 2. **等待处理**：8 阶段流水线实时进度（SSE）——解析 → TOS 中转上传 → 云端转写（付费）→ 入库 →
    切片 → 本地声纹提取 → 认名比对 → 清理云端副本。20 分钟录音约 3~4 分钟、约 ¥0.26。
@@ -50,6 +54,8 @@ Python 3.12 与全部依赖由 `uv sync` 自动管理；声纹模型（CAM++ ONN
 ## 费用
 
 - 云端转写：豆包录音文件识别 2.0，约 **¥0.0133/分钟**（20 分钟会议 ≈ ¥0.27）。声纹部分零费用（本地）。
+- 实时录制：豆包流式语音识别，**¥1.0/小时**，按实际上行音频时长（暂停不计费）。「保存为工程」后
+  这段音频会再按录音文件识别的 0.8 元/小时算一次（要再走一遍转写才能进逐字稿），**不做抵扣**。
 - 断点续跑/重跑 ④~⑧ 阶段**不重复付费**（云端结果已归档在工程目录 `asr_raw.json`，自动复用）。
 - 审计：`uv run python -m src.cli costs` 或设置页「费用」卡片，逐笔记录每次云端调用。
 
@@ -66,7 +72,7 @@ uv run python -m src.cli replay <pid>   # 从归档重跑 ④~⑧（零付费）
 uv run python -m src.cli resume <pid>   # 断点续跑
 uv run python -m src.cli costs          # 付费审计
 
-uv run pytest tests -q              # 全量测试（154 条，离线，~35s）
+uv run pytest tests -q              # 全量测试（286 条，离线，~45s）
 uv run ruff check src tests scripts # 静态检查
 uv run mypy src                     # 类型检查（strict）
 ```
@@ -100,7 +106,7 @@ docker compose down         # 停止（数据保留在 ./data 卷）
 VoiceScribe/
 ├── src/            # 后端：api（路由）/ pipeline（8 阶段）/ voice（声纹）/ cloud（火山）/ storage
 ├── web/            # 前端：纯 HTML/CSS/JS，无构建步骤，FastAPI 静态托管
-├── tests/          # 154 条测试（离线为主；付费用例打 cloud 标记）
+├── tests/          # 286 条测试（离线为主；付费用例打 cloud 标记）
 ├── scripts/        # p4_perf.py 性能对标 / recalibrate.py 阈值复校 / check_no_secrets.py
 ├── docs/           # 00 凭据验证 / 01 架构设计 / 02 全局计划 / 03 MVP 详细计划
 ├── data/           # 运行数据（gitignore）：DB / 工程 / 声纹库 / 模型

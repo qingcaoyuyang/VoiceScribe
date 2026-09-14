@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 实时录制</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/">工程</a>
+      <a href="/speakers.html">声纹库</a>
+      <a href="/settings.html">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap">
+    <div class="page-head">
+      <div>
+        <h1>实时录制</h1>
+        <p class="sub">
+          对着麦克风说话，这里实时出字；结束保存成工程，再统一走 8 阶段处理（认名、复核、纪要）。<br />
+          <b>实时只出字、不出说话人名</b> —— 谁在说，要等保存成工程后的声纹比对（S6）。
+          费用：流式转写 <b>1.0 元/小时</b>，按说出的时长计；保存后文件转写另按 0.8 元/小时。
+        </p>
+      </div>
+      <span class="spacer"></span>
+      <a class="btn ghost" href="/">返回工程列表</a>
+    </div>
+
+    <div class="card">
+      <div class="row" style="gap:10px;">
+        <button class="btn primary" id="btn-start">🎙️ 开始录制</button>
+        <button class="btn ghost" id="btn-pause" disabled>⏸ 暂停</button>
+        <button class="btn bad" id="btn-stop" disabled>⏹ 结束</button>
+        <button class="btn ghost" id="btn-discard" disabled>放弃</button>
+        <span class="spacer" style="flex:1;"></span>
+        <span class="time-now" id="rec-timer">00:00</span>
+        <span class="small muted" id="rec-cost">已产生费用 0.00 元</span>
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <span class="small muted">麦克风电平</span>
+        <div class="progress" style="flex:1;min-width:180px;"><i id="rec-level"></i></div>
+      </div>
+
+      <div class="small" id="rec-status" style="margin-top:10px;">
+        点「开始录制」，浏览器会请求麦克风权限。录音只在你说话时上行，本地同时留一份，随时可中止。
+      </div>
+      <div class="small muted" id="rec-target" style="margin-top:4px;"></div>
+    </div>
+
+    <div class="card hidden" id="save-panel" style="margin-top:14px;">
+      <div class="row">
+        <b>这段录音怎么处理？</b>
+        <span class="spacer" style="flex:1;"></span>
+        <button class="btn primary" id="btn-save">保存为工程并开始处理</button>
+        <button class="btn ghost" id="btn-cancel-save">丢弃这段录音</button>
+      </div>
+      <div class="small muted" id="save-hint" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card" style="margin-top:14px;">
+      <div class="row">
+        <b>实时文字</b>
+        <span class="small muted">灰色是还没定型的部分，云端随时可能改写；保存成工程后会重新转写一遍（更准，且带说话人）。</span>
+      </div>
+      <div id="live-text" style="margin-top:10px;line-height:1.9;font-size:15px;min-height:120px;white-space:pre-wrap;">
+        <span class="muted">（还没有文字）</span>
+      </div>
+    </div>
+  </main>
+
+  <!-- 采集用 AudioWorklet 源码：内联成 text/plain，运行时转 Blob URL 加载（H7：不引入外部资源） -->
+  <script type="text/plain" id="worklet-src">
+class VSRecorder extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const ms = (options && options.processorOptions && options.processorOptions.frameMs) || 200;
+    this.frame = Math.max(128, Math.round(sampleRate * ms / 1000));
+    this.buf = new Float32Array(this.frame);
+    this.n = 0;
+    this.peak = 0;
+  }
+  flush() {
+    const out = this.buf;
+    this.port.postMessage({ pcm: out, peak: this.peak }, [out.buffer]);
+    this.buf = new Float32Array(this.frame);
+    this.n = 0;
+    this.peak = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      this.buf[this.n++] = v;
+      const a = v < 0 ? -v : v;
+      if (a > this.peak) this.peak = a;
+      if (this.n >= this.frame) this.flush();
+    }
+    return true;
+  }
+}
+registerProcessor("vs-recorder", VSRecorder);
+  </script>
+
+  <script type="module" src="/js/record.js"></script>
+</body>
+</html>

@@ -183,7 +183,8 @@ async function importFile(file) {
     const fd = new FormData();
     fd.append("file", file);
     const res = await VS.importProject(fd);
-    const n = res && res.imported_speakers ? res.imported_speakers.length : 0;
+    // 后端给的是**个数**（len(name_to_id)），不是数组 —— 早先这里写成 .length 拿不到值
+    const n = res && res.imported_speakers ? Number(res.imported_speakers) : 0;
     toast("导入成功" + (n ? "，同时导入 " + n + " 个声纹档案" : ""), "ok");
     await refresh({ silent: true });
   } catch (err) { toastError(err); }
@@ -196,6 +197,8 @@ function wireUpload() {
 
   byId("btn-upload").addEventListener("click", () => fileInput.click());
   byId("btn-import").addEventListener("click", () => importInput.click());
+  // S8b：实时录制（1.0 元/小时，实时只出字不出人名）。带 ?id= 进去表示存进那个空工程。
+  byId("btn-record").addEventListener("click", () => { location.href = "/record.html"; });
   // S8a：建空工程（不入队、¥0）→ 直接进详情页，由用户导入音频或录制
   byId("btn-empty").addEventListener("click", async () => {
     const btn = byId("btn-empty");
@@ -205,7 +208,7 @@ function wireUpload() {
       location.href = "/project.html?id=" + encodeURIComponent(r.project.id);
     } catch (err) { toastError(err); btn.disabled = false; }
   });
-  // 「录制」按钮在 index.html 里是 disabled（S8b 未实现，别跳到不存在的 record.html）
+  // （「录制」按钮的跳转在上方 wireUpload 开头注册）
   fileInput.addEventListener("change", () => { uploadFiles(fileInput.files); fileInput.value = ""; });
   importInput.addEventListener("change", () => {
     if (importInput.files && importInput.files[0]) importFile(importInput.files[0]);

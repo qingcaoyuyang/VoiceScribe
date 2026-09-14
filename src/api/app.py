@@ -26,6 +26,7 @@ from src.api import (
     routes_llm,
     routes_notes,
     routes_projects,
+    routes_realtime,
     routes_settings,
     routes_speakers,
     routes_tasks,
@@ -205,6 +206,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_settings.router,
         routes_llm.router,
         routes_notes.router,
+        routes_realtime.router,
     ):
         app.include_router(router)
 

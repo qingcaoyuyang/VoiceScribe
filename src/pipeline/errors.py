@@ -259,6 +259,19 @@ class ConsentRequired(VoiceScribeError):
     status_code = 400
 
 
+class RealtimeFailed(VoiceScribeError):
+    """S8b 流式识别失败：握手被拒、服务端错误帧、上行断流。
+
+    最常见的两种成因直接写进文案（没开通流式资源 / Resource-Id 不匹配、网络不通），
+    用户照文案去控制台开通即可，不必翻日志。错误码是流式那一套（45xxxxxx / 550xxxxx），
+    与录音文件识别的 ASR_STATUS_EXPLAIN **不是同一张表**。
+    """
+
+    error_code = ErrorCode.REALTIME_FAILED
+    retryable = True
+    status_code = 502
+
+
 # 官方状态码释义（《00》附录实测 + 官方文档快照）
 ASR_STATUS_EXPLAIN: dict[str, str] = {
     "20000000": "成功",
