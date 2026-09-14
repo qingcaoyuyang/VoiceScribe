@@ -19,6 +19,7 @@ const STATUS_FILTERS = [
   { key: "completed_need_review", label: "待确认" },
   { key: "finalized", label: "已定稿" },
   { key: "failed", label: "失败" },
+  { key: "empty", label: "空工程" },
 ];
 
 // ---------------- 列表 ----------------
@@ -68,9 +69,14 @@ function card(p) {
   ]));
   node.appendChild(el("div", { class: "name", title: p.name, text: p.name }));
   node.appendChild(el("div", { class: "meta" }, [
-    el("span", { text: fmtDur(p.duration_ms) }),
-    el("span", { text: fmtSize(p.size_bytes) }),
-    el("span", { text: (p.source_ext || "").toUpperCase() || (p.source_kind === "video" ? "视频" : "音频") }),
+    // 空工程（S8a）：还没音频，时长/大小都是 0 —— 别让它看起来像「0 秒的坏文件」
+    p.source_kind === "empty"
+      ? el("span", { class: "muted", text: "未导入音频 · 点开导入或录制" })
+      : el("span", { text: fmtDur(p.duration_ms) }),
+    p.source_kind === "empty" ? null : el("span", { text: fmtSize(p.size_bytes) }),
+    p.source_kind === "empty" ? null : el("span", {
+      text: (p.source_ext || "").toUpperCase() || (p.source_kind === "video" ? "视频" : "音频"),
+    }),
     el("span", { text: fmtDate(p.created_at) }),
     p.cost_yuan ? el("span", { text: "¥" + Number(p.cost_yuan).toFixed(3) }) : null,
   ]));
@@ -84,7 +90,10 @@ function card(p) {
   }
 
   const acts = el("div", { class: "actions" });
-  const btnOpen = el("button", { class: "btn xs ghost", text: p.status === "processing" ? "看进度" : "打开" });
+  const btnOpen = el("button", {
+    class: "btn xs ghost",
+    text: p.status === "processing" ? "看进度" : p.status === "empty" ? "导入音频" : "打开",
+  });
   btnOpen.addEventListener("click", (e) => { e.stopPropagation(); location.href = "/project.html?id=" + p.id; });
   acts.appendChild(btnOpen);
   const btnExport = el("button", { class: "btn xs ghost", text: "导出" });
@@ -187,6 +196,16 @@ function wireUpload() {
 
   byId("btn-upload").addEventListener("click", () => fileInput.click());
   byId("btn-import").addEventListener("click", () => importInput.click());
+  // S8a：建空工程（不入队、¥0）→ 直接进详情页，由用户导入音频或录制
+  byId("btn-empty").addEventListener("click", async () => {
+    const btn = byId("btn-empty");
+    btn.disabled = true;
+    try {
+      const r = await VS.createEmptyProject({});
+      location.href = "/project.html?id=" + encodeURIComponent(r.project.id);
+    } catch (err) { toastError(err); btn.disabled = false; }
+  });
+  // 「录制」按钮在 index.html 里是 disabled（S8b 未实现，别跳到不存在的 record.html）
   fileInput.addEventListener("change", () => { uploadFiles(fileInput.files); fileInput.value = ""; });
   importInput.addEventListener("change", () => {
     if (importInput.files && importInput.files[0]) importFile(importInput.files[0]);

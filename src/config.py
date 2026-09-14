@@ -56,6 +56,7 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "monthly_budget_yuan",
     "notes_prompt_template",
     "asr_channel",
+    "auto_notes",
 )
 
 
@@ -124,6 +125,8 @@ class Settings:
     llm_calls_keep: int = 200            # 每工程保留的交互记录条数（超出按时间清理）
     monthly_budget_yuan: float = 0.0     # 月度预算（元），0 = 不限
     notes_prompt_template: str = ""      # 空 = 用内置系统提示词；非空则整体替换（设置页可改）
+    # S8a R8-5：流水线跑到终态后自动排一个纪要作业（没配 Provider 就静默跳过）
+    auto_notes: bool = True
 
     # S4 T-144：极速通道本期不接入（D3）。字段先留好，值只允许 standard，
     # 填 fast 会在 _validate 里被明确拒绝并说明原因 —— 不留一个「配了也没用」的哑开关。
@@ -183,6 +186,7 @@ class Settings:
             "monthly_budget_yuan": self.monthly_budget_yuan,
             "notes_prompt_template": self.notes_prompt_template or "(内置默认)",
             "asr_channel": self.asr_channel,
+            "auto_notes": self.auto_notes,
         }
 
 
@@ -268,6 +272,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         monthly_budget_yuan=_as_float(_env("VS_MONTHLY_BUDGET_YUAN", "0"), 0.0),
         notes_prompt_template=_env("VS_NOTES_PROMPT_TEMPLATE", ""),
         asr_channel=_env("VS_ASR_CHANNEL", "standard"),
+        auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
     )
 
     if strict:

@@ -565,6 +565,40 @@ class TaskOrchestrator:
             stats.get("speaker_count"),
             fmt_duration_cn((now_sec() - started_at) * 1000),
         )
+        await self._auto_notes(ctx)
+
+    async def _auto_notes(self, ctx: TaskContext) -> None:
+        """S8a R8-5：流水线终态后自动整理纪要（用户可关，见 auto_notes）。
+
+        三条不拖垮终态的硬约束：
+          * 任何异常都吞掉并只记 warning —— 工程已经是终态了，纪要失败不该把它打回；
+          * 没配 Provider 或逐字稿为空 → 静默跳过（不是错误，用户可能根本不用纪要）；
+          * 只在「真的跑出了句子」时才排队，空转的失败工程不产生作业。
+        """
+
+        if not ctx.settings.auto_notes:
+            return
+        try:
+            from src.storage import repo_llm
+
+            if repo_utterances.count_by_project(ctx.project_id) == 0:
+                return
+            provider = repo_llm.get_default_provider()
+            if provider is None:
+                log.info("跳过自动纪要：还没有配置大模型 Provider project=%s", ctx.project_id)
+                return
+            note = repo_llm.create_note(
+                project_id=ctx.project_id,
+                provider_id=provider.id,
+                provider_name=provider.name,
+                model=provider.model,
+            )
+            await self.enqueue(
+                ctx.project_id, kind=TaskKind.NOTES.value, ref_id=note.id
+            )
+            log.info("自动纪要已入队 project=%s note=%s", ctx.project_id, note.id)
+        except Exception as exc:   # 宽捕获是有意的，见 docstring：绝不拖垮工程终态
+            log.warning("自动纪要入队失败（工程已完成，不影响）project=%s：%s", ctx.project_id, exc)
 
     # ---------------- 进度事件 ----------------
 

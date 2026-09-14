@@ -63,6 +63,9 @@ const FIELDS = [
     hint: "每个工程最多留多少条 AI 交互记录，超出按时间删最老的。默认 200；0 = 不留。记录很占磁盘，别调太大。" },
   { key: "notes_prompt_template", label: "纪要系统提示词（留空 = 用内置默认）", type: "text", multiline: true,
     hint: "整体替换内置提示词。三条防幻觉规则（引用必须可定位、负责人只能来自花名册、必须合法 JSON）在代码里强制执行，改模板也绕不过去。" },
+  // ---- S8a 新增 ----
+  { key: "auto_notes", label: "处理完成自动整理纪要", type: "bool",
+    hint: "上传/导入/录制的音频跑完 8 阶段后，自动用默认 Provider 生成一份会议纪要（按你的 token 计费）。没配 Provider 则静默跳过。默认开；想省钱或只要逐字稿可关。" },
 ];
 
 const inputs = new Map();

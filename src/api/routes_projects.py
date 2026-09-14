@@ -6,6 +6,7 @@ H7：全部挂 8787；H10：DB 只经 repo_*；H9：本文件不发起付费调�
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import zipfile
@@ -16,9 +17,16 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-from src.api.schemas import ok, vs
+from src.api.schemas import EmptyProjectBody, ok, vs
+from src.constants import MAX_UPLOAD_BYTES
 from src.logging_setup import get_logger
-from src.pipeline.errors import AudioUnsupported, InvalidRequest, ProjectNotFound, VoiceScribeError
+from src.pipeline.errors import (
+    AudioTooLarge,
+    AudioUnsupported,
+    InvalidRequest,
+    ProjectNotFound,
+    VoiceScribeError,
+)
 from src.storage import files as files_mod
 from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.util import ffmpeg
@@ -29,9 +37,48 @@ log = get_logger(__name__)
 
 router = APIRouter(tags=["projects"])
 
-MAX_UPLOAD_BYTES = 600 * 1024 * 1024
 CHUNK = 1024 * 1024
 _SAFE_NAME_CHARS = '/\\:*?"<>|'
+
+
+def _too_large(written: int) -> AudioTooLarge:
+    """超限文案与错误码只在 errors.AudioTooLarge 一处定义（TC-016 / 《03》§3.9）。"""
+
+    return AudioTooLarge(size_bytes=written)
+
+
+async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) -> int:
+    """把一个上传文件流式写到 source.<ext>，返回字节数（T-171/T-172 共用）。
+
+    ⚠️ 不在这里销毁工程目录：上传建工程要连目录一起回滚，导入音频要保留工程 ——
+    回滚策略属于调用方，本函数只负责「写」与「超限就抛」。
+    """
+
+    dst = pf.source_path(ext)
+    written = 0
+    with dst.open("wb") as out:
+        while True:
+            chunk = await file.read(CHUNK)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > MAX_UPLOAD_BYTES:
+                raise _too_large(written)
+            out.write(chunk)
+    if written == 0:
+        raise AudioUnsupported("上传文件为空")
+    return written
+
+
+def _discard_partial(pf: files_mod.ProjectFiles, ext: str) -> None:
+    """上传中途失败时删掉半截 source.<ext>。
+
+      * 建工程路径连目录一起回滚（destroy），不留孤儿目录；
+      * 导入音频路径只能删文件 —— 工程与目录必须保留（它是用户刚建好的空工程）。
+    """
+
+    with contextlib.suppress(OSError):
+        pf.source_path(ext).unlink(missing_ok=True)
 
 
 def _proj(pid: str) -> repo_projects.ProjectRow:
@@ -132,6 +179,83 @@ async def create_project(
     tid = await st.orchestrator.enqueue(pid)
     log.info("上传建工程 project=%s name=%s ext=%s size=%d task=%s", pid, disp, ext, written, tid)
     return ok({"project": _project_view(row), "task_id": tid})
+
+
+# ---------------- 空工程 / 导入音频（S8a T-171/T-172）----------------
+
+@router.post("/api/projects/empty")
+async def create_empty_project(
+    request: Request, body: EmptyProjectBody | None = None
+) -> dict[str, Any]:
+    """建一个还没有音频的空工程（《06》R8-1）。
+
+    与上传建工程的三个刻意差异：
+      * **不入队** —— 没有音频可转写，入队只会立刻失败；
+      * status="empty" —— 与 created（已入队待调度）区分，进度条不会误亮；
+      * source_path 是占位串 —— 导入音频时才写成真实的 source.<ext>。
+    """
+
+    st = vs(request)
+    name = (body.name if body else "").strip()[:120] or "未命名录音"
+
+    pid = new_id()
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    pf.ensure()
+    repo_projects.create_project(
+        pid=pid,
+        name=name,
+        source_path=f"{pid}/pending",
+        source_kind="empty",
+        source_ext="",
+        size_bytes=0,
+    )
+    repo_projects.set_status(pid, "empty")
+    log.info("建空工程 project=%s name=%s", pid, name)
+    # 必须重读：create_project 返回的行还是 status="created"，照它回话就等于
+    # 告诉前端「已经入队了」，空工程于是亮起进度条（本次回归抓到的）。
+    return ok({"project": _project_view(_proj(pid)), "task_id": None})
+
+
+@router.post("/api/projects/{pid}/import-audio")
+async def import_audio(
+    request: Request, pid: str, file: UploadFile = File(...)
+) -> dict[str, Any]:
+    """给空工程补上音频 → 立刻进 8 阶段流水线（《06》R8-2/R8-4）。
+
+    只允许空工程调用：已处理过的工程再塞音频会让逐字稿与音频时间轴错位，
+    这种「静默的数据错乱」比报错更坏，所以直接拒绝。
+    """
+
+    st = vs(request)
+    proj = _proj(pid)
+    if proj.source_kind != "empty":
+        raise InvalidRequest("只有空工程可以导入音频（已有录音的工程请另建一个）")
+
+    ext = (Path(file.filename or "").suffix or "").lstrip(".").lower()
+    if not ffmpeg.is_supported_ext(ext):
+        raise AudioUnsupported(f"不支持的媒体格式：.{ext or file.filename or '未知'}")
+
+    pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
+    pf.ensure()
+    try:
+        written = await _write_upload(pf, file, ext)
+    except VoiceScribeError:
+        # 空工程要留着（用户刚建的），但半截音频必须删掉 ——
+        # 否则工程会带着一个假 source 停在 empty 态，下次导入行为不可预测。
+        _discard_partial(pf, ext)
+        raise
+
+    repo_projects.update_project(
+        pid,
+        source_path=f"{pid}/source.{ext}",
+        source_kind="video" if ext in ffmpeg.VIDEO_EXTS else "audio",
+        source_ext=ext,
+        size_bytes=written,
+    )
+    repo_projects.set_status(pid, "created", error=None)
+    tid = await st.orchestrator.enqueue(pid)
+    log.info("空工程导入音频 project=%s ext=%s size=%d task=%s", pid, ext, written, tid)
+    return ok({"project": _project_view(_proj(pid)), "task_id": tid})
 
 
 # ---------------- 列表 / 详情 / 删除 ----------------

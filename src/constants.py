@@ -15,6 +15,12 @@ CHANNELS: Final[int] = 1
 MAX_AUDIO_MS: Final[int] = 5 * 3600_000         # 云端上限 5 小时
 MAX_UPLOAD_BYTES: Final[int] = 512 * 1024**2    # 云端上限 512MB
 ASR_PRICE_YUAN_PER_HOUR: Final[float] = 0.8     # 《00》§V7 实测计费
+# 自动建档 / 确认认名时，每组最多取多少段「时长×质量」最高的片段入库：
+# 样本只用于审计与全量重算（不参与实时比对），取若干段已足够稳定，
+# 同时避免声纹库随工程数线性膨胀。API 与流水线共用这一个值。
+AUTO_ENROLL_MAX_SAMPLES: Final[int] = 12
+# S8b 实时流式识别单价（火山 sauc 计费口径，写进录制页文案）
+REALTIME_PRICE_YUAN_PER_HOUR: Final[float] = 1.0
 CLOUD_SPEED_RATIO: Final[float] = 5.0           # 云端耗时 ≈ 音频时长/5
 #                                                 实测：28min→257s(1/6.55)、75.7min→924s(1/4.91)。
 #                                                 长音频更慢，取 5.0 宁可高估时长（进度条走得慢、不提前封顶）。
@@ -46,6 +52,7 @@ class TaskKind(StrEnum):
     PIPELINE = "pipeline"   # 完整流水线 ①–⑧
     RECHECK = "recheck"     # 分离复核（纯本地，零费用，不改工程终态）
     NOTES = "notes"         # 纪要生成（调大模型，S3）
+    PROFILE = "profile"     # 人物画像（S7-new：本地统计 + 大模型归纳）
 
 
 # 非流水线作业的阶段号。**不能扩 Stage 枚举**：STAGE_PROGRESS / STAGE_LABELS 与
@@ -53,6 +60,7 @@ class TaskKind(StrEnum):
 # 这两个号只用于进度事件的区间与中文标签（STAGE_PROGRESS.get 会回退到全区间）。
 STAGE_NOTES: Final[int] = 101
 STAGE_RECHECK: Final[int] = 102
+STAGE_PROFILE: Final[int] = 103
 
 
 # 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
@@ -78,6 +86,7 @@ STAGE_LABELS: Final[dict[int, str]] = {
     Stage.CLEANUP: "清理云端副本",
     STAGE_NOTES: "生成纪要",
     STAGE_RECHECK: "分离复核",
+    STAGE_PROFILE: "生成画像",
 }
 
 # 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果
@@ -97,6 +106,7 @@ class MatchState(StrEnum):
 
 class ProjectStatus(StrEnum):
     CREATED = "created"
+    EMPTY = "empty"            # S8a：建了但还没有音频的工程（不入队、不显示进度条）
     PROCESSING = "processing"
     COMPLETED_NAMED = "completed_named"
     COMPLETED_NEED_REVIEW = "completed_need_review"
@@ -142,6 +152,8 @@ class ErrorCode(StrEnum):
     PROVIDER_NOT_FOUND = "PROVIDER_NOT_FOUND"
     CONSENT_REQUIRED = "CONSENT_REQUIRED"
     CRYPTO_UNAVAILABLE = "CRYPTO_UNAVAILABLE"
+    PROFILE_FAILED = "PROFILE_FAILED"
+    REALTIME_FAILED = "REALTIME_FAILED"
     INTERNAL = "INTERNAL"
 
 

@@ -176,6 +176,12 @@ class NoteBody(BaseModel):
     template: str = Field(default="minutes", pattern="^(minutes|summary)$")
 
 
+class EmptyProjectBody(BaseModel):
+    """POST /api/projects/empty（S8a R8-1）：只要一个名字，不传则用「未命名录音」。"""
+
+    name: str = ""
+
+
 class NotePatchBody(BaseModel):
     """编辑纪要：只收结构化 content，markdown 由后端统一渲染（避免两份真相）。"""
 

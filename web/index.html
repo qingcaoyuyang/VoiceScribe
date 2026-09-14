@@ -22,11 +22,16 @@
     <div class="page-head">
       <div>
         <h1>工程</h1>
-        <p class="sub">一段录音 = 一个工程。上传后自动排队处理，全程可在详情页看进度。</p>
+        <p class="sub">一段录音 = 一个工程。上传后自动排队处理，全程可在详情页看进度。
+          费用：文件转写 0.8 元/小时；声纹与复核本地免费。</p>
       </div>
       <span class="spacer"></span>
       <button class="btn ghost" id="btn-import">导入 .vsproj</button>
       <input type="file" id="import-file" accept=".vsproj,.zip" class="hidden" />
+      <!-- S8b 实时录制（docs/06 T-177~T-181）还没实现：按钮先禁用，别把人送到 404 -->
+      <button class="btn ghost" id="btn-record" disabled
+              title="麦克风实时转写还在开发中；先用「新建工程」上传录音">🎙️ 录制（即将支持）</button>
+      <button class="btn ghost" id="btn-empty" title="先建一个空工程，之后再导入录音（此步不花钱）">＋ 空工程</button>
       <button class="btn primary" id="btn-upload">＋ 新建工程</button>
       <input type="file" id="upload-file" class="hidden"
              accept=".mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.amr,.mp4,.mov,.mkv,.avi,.webm,.flv,.wmv" multiple />
@@ -37,6 +42,7 @@
       <div><strong>把录音/录像拖进来</strong>，或点右上角「新建工程」选择文件</div>
       <div class="small" style="margin-top:6px;">
         支持 mp3 / wav / m4a / flac / mp4 / mov 等；视频会自动分离音轨。单文件 ≤512MB、≤5 小时。
+        还没录？先建一个「空工程」，回头再把音频导进去（此步不花钱）。
       </div>
     </div>
 

@@ -290,17 +290,18 @@ function renderEmpty() {
     text: "📂 导入已有录音",
     onclick: () => fileInput.click(),
   });
+  // S8b 实时录制还没实现：按钮禁用 + 说清原因，别把人送到不存在的 record.html
   const btnRecord = el("button", {
     class: "btn ghost", style: { fontSize: "15px", padding: "10px 22px" },
-    text: "🎙️ 开始录制",
-    onclick: () => { location.href = "/record.html"; },
+    text: "🎙️ 开始录制（即将支持）", disabled: true,
+    title: "麦克风实时转写还在开发中；先用「导入已有录音」",
   });
   panel.replaceChildren(
     el("div", { class: "empty", style: { padding: "26px 10px" } }, [
       el("div", { class: "big", text: "🗂️" }),
       el("div", { text: "这是个空工程「" + p.name + "」，还没有音频" }),
       el("div", { class: "small muted", style: { margin: "6px 0 14px" },
-        text: "导入录音后会立刻进 8 阶段处理（云端转写 0.8 元/小时）；或直接用麦克风实时录制（1.0 元/小时）。" }),
+        text: "导入录音后会立刻进 8 阶段处理（云端转写 0.8 元/小时）。麦克风实时录制还在开发中。" }),
       el("div", { class: "row", style: { gap: "10px" } }, [btnImport, btnRecord]),
       fileInput,
     ]),

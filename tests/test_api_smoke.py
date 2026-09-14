@@ -1430,7 +1430,7 @@ def test_status_help_lists_all_states(client: TestClient) -> None:
     keys = {it["key"] for it in items}
     assert keys == {
         "created", "processing", "completed_named", "completed_need_review",
-        "finalized", "failed", "archived",
+        "finalized", "failed", "archived", "empty",
     }
     for it in items:
         assert it["label"] and it["condition"]

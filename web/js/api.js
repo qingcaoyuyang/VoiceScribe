@@ -78,6 +78,9 @@ export const VS = {
   },
   createProject: (form) => api.postForm("/api/projects", form),
   getProject: (pid) => api.get(`/api/projects/${pid}`),
+  /** S8a：先建空壳（¥0，不入队），之后 importAudio 补音频才开始处理。 */
+  createEmptyProject: (body = {}) => api.post("/api/projects/empty", body),
+  importAudio: (pid, form) => api.postForm(`/api/projects/${pid}/import-audio`, form),
   /** PATCH 白名单：name / hotwords / scene（后端校验，见 routes_projects）。 */
   patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
@@ -303,6 +306,7 @@ export function fmtDate(sec) {
 
 export const STATUS_LABEL = {
   created: "已创建",
+  empty: "空工程",
   processing: "处理中",
   completed_named: "已完成",
   completed_need_review: "待确认",
@@ -327,6 +331,10 @@ export const STAGE_LABELS = {
   6: "提取声纹",
   7: "声纹认名",
   8: "清理云端副本",
+  // 非流水线作业的阶段号（与 src/constants.py STAGE_NOTES/RECHECK/PROFILE 同口径）
+  101: "生成纪要",
+  102: "分离复核",
+  103: "生成画像",
 };
 
 export function el(tag, attrs = {}, children = []) {

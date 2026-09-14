@@ -168,6 +168,8 @@ async def shrink_disk(request: Request, apply: bool = False) -> dict[str, Any]:
 STATUS_HELP: list[dict[str, str]] = [
     {"key": "created", "label": "已创建",
      "condition": "刚上传建好工程，还没开始处理（等待后台队列调度）。"},
+    {"key": "empty", "label": "空工程",
+     "condition": "刚建的空壳，还没有音频。进工程页「导入音频」或「开始录制」后才会开始处理（此前不花一分钱）。"},
     {"key": "processing", "label": "处理中",
      "condition": "流水线正在跑：解析音频 → 云端转写 → 切片 → 声纹提取 → 认名。"},
     {"key": "completed_named", "label": "已完成",
