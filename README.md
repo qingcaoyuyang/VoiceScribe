@@ -2,7 +2,7 @@
 
 > 上传录音/视频 → 云端转写逐字稿（火山豆包录音文件识别 2.0）→ 本地声纹分离与认名
 > （sherpa-onnx + CAM++，Mac CPU 本地推理）→ 浏览器里逐字稿与音频双向跟随播放。
-> 单进程、单端口（8787）、SQLite 存储，`./start.sh` 起、`./stop.sh` 停，不留任何后台服务。
+> 单进程、单端口（8787）、SQLite 存储，`./preview.sh` 一键起并开预览、`./stop.sh` 停，不留任何后台服务。
 
 ## 快速开始
 
@@ -16,9 +16,9 @@ cp .env.example .env
 # 2. 环境自检（ffmpeg / 模型 / 凭据 / 依赖，缺哪项报哪项）
 uv run python -m src.cli selftest
 
-# 3. 启动（后台运行，写 PID 文件，健康探测通过后打印地址）
-./start.sh
-#    浏览器打开 → http://127.0.0.1:8787
+# 3. 启动（后台运行，写 PID 文件，健康探测通过后自动打开浏览器）
+./preview.sh
+#    或改用 ./start.sh，只起服务不开浏览器
 
 # 4. 停止 / 查看状态
 ./stop.sh
@@ -61,8 +61,11 @@ Python 3.12 与全部依赖由 `uv sync` 自动管理；声纹模型（CAM++ ONN
 
 ## 常用命令
 
+> 完整清单（含排障、备份恢复、命令行干活）见 **[COMMANDS.md](COMMANDS.md)**。
+
 ```bash
-./start.sh                          # 启动（幂等：已在跑则提示）
+./preview.sh                        # 起服务 + 打开浏览器（幂等，推荐）
+./start.sh                          # 只起服务，不开浏览器（幂等：已在跑则提示）
 ./stop.sh                           # 停止（优雅退出+端口兜底清理）
 ./status.sh                         # 状态：PID/端口/健康/队列/最近日志
 
@@ -110,7 +113,8 @@ VoiceScribe/
 ├── scripts/        # p4_perf.py 性能对标 / recalibrate.py 阈值复校 / check_no_secrets.py
 ├── docs/           # 00 凭据验证 / 01 架构设计 / 02 全局计划 / 03 MVP 详细计划
 ├── data/           # 运行数据（gitignore）：DB / 工程 / 声纹库 / 模型
-├── start.sh stop.sh status.sh
+├── COMMANDS.md     # 命令速查（起服务 / 停服 / 排障 / 备份恢复，照抄即可）
+├── preview.sh start.sh stop.sh status.sh
 ├── Dockerfile docker-compose.yml .dockerignore
 └── .env            # 凭据（gitignore；模板见 .env.example）
 ```

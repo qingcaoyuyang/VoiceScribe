@@ -1,0 +1,126 @@
+# 命令速查 · VoiceScribe
+
+> 一条命令看效果：`./preview.sh`（起服务 + 打开浏览器）。
+> 只占 8787 一个端口，不装任何常驻服务；一条命令停：`./stop.sh`。
+
+## 最常用
+
+| 我想…… | 命令 |
+|---|---|
+| **看效果（推荐）** | `./preview.sh` |
+| 起服务但不自动开浏览器 | `./start.sh` |
+| 停服务 | `./stop.sh` |
+| 看现在什么状态 | `./status.sh` |
+| 改完代码重启 | `./stop.sh && ./preview.sh` |
+
+`preview.sh` 与 `start.sh` 起出来的服务完全一样，唯一区别是**怎么起**：
+
+- `./start.sh` —— 在你自己的终端窗口里起，适合手动操作。
+- `./preview.sh` —— 把服务放进**独立会话**再起，父进程退出不受影响。从启动器、IDE、
+  自动化脚本里拉起时必须用它，否则父会话一结束服务就被一起收掉，表现就是**链接打不开**。
+
+两个都是**幂等**的：已经在跑就只打印地址，不会起出第二个进程。
+
+## 服务管理
+
+| 命令 | 作用 |
+|---|---|
+| `./preview.sh` | 确保服务在跑，并打开浏览器 |
+| `./start.sh` | 后台起服务（自检 → 查端口 → 写 PID → 健康探测） |
+| `./stop.sh` | 优雅停服（先 TERM 等 8s，再 KILL；最后核对端口已释放） |
+| `./status.sh` | PID / 监听 / 健康 / 队列 / 数据体积 / 最近日志 |
+| `tail -f logs/voicescribe.log` | 实时跟服务日志（Ctrl+C 退出，不影响服务） |
+| `tail -f logs/boot.out` | 跟启动阶段输出 |
+| `VS_NO_OPEN=1 ./preview.sh` | 只打印地址、不开浏览器 |
+
+访问地址：
+
+| 页面 | 地址 |
+|---|---|
+| 首页（上传 / 工程列表） | http://127.0.0.1:8787 |
+| 实时录制 | http://127.0.0.1:8787/record.html |
+| 声纹库 | http://127.0.0.1:8787/speakers.html |
+| 设置（费用 / 清理 / 开关） | http://127.0.0.1:8787/settings.html |
+
+## 开发常用
+
+| 命令 | 作用 |
+|---|---|
+| `uv run pytest tests -q` | 全量测试（286 条，离线，约 45s） |
+| `uv run pytest tests/test_realtime.py -q` | 只跑某个文件 |
+| `uv run ruff check src tests scripts` | 静态检查 |
+| `uv run mypy src` | 类型检查（strict） |
+| `uv run python scripts/check_no_secrets.py` | 凭据泄漏扫描（提交前必过） |
+| `for f in web/js/*.js; do node --check "$f"; done` | 前端语法检查 |
+| `uv run python -m src.cli selftest` | 环境自检（ffmpeg / 模型 / 凭据 / 依赖） |
+
+提交前门禁五件套 = 上面 4 条 + 前端语法检查。
+
+## 命令行干活（不开网页）
+
+| 命令 | 作用 |
+|---|---|
+| `uv run python -m src.cli run <音频路径>` | 直接跑一个文件，等效网页上传（**付费**） |
+| `uv run python -m src.cli resume <工程ID>` | 断点续跑 |
+| `uv run python -m src.cli replay <工程ID>` | 从归档重跑 ④~⑧ 阶段（**零付费**） |
+| `uv run python -m src.cli costs` | 付费审计：逐笔云端调用与金额 |
+| `uv run python -m src.cli recalibrate <工程ID>` | 用已归档声纹重算认名阈值（零付费） |
+| `uv run python -m src.cli serve` | 前台起服务（Ctrl+C 停，调试用） |
+
+## 数据与运维
+
+| 命令 | 作用 |
+|---|---|
+| `./backup.sh` | 备份数据库 + 主密钥（**不含 .env**） |
+| `./backup.sh --with-projects` | 连工程音频一起备份 |
+| `./restore.sh backups/xxx.tar.gz` | 恢复（先校验再覆盖，覆盖前自动留回滚快照） |
+| `./diagnose.sh` | 生成脱敏诊断包 `logs/diag-*.zip` |
+| `uv run python scripts/shrink_projects.py --dry-run` | 预演：旧工程能省多少磁盘 |
+| `uv run python scripts/shrink_projects.py --apply` | 真删旧版派生音频（只删写死的三类） |
+| `uv run python scripts/verify_no_plaintext_embedding.py` | 校验声纹库无明文向量 |
+
+备份/恢复的边界：`.env`（凭据）永不进备份包；`data/.keyfile`（主密钥）进包，
+缺了它声纹库解不开 —— 请与备份包一起保存。
+
+## 排障
+
+| 症状 | 怎么办 |
+|---|---|
+| **链接打不开** | `./status.sh` 看服务在不在；不在就 `./preview.sh` |
+| `./start.sh` 报端口 8787 被占用 | `./status.sh` 看占用者；`./stop.sh` 会兜底清理；或改 `.env` 的 `VS_PORT` |
+| `./stop.sh` 说未找到 PID 文件 | 正常，它会按端口兜底清理；看 `./status.sh` 确认 |
+| 改完代码没生效 | `./stop.sh && ./preview.sh`（服务不会热重载） |
+| 起不来、想看原因 | `tail -20 logs/boot.out`，或 `./diagnose.sh` 出诊断包 |
+| 设置页改了阈值/并发没反应 | 部分设置需重启：`./stop.sh && ./preview.sh` |
+| `logs/preview.out` | `preview.sh` 启动阶段的输出（start.sh 的屏幕输出记在这里） |
+
+残留进程自查（应该什么都不输出）：
+
+```bash
+lsof -nP -iTCP:8787 -sTCP:LISTEN
+```
+
+## 常用接口
+
+```bash
+curl -s http://127.0.0.1:8787/api/health          # 健康 + 版本 + 队列
+curl -s http://127.0.0.1:8787/api/projects        # 工程列表
+curl -s http://127.0.0.1:8787/api/settings/costs  # 费用明细
+```
+
+## Docker（可选）
+
+```bash
+docker compose up -d      # 启动（只绑 127.0.0.1:8787）
+docker compose logs -f    # 看日志
+docker compose down       # 停止（数据保留在 ./data）
+```
+
+## 冷启动（换机器 / 首次使用）
+
+```bash
+brew install uv ffmpeg          # 依赖
+cp .env.example .env            # 填 4 项凭据：VS_SPEECH_API_KEY / VS_TOS_AK / VS_TOS_SK / VS_TOS_BUCKET
+uv run python -m src.cli selftest   # 自检
+./preview.sh                    # 起服务并打开浏览器
+```

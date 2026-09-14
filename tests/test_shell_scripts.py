@@ -22,22 +22,24 @@ S5 T-153/T-154 追加三个运维脚本（backup / restore / diagnose），同�
 
 from __future__ import annotations
 
+import http.server
 import os
 import re
 import shutil
 import socket
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SERVICE_SCRIPTS = ("start.sh", "stop.sh", "status.sh")
+SERVICE_SCRIPTS = ("start.sh", "preview.sh", "stop.sh", "status.sh")
 OPS_SCRIPTS = ("backup.sh", "restore.sh", "diagnose.sh")
 SCRIPTS = SERVICE_SCRIPTS + OPS_SCRIPTS
 # 声明并真实使用 PORT 的脚本（diagnose.sh 用它抓 /api/health 健康快照）
-PORT_SCRIPTS = ("start.sh", "stop.sh", "status.sh", "diagnose.sh")
+PORT_SCRIPTS = ("start.sh", "preview.sh", "stop.sh", "status.sh", "diagnose.sh")
 DEFAULT_PORT = 8787
 SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 
@@ -103,7 +105,7 @@ def _run_script(target: Path, tmp_path: Path) -> subprocess.CompletedProcess[str
 
 
 def test_scripts_present_and_executable() -> None:
-    """六个脚本齐备、可执行、有 shebang —— 用户要求「快速关闭和重启」。"""
+    """七个脚本齐备、可执行、有 shebang —— 用户要求「快速关闭和重启」。"""
 
     for name in SCRIPTS:
         p = REPO_ROOT / name
@@ -115,7 +117,7 @@ def test_scripts_present_and_executable() -> None:
 
 @needs_bash
 def test_scripts_parse_under_local_bash() -> None:
-    """bash -n 语法检查：六个脚本都必须能被本机 bash 解析（含 bash 3.2）。"""
+    """bash -n 语法检查：七个脚本都必须能被本机 bash 解析（含 bash 3.2）。"""
 
     for name in SCRIPTS:
         r = subprocess.run([_bash(), "-n", str(REPO_ROOT / name)],
@@ -393,3 +395,88 @@ def test_diagnose_sh_delegates_to_redacting_python_pack() -> None:
     assert "src.cli" in body and "diag" in body, "diagnose.sh 必须调用 src.cli diag"
     assert "--health" in body and "/api/health" in body, "应尽力采集运行中服务的健康快照"
     assert "curl -fsS" in body, "健康快照要能失败而不中断（起不来时也要能出包）"
+
+
+# ---------------- preview.sh（一键预览）与 COMMANDS.md ----------------
+
+
+class _AnyOkHandler(http.server.BaseHTTPRequestHandler):
+    """任何 GET 都回 200 —— 冒充 /api/health，用于验证 preview.sh 的「已在跑」分支。"""
+
+    def do_GET(self) -> None:
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        """测试里不需要 request log，免得污染 pytest 输出。"""
+
+
+@needs_bash
+def test_preview_sh_is_idempotent_when_service_already_up(tmp_path: Path) -> None:
+    """服务已在跑时 preview.sh 只开预览，绝不重复起第二个进程。
+
+    真起的后果不是「多一个进程」这么轻：两个 uvicorn 抢同一个 SQLite 与同一份工程目录，
+    一个报端口占用、用户看到的是「点了没反应」或数据错乱。
+    """
+
+    port = _free_port()
+    srv = http.server.HTTPServer(("127.0.0.1", port), _AnyOkHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        src = (REPO_ROOT / "preview.sh").read_text(encoding="utf-8")
+        patched = src.replace(f'PORT="{DEFAULT_PORT}"', f'PORT="{port}"')
+        assert patched != src, "preview.sh 的 PORT 常量写法变了，请同步本用例"
+        target = tmp_path / "preview.sh"
+        target.write_text(patched, encoding="utf-8")
+        target.chmod(0o755)
+
+        env = os.environ.copy()
+        env["VS_NO_OPEN"] = "1"  # 测试绝不能真弹出浏览器窗口
+        r = subprocess.run([_bash(), str(target)], cwd=tmp_path, capture_output=True,
+                           text=True, env=env, timeout=60, errors="replace")
+        combined = r.stdout + r.stderr
+        assert r.returncode == 0, f"preview.sh 退出码 {r.returncode}：{combined.strip()}"
+        assert "已在运行" in r.stdout, f"应识别出服务已在跑：{r.stdout.strip()}"
+        assert f"http://127.0.0.1:{port}" in r.stdout, f"应打印预览地址：{r.stdout.strip()}"
+        assert not (tmp_path / "voicescribe.pid").exists(), "已在跑时又拉起了第二个服务"
+        assert not (tmp_path / "logs").exists(), "已在跑时不该走启动分支（连 logs 都不该建）"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_preview_sh_starts_detached_session() -> None:
+    """preview.sh 必须让服务脱离当前会话启动（start_new_session），否则父进程一退就没了。
+
+    这正是用户报的那个问题：脚本里给的链接打不开，因为服务已经随父会话被收走了。
+    """
+
+    body = (REPO_ROOT / "preview.sh").read_text(encoding="utf-8")
+    assert "start_new_session=True" in body, "必须用独立会话启动，否则父进程退出即停服"
+    assert "subprocess.DEVNULL" in body, "stdin 要断开，避免继承随时被关掉的描述符"
+    assert "VS_NO_OPEN" in body, "缺少 VS_NO_OPEN 开关（自动化会误弹浏览器）"
+    # 幂等分支：先探活再决定起不起
+    assert "/api/health" in body, "应先探活判断是否已在运行"
+
+
+def test_commands_md_lists_only_real_scripts() -> None:
+    """COMMANDS.md 是给用户照抄的，里面提到的每个 ./xxx.sh 都得真实存在且可执行。
+
+    文档漂移的代价直接落在用户体验上：照着抄一条不存在的命令，比没有文档更糟。
+    """
+
+    doc = (REPO_ROOT / "COMMANDS.md").read_text(encoding="utf-8")
+    mentioned = set(re.findall(r"\./([A-Za-z0-9_.-]+\.sh)", doc))
+    assert mentioned, "COMMANDS.md 里一个脚本都没提到？"
+    for name in sorted(mentioned):
+        p = REPO_ROOT / name
+        assert p.is_file(), f"COMMANDS.md 提到 {name}，但文件不存在"
+        assert os.access(p, os.X_OK), f"COMMANDS.md 提到 {name}，但它没有可执行权限"
+    # 用户要的四条核心链路必须在文档里（删掉任何一条都算文档退化）
+    for required in ("preview.sh", "start.sh", "stop.sh", "status.sh"):
+        assert required in mentioned, f"COMMANDS.md 漏了 {required}"
+    assert str(DEFAULT_PORT) in doc, f"COMMANDS.md 未写明端口 {DEFAULT_PORT}"
