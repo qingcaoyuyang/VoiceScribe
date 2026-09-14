@@ -56,21 +56,30 @@ fi
 
 mkdir -p "$LOG_DIR"
 
-# 后台启动：nohup + setsid 语义（父 shell 退出不受影响）
-nohup uv run python -m src.main >>"$BOOT_LOG" 2>&1 &
-echo $! >"$PID_FILE"
+# 后台启动：nohup 挡 SIGHUP，三个标准 fd 显式重定向，让进程脱离终端自己活着。
+# 注意：macOS 没有 setsid（别照抄 Linux 的写法），</dev/null 就够 —— 否则从启动器/
+# 非交互环境拉起时，进程会继承一个随时被关掉的 stdin，表现成「起来了但连不上」。
+nohup uv run python -m src.main </dev/null >>"$BOOT_LOG" 2>&1 &
+pid=$!
+echo "$pid" >"$PID_FILE"
 
 # 健康探测（最多等 20s）
 ok=0
 for _ in $(seq 1 40); do
   if curl -sf -m 1 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then ok=1; break; fi
-  if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then break; fi
+  if ! kill -0 "$pid" 2>/dev/null; then break; fi
   sleep 0.5
 done
 
 if [[ "$ok" != "1" ]]; then
   echo "✗ 服务未就绪，最后 20 行启动日志：" >&2
   tail -20 "$BOOT_LOG" >&2 || true
+  # 没就绪也要收干净：进程可能还活着（卡在启动、端口占着却不响应等），
+  # 只删 PID 文件会在机器上留一个 ./stop.sh 也找不到的孤儿进程 —— 正是 N6 禁止的残留。
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  sleep 1
+  kill -KILL "$pid" 2>/dev/null || true
   rm -f "$PID_FILE"
   exit 1
 fi

@@ -25,7 +25,7 @@ import gzip
 import json
 import struct
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Final
@@ -588,12 +588,21 @@ class RealtimeAsrSession:
 
 
 def _logid_of(conn: Any) -> str:
-    """取握手响应头 X-Tt-Logid（排障要它）。拿不到就算了，不影响功能。"""
+    """取握手响应头 X-Tt-Logid（排障要它）。拿不到就算了，不影响功能。
 
-    for attr in ("response_headers",):
-        headers = getattr(conn, attr, None)
-        if isinstance(headers, dict):
-            for key, val in headers.items():
-                if str(key).lower() == "x-tt-logid":
-                    return str(val)
+    两个来源都要看：真 websockets 连接放在 response.headers（Headers 是 Mapping，
+    不是 dict），而单测的假连接用 response_headers。只认后者的话线上永远取不到 logid,
+    而真出问题时找火山排查恰恰要这个 id。
+    """
+
+    candidates = [getattr(conn, "response_headers", None)]
+    response = getattr(conn, "response", None)
+    if response is not None:
+        candidates.append(getattr(response, "headers", None))
+    for headers in candidates:
+        if not isinstance(headers, Mapping):
+            continue
+        for key, val in headers.items():
+            if str(key).lower() == "x-tt-logid":
+                return str(val)
     return ""
