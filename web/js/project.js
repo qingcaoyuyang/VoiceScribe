@@ -108,6 +108,7 @@ async function loadAll({ keepScroll = false } = {}) {
   S.library = (lib.items || []).map((s) => ({ id: s.id, name: s.name, color: s.color, archived: s.archived }));
   S.costs = costs;
   renderHeader();
+  renderEmpty();
   renderFilters();
   renderRows();
   renderSpeakerPanel();
@@ -259,16 +260,76 @@ function wireShortcuts() {
 
 // ---------------- 头部 ----------------
 
+// ---------------- 空工程（S8a T-174）----------------
+
+/** 空工程：隐藏播放器/逐字稿，只显示「导入音频 / 开始录制」两个大按钮。 */
+function renderEmpty() {
+  const p = S.project;
+  const isEmpty = p && p.source_kind === "empty";
+  const panel = byId("empty-panel");
+  const detail = document.querySelector(".detail");
+  if (!isEmpty) {
+    panel.classList.add("hidden");
+    if (detail) detail.classList.remove("hidden");
+    return;
+  }
+  if (detail) detail.classList.add("hidden");
+  panel.classList.remove("hidden");
+
+  const fileInput = el("input", {
+    type: "file", class: "hidden",
+    accept: ".mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.amr,.mp4,.mov,.mkv,.avi,.webm,.flv,.wmv",
+  });
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files && fileInput.files[0]) importIntoEmpty(fileInput.files[0]);
+    fileInput.value = "";
+  });
+
+  const btnImport = el("button", {
+    class: "btn primary", style: { fontSize: "15px", padding: "10px 22px" },
+    text: "📂 导入已有录音",
+    onclick: () => fileInput.click(),
+  });
+  const btnRecord = el("button", {
+    class: "btn ghost", style: { fontSize: "15px", padding: "10px 22px" },
+    text: "🎙️ 开始录制",
+    onclick: () => { location.href = "/record.html"; },
+  });
+  panel.replaceChildren(
+    el("div", { class: "empty", style: { padding: "26px 10px" } }, [
+      el("div", { class: "big", text: "🗂️" }),
+      el("div", { text: "这是个空工程「" + p.name + "」，还没有音频" }),
+      el("div", { class: "small muted", style: { margin: "6px 0 14px" },
+        text: "导入录音后会立刻进 8 阶段处理（云端转写 0.8 元/小时）；或直接用麦克风实时录制（1.0 元/小时）。" }),
+      el("div", { class: "row", style: { gap: "10px" } }, [btnImport, btnRecord]),
+      fileInput,
+    ]),
+  );
+}
+
+/** 把选中的音频导入空工程 → 后端转 created 并入队 → 这里刷新出进度面板。 */
+async function importIntoEmpty(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  toast("正在上传 " + file.name + "…", "info", 2000);
+  try {
+    await VS.importAudio(PID, fd);
+    toast("已导入，开始处理", "ok");
+    await reload();
+  } catch (err) { toastError(err); }
+}
+
 function renderHeader() {
   const p = S.project;
   document.title = "VoiceScribe · " + p.name;
   byId("p-name").textContent = p.name;
   const st = S.transcript ? S.transcript.stats : p.stats;
-  byId("p-sub").textContent =
-    fmtDur(p.duration_ms) + " · " + fmtSize(p.size_bytes) + " · " +
-    (p.source_kind === "video" ? "视频（已抽音轨）" : "音频") + " · " +
-    (st ? st.speaker_count + " 个说话人 · " + st.utterance_count + " 句" : "") +
-    " · 创建于 " + fmtDate(p.created_at);
+  byId("p-sub").textContent = p.source_kind === "empty"
+    ? "空工程 · 还没导入音频 · 创建于 " + fmtDate(p.created_at)
+    : fmtDur(p.duration_ms) + " · " + fmtSize(p.size_bytes) + " · " +
+      (p.source_kind === "video" ? "视频（已抽音轨）" : "音频") + " · " +
+      (st ? st.speaker_count + " 个说话人 · " + st.utterance_count + " 句" : "") +
+      " · 创建于 " + fmtDate(p.created_at);
   const pending = S.spkCards ? S.spkCards.pending_count : 0;
   // 优化点1：原生 replaceChildren(null) 会把 null 字符串化成 "null" 文本节点，
   // 所以条件项先组数组再 .filter(Boolean)，杜绝「待确认nullnull」这类幽灵字。
@@ -487,7 +548,6 @@ async function doHint(hid, action) {
   } catch (err) { toastError(err); }
 }
 
-+
 // ---------------- 分离质检（S2：T-111 错分 / T-112 拆 / T-117 并 / T-118 矩阵）----------------
 
 /** Top-1 相对可能性（0~100）；没有候选 → 0。 */
