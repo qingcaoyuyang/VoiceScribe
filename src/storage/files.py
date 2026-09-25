@@ -88,6 +88,16 @@ class ProjectFiles:
     def peaks(self) -> Path:
         return self.dir / "peaks.json"
 
+    def notes_md(self, version: int) -> Path:
+        """纪要 Markdown 资产：notes_v<N>.md。
+
+        S9：纪要从「只存在 DB 的一行 markdown 字段」升级成**落在工程目录里的文件**，
+        用户随时能打开、能拷走，工程包的完整性也不依赖 DB。版本号与 notes.version 一致。
+        目录不存在时调用方先 ensure()（与其它 stage_*/transcript.json 同规矩）。
+        """
+
+        return self.dir / f"notes_v{int(version)}.md"
+
     @property
     def export_path(self) -> Path:
         """导出包落地的**临时**文件：data/tmp/exports/<pid>-<ts>.vsproj。

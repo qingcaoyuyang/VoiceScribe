@@ -56,6 +56,19 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("M-05a", "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'pipeline'"),
     ("M-05b", "ALTER TABLE tasks ADD COLUMN ref_id TEXT"),
     ("M-08", "ALTER TABLE speakers ADD COLUMN enc_version INTEGER NOT NULL DEFAULT 0"),
+    # S9：Provider 收窄成 5 个必填项后，其余参数一律用「够用且安全」的默认值。
+    # 旧的 max_tokens=4096 是思考型模型的陷阱 —— DeepSeek V4 默认开思考，
+    # 思考内容会把 4096 吃光，正式回复变成空串（纪要「生成失败」的真凶）。
+    ("M-09", "ALTER TABLE llm_providers ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'high'"),
+    ("M-10", "UPDATE llm_providers SET max_tokens=32768 WHERE max_tokens<=4096"),
+    # S9：纪要改成「模型直接回 Markdown」+ 版本号 + 每次生成的全部调用 id（审计）。
+    ("M-11", "ALTER TABLE notes ADD COLUMN version INTEGER NOT NULL DEFAULT 1"),
+    ("M-12", "ALTER TABLE notes ADD COLUMN call_ids_json TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "M-13",
+        "UPDATE notes SET version=(SELECT COUNT(*) FROM notes n2 WHERE n2.project_id=notes.project_id "
+        "AND (n2.created_at<notes.created_at OR (n2.created_at=notes.created_at AND n2.rowid<=notes.rowid)))",
+    ),
 )
 
 

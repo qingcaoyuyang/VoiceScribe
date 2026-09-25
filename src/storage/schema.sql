@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS llm_providers (
   api_key_enc   BLOB,                         -- AES-GCM 密文（H11），Ollama 可空
   temperature   REAL NOT NULL DEFAULT 0.3,
   timeout_sec   INTEGER NOT NULL DEFAULT 120,
-  max_tokens    INTEGER NOT NULL DEFAULT 4096,
+  max_tokens    INTEGER NOT NULL DEFAULT 32768,   -- 思考型模型会先花思考 token，给足预算
+  reasoning_effort TEXT NOT NULL DEFAULT 'high', -- low | high | max | none（S9 默认「高」）
   extra_headers TEXT DEFAULT '{}',
   price_in      REAL NOT NULL DEFAULT 0,      -- 元/百万 token
   price_out     REAL NOT NULL DEFAULT 0,
@@ -215,6 +216,8 @@ CREATE TABLE IF NOT EXISTS notes (
   content_json TEXT NOT NULL,
   markdown     TEXT,
   llm_call_id  TEXT,
+  version      INTEGER NOT NULL DEFAULT 1,        -- 同一工程第几版（S9）
+  call_ids_json TEXT NOT NULL DEFAULT '[]',       -- 本次生成的全部调用 id（审计日志）
   status       TEXT NOT NULL DEFAULT 'ok',
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL

@@ -82,6 +82,7 @@ def public_view(p: repo_llm.ProviderRow, settings: Settings) -> dict[str, Any]:
         "temperature": p.temperature,
         "timeout_sec": p.timeout_sec,
         "max_tokens": p.max_tokens,
+        "reasoning_effort": p.reasoning_effort,
         "extra_headers": p.extra_headers,
         "price_in": p.price_in,
         "price_out": p.price_out,

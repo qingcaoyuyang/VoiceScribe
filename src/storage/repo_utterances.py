@@ -276,7 +276,12 @@ def project_stats(project_id: str) -> dict[str, Any]:
 
 
 def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
-    """每个 speaker_raw 的段数/总时长/已认名数 —— 说话人卡片与列表页都用它。"""
+    """每个 speaker_raw 的段数/总时长/已认名与**未认名**句数 —— 说话人卡片与列表页都用它。
+
+    unnamed_n 是 S9 补的：长片段认名后，组内短句（short_follow）会被有意留空
+    speaker_id，于是「组里大多数人已认名、却有一批句子挂着」的组，只看 named_n
+    会显得完全处理完毕 —— 用户发现不了「说话人2」这类漏网的组。
+    """
 
     from src.storage import db
 
@@ -285,6 +290,7 @@ def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
                   COUNT(*) AS n,
                   COALESCE(SUM(end_ms-start_ms),0) AS dur_ms,
                   SUM(CASE WHEN speaker_id IS NOT NULL THEN 1 ELSE 0 END) AS named_n,
+                  SUM(CASE WHEN speaker_id IS NULL THEN 1 ELSE 0 END) AS unnamed_n,
                   MIN(start_ms) AS first_ms, MAX(end_ms) AS last_ms
            FROM utterances WHERE project_id=?
            GROUP BY speaker_raw ORDER BY speaker_raw ASC""",

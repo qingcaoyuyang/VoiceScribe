@@ -7,6 +7,7 @@ H4：只与 center_embedding 比对；H5：阈值只从 Settings 读。
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -19,6 +20,7 @@ from src.api.schemas import (
     ResolveBody,
     SpeakerMergeBody,
     SpeakerPatchBody,
+    UttEnrollBody,
     ok,
     vs,
 )
@@ -40,7 +42,7 @@ from src.pipeline.errors import (
     VoiceScribeError,
 )
 from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
-from src.storage.repo_speakers import blob_to_emb
+from src.storage.repo_speakers import blob_to_emb, emb_to_blob
 from src.util import ffmpeg
 from src.util.ids import new_id
 from src.voice import matcher
@@ -150,6 +152,9 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
             "utterance_count": int(g["n"]),
             "duration_ms": int(g["dur_ms"] or 0),
             "named_count": int(g["named_n"] or 0),
+            # S9：组内还有多少句没认名。长片段认名后，短句（short_follow）会被有意留空
+            # speaker_id —— 只看 named_count 会以为整组处理完了，「说话人2」就是这么被漏掉的。
+            "unnamed_count": int(g["unnamed_n"] or 0),
             "first_ms": int(g["first_ms"] or 0),
             "last_ms": int(g["last_ms"] or 0),
             "enrollable_count": len(enrollable),
@@ -171,6 +176,8 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
         "cards": cards,
         "match_states": counts,
         "pending_count": pending,
+        # 有句子挂着没认名的组数（与 candidate/new 口径分开报，前端两处都要看得见）
+        "unlabeled_group_count": sum(1 for c in cards if c["unnamed_count"] > 0),
     })
 
 
@@ -340,6 +347,112 @@ def _do_unassign(
     _refresh_status(pid)
     log.info("撤销认名 project=%s raw=%d revoked=%d", pid, raw, revoked)
     return {"action": "unassign", "speaker_raw": raw, "revoked_samples": revoked}
+
+
+def _slice_embed(st: Any, path: Any, start_ms: int, end_ms: int) -> Any:
+    """同步：整段解码 → 按 ms 切片 → 声纹向量。走线程池调用，别堵事件循环。"""
+
+    pcm = ffmpeg.decode_pcm16(path)
+    return st.extractor.embed_slice(pcm, int(start_ms), int(end_ms))
+
+
+@router.post("/api/projects/{pid}/utterances/{uid}/enroll")
+async def enroll_utterance(
+    request: Request, pid: str, uid: str, body: UttEnrollBody
+) -> dict[str, Any]:
+    """用**单句**建声纹（S9）：新建人员 / 补进既有人员。见 UttEnrollBody 的说明。
+
+    这一句的向量是**就地从音频重新算的**，不依赖它是否进过 ⑤ 声纹阶段（短句通常没算过）；
+    算完顺手写回 embedding/seg_dur_ms/quality，这一句从此既是结论也是可复用样本。
+    """
+
+    st = vs(request)
+    proj = _require_project(pid)
+    if not body.consent:
+        raise ConsentRequired(
+            "建档或补充样本会把这段声音存入本地声纹库，请先勾选「已获得说话人同意」"
+        )
+    u = repo_utterances.get(uid)
+    if u is None or u.project_id != pid:
+        raise InvalidRequest(f"逐字稿条目不存在：{uid}")
+
+    dur_ms = int(u.seg_dur_ms or (u.end_ms - u.start_ms))
+    min_ms = int(float(st.settings.min_seg_sec) * 1000)
+    if dur_ms < min_ms:
+        raise NoEnrollableSegment(
+            f"这一句只有 {dur_ms / 1000:.1f}s，短于建库下限 {st.settings.min_seg_sec:.1f}s；"
+            " 请挑这一组里更长的一句话来建档"
+        )
+
+    from src.storage import files as files_mod
+
+    path = files_mod.ProjectFiles(st.settings.projects_dir, pid).play_audio()
+    if path is None or not path.exists():
+        raise InvalidRequest("这个工程找不到可用的音频文件，取不到声纹（可能已被清理）")
+
+    loop = asyncio.get_running_loop()
+    try:
+        vec = await loop.run_in_executor(None, _slice_embed, st, path, u.start_ms, u.end_ms)
+    except ValueError as exc:      # embed_slice 对 <100ms 的兜底
+        raise NoEnrollableSegment(f"这一句太短，取不到声纹：{exc}") from None
+
+    # 粗略质量分：与阶段口径一致，3s 以上记满分（只用于样本排序，不参与阈值判定）
+    quality = float(min(1.0, max(0.0, dur_ms / 3000.0)))
+    scene = str(proj.scene or "")
+
+    if body.action == "new":
+        name = (body.name or "").strip()
+        if not name:
+            raise InvalidRequest("新建人员必须提供 name")
+        if repo_speakers.get_speaker_by_name(name) is not None:
+            raise DuplicateSpeakerName(name)
+        sid = new_id()
+        repo_speakers.create_speaker(
+            sid=sid, name=name, center=vec,
+            color=body.color or palette_color(int(u.speaker_raw) - 1),
+            model_version=st.settings.model_version, note=body.note or "",
+            first_seen_project=pid, last_seen_project=pid,
+        )
+        source = SampleSource.USER_CREATED.value
+        audit_action = "speaker_create"
+    else:
+        if not body.speaker_id:
+            raise InvalidRequest("confirm 必须提供 speaker_id")
+        sp = repo_speakers.get_speaker(body.speaker_id)
+        if sp is None or sp.archived:
+            raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
+        sid = sp.id
+        # 一句算不得多硬的证据 → 只按 emb_update_w 把中心挪一小步，避免一句带偏整个声纹
+        new_center = incremental_update(sp.center, vec, st.settings.emb_update_w)
+        repo_speakers.bump_center(sid, center=new_center, version=sp.center_version + 1)
+        source = SampleSource.USER_CONFIRMED.value
+        audit_action = "speaker_confirm"
+
+    repo_speakers.add_sample(
+        sample_id=new_id(), speaker_id=sid, embedding=vec, duration_ms=dur_ms,
+        project_id=pid, utterance_id=u.id, quality=quality, source=source, scene=scene,
+    )
+    repo_speakers.recount_speaker(sid)
+    repo_speakers.touch_seen(sid, pid)
+    repo_utterances.update_utt(
+        uid, speaker_id=sid, match_state=MatchState.MANUAL.value, corrected=True,
+        embedding=emb_to_blob(vec), enrollable=1, seg_dur_ms=dur_ms, quality=quality,
+    )
+    sp2 = repo_speakers.get_speaker(sid)
+    name2 = sp2.name if sp2 else (body.name or "")
+    repo_speakers.add_consent(speaker_id=sid, kind="enroll",
+                              note=f"project={pid} · utterance={uid}")
+    repo_audit.record(
+        audit_action, target=f"{name2}({sid})", project_id=pid,
+        detail=f"单句建档 说话人{u.speaker_raw} · {dur_ms}ms · {u.text[:30]}",
+    )
+    _refresh_status(pid)
+    log.info("单句建档 project=%s uid=%s → %s(%s) %dms", pid, uid, name2, sid, dur_ms)
+    return ok({
+        "action": body.action, "speaker_id": sid, "name": name2,
+        "utterance_id": uid, "dur_ms": dur_ms, "quality": quality,
+        "match_state": MatchState.MANUAL.value,
+    })
 
 
 # ---------------- 合并提示（R9 / M3）----------------

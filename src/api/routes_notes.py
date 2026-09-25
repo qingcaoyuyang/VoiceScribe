@@ -18,7 +18,10 @@ from src.llm import prompts
 from src.llm import registry as llm_registry
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound
+from src.state import AppState
 from src.storage import repo_audit, repo_llm, repo_projects, repo_utterances
+from src.storage.files import ProjectFiles
+from src.util.mdtext import md_to_blocks
 
 log = get_logger(__name__)
 
@@ -33,7 +36,17 @@ def _content_of(n: repo_llm.NoteRow) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _note_view(n: repo_llm.NoteRow, *, with_content: bool = True) -> dict[str, Any]:
+def _call_ids(n: repo_llm.NoteRow) -> list[str]:
+    """这一版纪要由哪几次模型调用产出（S9 审计：前端据此逐条拉「AI 交互记录」）。"""
+
+    try:
+        data = json.loads(n.call_ids_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [str(x) for x in data] if isinstance(data, list) else []
+
+
+def _note_view(n: repo_llm.NoteRow, st: AppState, *, with_content: bool = True) -> dict[str, Any]:
     d: dict[str, Any] = {
         "id": n.id,
         "project_id": n.project_id,
@@ -41,6 +54,10 @@ def _note_view(n: repo_llm.NoteRow, *, with_content: bool = True) -> dict[str, A
         "model": n.model,
         "template": n.template,
         "llm_call_id": n.llm_call_id,
+        "version": n.version,
+        "call_ids": _call_ids(n),
+        # md 已落到工程目录里（用户能直接打开）—— 前端据此显示「打开文件」而不是「下载内容」
+        "has_md_file": ProjectFiles(st.settings.projects_dir, n.project_id).notes_md(n.version).exists(),
         "status": n.status,
         "created_at": n.created_at,
         "updated_at": n.updated_at,
@@ -58,6 +75,22 @@ def _require_project(pid: str) -> repo_projects.ProjectRow:
     return proj
 
 
+def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None) -> None:
+    """把（可能是手工改过的）正文同步进工程目录的 notes_v<N>.md。
+
+    落盘失败只告警：DB 里的全文才是权威副本，文件是「顺手能打开」的便利资产。
+    """
+
+    if not markdown:
+        return
+    try:
+        pf = ProjectFiles(st.settings.projects_dir, n.project_id)
+        pf.ensure()
+        pf.notes_md(n.version).write_text(markdown, encoding="utf-8")
+    except OSError as exc:
+        log.warning("纪要 md 资产同步失败 note=%s：%s", n.id, exc)
+
+
 @router.post("/api/projects/{pid}/notes")
 async def create_note(request: Request, pid: str, body: NoteBody | None = None) -> dict[str, Any]:
     """建一条纪要并**立即入队**生成作业（TC-142）。没配 Provider 在这里就明确报错。"""
@@ -71,6 +104,7 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
     note = repo_llm.create_note(
         project_id=pid,
         template=b.template,
+        version=repo_llm.next_note_version(pid),
         provider_id=provider.id,
         provider_name=provider.name,
         model=provider.model,
@@ -80,6 +114,7 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
     return ok({
         "note_id": note.id,
         "task_id": tid,
+        "version": note.version,
         "project": proj.name,
         # 费用要等真跑完才知道（分段数取决于逐字稿长度）→ 这里不猜，报 0
         "est_cost_yuan": 0.0,
@@ -90,7 +125,8 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
 async def list_notes(request: Request, pid: str, limit: int = 20) -> dict[str, Any]:
     _require_project(pid)
     rows = repo_llm.list_notes(pid, limit=max(1, min(limit, 100)))
-    return ok({"items": [_note_view(n) for n in rows], "total": len(rows)})
+    st = vs(request)
+    return ok({"items": [_note_view(n, st) for n in rows], "total": len(rows)})
 
 
 @router.get("/api/notes/{nid}")
@@ -98,7 +134,33 @@ async def get_note(request: Request, nid: str) -> dict[str, Any]:
     n = repo_llm.get_note(nid)
     if n is None:
         raise InvalidRequest(f"纪要不存在：{nid}")
-    return ok(_note_view(n))
+    return ok(_note_view(n, vs(request)))
+
+
+@router.get("/api/notes/{nid}/markdown")
+async def download_note_markdown(request: Request, nid: str) -> Response:
+    """下载某一版纪要的 Markdown 资产（S9）。
+
+    优先读工程目录里的 notes_v<N>.md（用户自己打开过、可能改过的那份）；
+    文件不在（老数据 / 被清理）就回落到 DB 里的全文 —— 永远不让用户拿不到东西。
+    """
+
+    from src.api.routes_transcript import _download, _safe_filename
+
+    n = repo_llm.get_note(nid)
+    if n is None:
+        raise InvalidRequest(f"纪要不存在：{nid}")
+    pf = ProjectFiles(vs(request).settings.projects_dir, n.project_id)
+    path = pf.notes_md(n.version)
+    body = path.read_text(encoding="utf-8") if path.exists() else (n.markdown or "")
+    if not body.strip():
+        raise InvalidRequest("这一版纪要还没有正文，先生成一次再下载")
+    proj = repo_projects.get_project(n.project_id)
+    name = _safe_filename(proj.name if proj else n.project_id, n.project_id)
+    repo_audit.record("export", target=f"纪要-v{n.version}.md", project_id=n.project_id,
+                      detail=f"note={nid}")
+    return _download(body.encode("utf-8"), f"{name}-纪要-v{n.version}.md",
+                     "text/markdown; charset=utf-8")
 
 
 @router.patch("/api/notes/{nid}")
@@ -117,9 +179,11 @@ async def patch_note(request: Request, nid: str, body: NotePatchBody) -> dict[st
         fields["markdown"] = body.markdown
     if fields:
         repo_llm.update_note(nid, **fields)
+        # 手工改了正文也要把工程目录里的 md 资产同步过去，否则「打开文件」看到的是旧版
+        _sync_md_file(vs(request), n, fields.get("markdown"))
     updated = repo_llm.get_note(nid)
     assert updated is not None
-    return ok(_note_view(updated))
+    return ok(_note_view(updated, vs(request)))
 
 
 @router.delete("/api/notes/{nid}")
@@ -140,7 +204,11 @@ async def export_notes_docx(request: Request, pid: str) -> Response:
     from src.api.routes_transcript import _download, _safe_filename
     from src.util.docxwriter import make_docx
 
-    body = make_docx(_note_blocks(proj.name, _content_of(notes[0]), notes[0]))
+    note = notes[0]
+    content = _content_of(note)
+    # S9：Markdown 路径的纪要不落结构化 content —— docx 直接按 md 的结构渲染，内容一句不丢
+    blocks = _note_blocks(proj.name, content, note) if content else md_to_blocks(note.markdown or "")
+    body = make_docx(blocks)
     log.info("导出纪要 docx project=%s note=%s", pid, notes[0].id)
     repo_audit.record("export", target="纪要.docx", project_id=pid, detail=f"note={notes[0].id}")
     return _download(

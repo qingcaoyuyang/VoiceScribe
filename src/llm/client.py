@@ -38,12 +38,18 @@ CONNECT_TIMEOUT_SEC = 15.0
 # ponytail: 一个模块级变量换掉一个 DI 框架；并发测试需要隔离时再改成参数注入。
 _TRANSPORT: httpx.AsyncBaseTransport | None = None
 
+# 记住「这个 Provider 不认思考参数」，避免每次调用都白撞一次 400。
+# ponytail: 一个进程内的小缓存换掉一次持久化 —— 重启后再撞一次 400 的成本可以忽略。
+_NO_REASONING: set[str] = set()
+
 
 def set_transport(transport: httpx.AsyncBaseTransport | None) -> None:
     """仅供测试：把 HTTP 层换成 mock，其余代码路径（含落库）完全不变。"""
 
     global _TRANSPORT
     _TRANSPORT = transport
+    if transport is None:
+        _NO_REASONING.clear()
 
 
 @dataclass
@@ -67,6 +73,8 @@ def _url_and_body(
     messages: list[dict[str, str]],
     temperature: float,
     max_tokens: int,
+    *,
+    reasoning: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     base = p.base_url.rstrip("/")
     if p.protocol == "ollama":
@@ -76,19 +84,130 @@ def _url_and_body(
             "stream": False,
             "options": {"temperature": temperature, "num_predict": max_tokens},
         }
-    return base + "/chat/completions", {
+    body: dict[str, Any] = {
         "model": p.model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if reasoning:
+        body.update(reasoning_params(p))
+    return base + "/chat/completions", body
+
+
+def reasoning_params(p: repo_llm.ProviderRow) -> dict[str, Any]:
+    """思考深度 → 请求体参数（S9：默认 high，与 DeepSeek / 方舟两家的写法都兼容）。
+
+    DeepSeek 与方舟都用同一组形状：`reasoning_effort` 定档 + `thinking.type` 开关。
+    取值 `none`/`off` 表示明确关闭思考（不发 reasoning_effort，只发 thinking.disabled）。
+    认不出档位就一个参数都不发 —— 让 Provider 用自己的默认行为。
+    """
+
+    lvl = str(p.reasoning_effort or "").strip().lower()
+    if lvl in ("low", "high", "max"):
+        return {"reasoning_effort": lvl, "thinking": {"type": "enabled"}}
+    if lvl in ("none", "off", "disabled"):
+        return {"thinking": {"type": "disabled"}}
+    return {}
+
+
+def _is_reasoning_param(k: str) -> bool:
+    return k in ("reasoning_effort", "thinking")
+
+
+# ---------------- 模型清单（S9）----------------
+
+# 探测接口比 chat 短得多：只是读一个列表，卡住 20 秒就该放弃了。
+MODEL_LIST_TIMEOUT_SEC = 20.0
+
+
+async def list_models(p: repo_llm.ProviderRow, settings: Settings) -> list[dict[str, Any]]:
+    """查 Provider 的可用模型清单（S9：界面上「模型名」不用手抄，点一下就拉出来）。
+
+      * openai_compatible → `GET {base_url}/models`（DeepSeek / 方舟 / vLLM…）；
+      * ollama            → `GET {base_url}/api/tags`。
+
+    ⚠️ 为什么**不**落 llm_calls（H12 的边界）：H12 管的是「大模型调用」—— 有 prompt、
+    有回复、要计费的那次交互。这里只是一次元数据探测：没有 prompt、不产生 token、
+    不计费，落库只会污染「AI 交互记录」并挤掉真正的调用记录配额。本函数与 chat()
+    同处一个模块，HTTP 出口仍然只在本文件（H13 不变）。
+    """
+
+    key = registry.api_key(p, settings)
+    headers: dict[str, str] = {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    headers.update(registry.extra_headers(p))
+
+    base = p.base_url.rstrip("/")
+    urls = [base + "/api/tags"] if p.protocol == "ollama" else [base + "/models"]
+    # 用户可能把 base_url 写成 …/v1（DeepSeek 两种都收），但有的服务只在根上挂 /models。
+    if urls[0].endswith("/v1/models"):
+        urls.append(base[: -len("/v1")] + "/models")
+
+    timeout_cfg = httpx.Timeout(MODEL_LIST_TIMEOUT_SEC, connect=CONNECT_TIMEOUT_SEC)
+    last_status: int | None = None
+    body = ""
+    try:
+        async with httpx.AsyncClient(transport=_TRANSPORT, timeout=timeout_cfg) as hc:
+            for url in urls:
+                resp = await hc.get(url, headers=headers)
+                last_status, body = resp.status_code, resp.text or ""
+                if resp.status_code == 200:
+                    break
+    except httpx.TimeoutException:
+        raise LlmTimeout(
+            f"查模型列表超时（Provider「{p.name}」超过 {MODEL_LIST_TIMEOUT_SEC:.0f} 秒没返回）"
+        ) from None
+    except httpx.HTTPError as exc:
+        raise LlmError(
+            f"查模型列表时连不上 Provider「{p.name}」：{type(exc).__name__}（检查 base_url 与网络）"
+        ) from None
+
+    if last_status != 200:
+        raise LlmError(
+            f"Provider「{p.name}」的模型列表接口返回 HTTP {last_status}：{scrub(body)[:300]}"
+            "（有的服务不提供 /models，可直接在「模型名」里手填）"
+        )
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise LlmError(
+            f"Provider「{p.name}」的模型列表不是 JSON：{scrub(body)[:200]}"
+        ) from None
+    if not isinstance(data, dict):
+        raise LlmError(f"Provider「{p.name}」的模型列表结构不认识（顶层不是对象）")
+    items = data.get("models") if p.protocol == "ollama" else data.get("data")
+    if not isinstance(items, list):
+        raise LlmError(f"Provider「{p.name}」的模型列表里没有 models / data 数组")
+
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        mid = str(it.get("id") or it.get("model") or it.get("name") or "").strip()
+        if not mid:
+            continue
+        effort = it.get("effort")
+        effort_view = effort if isinstance(effort, dict) else None
+        out.append({
+            "id": mid,
+            "name": str(it.get("name") or mid),
+            "context_window": it.get("context_window"),
+            "max_output_tokens": it.get("max_output_tokens"),
+            "effort": effort_view,
+        })
+    log.info("查到模型列表 provider=%s 条数=%d", p.id, len(out))
+    return out
 
 
 def _extract(protocol: str, data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """两家协议的响应 → (文本, usage)。结构不对直接抛 LlmError（不猜）。"""
 
     usage: Any
+    msg: Any = None
+    finish = ""
     if protocol == "ollama":
         msg = data.get("message")
         text = (msg or {}).get("content") if isinstance(msg, dict) else None
@@ -101,10 +220,34 @@ def _extract(protocol: str, data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             first = choices[0] if isinstance(choices[0], dict) else {}
             msg = first.get("message")
             text = (msg or {}).get("content") if isinstance(msg, dict) else None
+            finish = str(first.get("finish_reason") or "")
             if text is None:
                 text = first.get("text")   # 少数兼容口回 text 而不是 message.content
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if not isinstance(text, str) or not text.strip():
+        # 思考型模型的经典坑：思考内容吃光了 max_tokens，正式回复是空串。
+        # 这种失败必须报得「可操作」，否则用户只会看到「生成失败」四个字。
+        reasoning = ""
+        if isinstance(msg, dict):
+            rc = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("thinking_content")
+            if isinstance(rc, str):
+                reasoning = rc
+        if reasoning:
+            hint = "（本次 finish_reason=length，说明被 max_tokens 截断了）" if finish == "length" else ""
+            raise LlmError(
+                f"模型只回了思考过程、正式回复是空的{hint}：思考内容吃掉了输出配额。"
+                "把 Provider 的 max_tokens 调大（建议 32768 起），或把思考深度调低。",
+                detail={
+                    "raw": scrub(json.dumps(data, ensure_ascii=False))[:ERROR_PREVIEW_CHARS],
+                    "reasoning_preview": scrub(reasoning)[:ERROR_PREVIEW_CHARS],
+                },
+            )
+        if finish == "length":
+            raise LlmError(
+                "模型没吐出任何文本就被 max_tokens 截断了（finish_reason=length）："
+                "把 Provider 的 max_tokens 调大再试。",
+                detail={"raw": scrub(json.dumps(data, ensure_ascii=False))[:ERROR_PREVIEW_CHARS]},
+            )
         raise LlmError(
             "Provider 响应里没有可用的文本内容",
             detail={"raw": scrub(json.dumps(data, ensure_ascii=False))[:ERROR_PREVIEW_CHARS]},
@@ -175,18 +318,35 @@ async def chat(
         headers["Authorization"] = f"Bearer {key}"
     headers.update(registry.extra_headers(p))
 
-    url, body = _url_and_body(p, messages, temp, mt)
-    # ⚠️ 落库的请求体只有 messages 与参数，headers（含 auth）绝不入库
-    params = {k: v for k, v in body.items() if k not in ("messages", "model")}
-    request_json = scrub(
-        json.dumps({"model": p.model, "messages": messages, "params": params}, ensure_ascii=False)
-    )
+    use_reasoning = p.protocol != "ollama" and p.id not in _NO_REASONING
+    url, body = _url_and_body(p, messages, temp, mt, reasoning=use_reasoning)
+
+    def audit_json(b: dict[str, Any]) -> str:
+        # ⚠️ 落库的请求体只有 messages 与参数，headers（含 auth）绝不入库
+        params = {k: v for k, v in b.items() if k not in ("messages", "model")}
+        return scrub(
+            json.dumps({"model": p.model, "messages": messages, "params": params}, ensure_ascii=False)
+        )
+
+    request_json = audit_json(body)
 
     timeout_cfg = httpx.Timeout(timeout, connect=CONNECT_TIMEOUT_SEC)
     t0 = time.monotonic()
     try:
         async with httpx.AsyncClient(transport=_TRANSPORT, timeout=timeout_cfg) as hc:
             resp = await hc.post(url, json=body, headers=headers)
+            if resp.status_code == 400 and use_reasoning and any(_is_reasoning_param(k) for k in body):
+                # 该 Provider/模型不认思考参数（部分第三方兼容口、老模型）→ 摘掉再发一次。
+                # 第一次照样落一条 error 记录（绝不静默吞掉），之后本进程内不再带这些参数。
+                elapsed0 = int((time.monotonic() - t0) * 1000)
+                _record(p, purpose=purpose, project_id=project_id, request_json=request_json,
+                        settings=settings, latency_ms=elapsed0, status="error",
+                        error=f"HTTP 400（不认思考参数）：{(resp.text or '')[:ERROR_PREVIEW_CHARS]}")
+                _NO_REASONING.add(p.id)
+                log.warning("Provider %s 拒绝思考参数，已自动降级为不带思考参数", p.id)
+                url, body = _url_and_body(p, messages, temp, mt, reasoning=False)
+                request_json = audit_json(body)
+                resp = await hc.post(url, json=body, headers=headers)
     except httpx.TimeoutException:
         elapsed = int((time.monotonic() - t0) * 1000)
         cid = _record(p, purpose=purpose, project_id=project_id, request_json=request_json,

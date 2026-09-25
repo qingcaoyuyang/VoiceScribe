@@ -136,6 +136,27 @@ class GroupSplitBody(BaseModel):
     uids: list[str] | None = None
 
 
+class UttEnrollBody(BaseModel):
+    """POST /api/projects/{id}/utterances/{uid}/enroll —— 拿**这一句**建声纹（S9）。
+
+    为什么单句要单开一条路：整组认名时短句会被有意留空 speaker_id（stage_match 的
+    short_follow 策略），于是「说话人2」这类组在界面上既没进右侧清单、也没有任何入口
+    能建库。用户听那一句听得明明白白，却无路可走 —— 这里就地补上。
+
+    action:
+      new     → 用这一句建新人员（name 必填），center 就是这一句的向量（样本数 1）
+      confirm → 把这一句作为样本补进既有人员（speaker_id 必填）并小幅更新中心
+    consent 必须为 true（T-162：写进本地声纹库前先确认已获得本人同意）。
+    """
+
+    action: str = Field(pattern="^(new|confirm)$")
+    name: str | None = None
+    speaker_id: str | None = None
+    note: str = ""
+    color: str | None = None
+    consent: bool = False
+
+
 class SpeakerPatchBody(BaseModel):
     name: str | None = None
     note: str | None = None
@@ -148,6 +169,10 @@ class ProviderBody(BaseModel):
     """POST/PUT /api/llm/providers：字段全可选，按 model_fields_set 判断「是否传了」。
 
     api_key 语义：不传 = 不动；传空串 = 清除；传明文 = 加密落库（永不回显明文）。
+
+    S9：界面上只让用户填 5 项（name / protocol / base_url / model / api_key），
+    其余参数**都还有**（PUT 旧配置、脚本化调用仍然可用），但不再出现在表单里 ——
+    不传就走 repo_llm 的默认值（max_tokens=32768 / timeout=180 / reasoning_effort=high）。
     """
 
     name: str | None = None
@@ -158,6 +183,7 @@ class ProviderBody(BaseModel):
     temperature: float | None = None
     timeout_sec: int | None = None
     max_tokens: int | None = None
+    reasoning_effort: str | None = Field(default=None, pattern="^(low|high|max|none|off|disabled)$")
     extra_headers: str | None = None
     price_in: float | None = None
     price_out: float | None = None

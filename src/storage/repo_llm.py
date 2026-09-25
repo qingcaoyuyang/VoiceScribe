@@ -32,6 +32,7 @@ class ProviderRow:
     temperature: float
     timeout_sec: int
     max_tokens: int
+    reasoning_effort: str
     extra_headers: str
     price_in: float
     price_out: float
@@ -47,9 +48,16 @@ class ProviderRow:
 
 _PROVIDER_UPDATABLE = {
     "name", "protocol", "base_url", "model", "api_key_enc", "temperature",
-    "timeout_sec", "max_tokens", "extra_headers", "price_in", "price_out",
+    "timeout_sec", "max_tokens", "reasoning_effort", "extra_headers", "price_in", "price_out",
     "enabled", "is_default",
 }
+
+# S9：Provider 只让用户填 5 项，其余参数一律用这些默认值（不再暴露在界面上）。
+# max_tokens 必须给足：思考型模型（DeepSeek V4 / 方舟 thinking 档）会先花掉几千到几万
+# 思考 token，4096 会让正式回复被截成空串 —— 这正是此前纪要「总是生成失败」的根因。
+DEFAULT_MAX_TOKENS = 32768
+DEFAULT_TIMEOUT_SEC = 180
+DEFAULT_REASONING_EFFORT = "high"
 
 
 def create_provider(
@@ -60,8 +68,9 @@ def create_provider(
     model: str,
     api_key_enc: bytes | None = None,
     temperature: float = 0.3,
-    timeout_sec: int = 120,
-    max_tokens: int = 4096,
+    timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     extra_headers: str = "{}",
     price_in: float = 0.0,
     price_out: float = 0.0,
@@ -72,13 +81,17 @@ def create_provider(
 
     pid = new_id()
     ts = now_sec()
+    # 第一个 Provider 自动成为默认（用户不必理解「默认」这个概念就能直接生成纪要）
+    if not is_default and count_providers() == 0:
+        is_default = 1
     db.execute(
         """INSERT INTO llm_providers(id,name,protocol,base_url,model,api_key_enc,temperature,
-               timeout_sec,max_tokens,extra_headers,price_in,price_out,enabled,is_default,
+               timeout_sec,max_tokens,reasoning_effort,extra_headers,price_in,price_out,enabled,is_default,
                created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (pid, name, protocol, base_url, model, api_key_enc, temperature, timeout_sec,
-         max_tokens, extra_headers, price_in, price_out, enabled, is_default, ts, ts),
+         max_tokens, reasoning_effort or DEFAULT_REASONING_EFFORT, extra_headers,
+         price_in, price_out, enabled, is_default, ts, ts),
     )
     if is_default:
         _clear_other_defaults(pid)
@@ -357,6 +370,8 @@ class NoteRow:
     content_json: str
     markdown: str | None
     llm_call_id: str | None
+    version: int
+    call_ids_json: str
     status: str
     created_at: int
     updated_at: int
@@ -371,6 +386,7 @@ def create_note(
     project_id: str,
     template: str = "minutes",
     status: str = "pending",
+    version: int = 1,
     provider_id: str | None = None,
     provider_name: str | None = None,
     model: str | None = None,
@@ -381,13 +397,22 @@ def create_note(
     ts = now_sec()
     db.execute(
         """INSERT INTO notes(id,project_id,provider_id,provider_name,model,template,
-               content_json,markdown,llm_call_id,status,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,'{}',NULL,NULL,?,?,?)""",
-        (nid, project_id, provider_id, provider_name, model, template, status, ts, ts),
+               content_json,markdown,llm_call_id,version,call_ids_json,status,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,'{}',NULL,NULL,?,'[]',?,?,?)""",
+        (nid, project_id, provider_id, provider_name, model, template, version, status, ts, ts),
     )
     row = get_note(nid)
     assert row is not None
     return row
+
+
+def next_note_version(project_id: str) -> int:
+    """下一版版本号 = 本工程已有纪要数 + 1（同一个工程内单调递增，删了不回收）。"""
+
+    from src.storage import db
+
+    n = db.scalar("SELECT COUNT(*) FROM notes WHERE project_id=?", (project_id,), default=0)
+    return int(n or 0) + 1
 
 
 def get_note(nid: str) -> NoteRow | None:
@@ -424,7 +449,7 @@ def update_note(nid: str, **fields_in: Any) -> None:
     from src.storage import db
 
     allowed = {"content_json", "markdown", "llm_call_id", "status", "provider_id",
-               "provider_name", "model", "template"}
+               "provider_name", "model", "template", "version", "call_ids_json"}
     pairs = {k: v for k, v in fields_in.items() if k in allowed}
     if not pairs:
         return

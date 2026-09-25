@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from src.pipeline.errors import LlmBadJson
@@ -50,6 +51,47 @@ REDUCE_PROMPT = """下面是同一场会议的**分段提取结果**（已按顺
 {"summary": "...", "topics": [{"title": "...", "points": [{"text": "...", "cites": [1]}]}],
  "decisions": [{"text": "...", "cites": [1]}],
  "actions": [{"item": "...", "owner": "...", "due": "...", "cites": [1]}]}"""
+
+
+# S9：纪要正文改成**直接产出 Markdown**（用户要的是一份能打开、能读、能带走的稿子，
+# 而不是中间结构）。三条防幻觉规则照旧写进提示词：引用写成 [序号]、owner 只能取花名册、
+# 只写真出现过的事。本地校验从「JSON 字段」降级为「越界引用角标直接删掉」，
+# 因此 runner 会把这一步的告警原样回显给用户（静默丢弃比幻觉更糟）。
+MD_SYSTEM_PROMPT = """你是一名严谨的中文会议纪要助理。你会读到一段会议/培训录音的逐字稿，
+每行格式为 [序号] 说话人（时间） 内容。请据此写出一份 **Markdown 格式**的会议纪要。
+
+硬性要求：
+1. 只写逐字稿里真正出现过的事。**不要推理、不要补充常识、不要美化**。
+2. 每条结论（要点 / 决议 / 行动项）末尾都要用 [序号] 标出依据的逐字稿序号，
+   序号必须真实存在（可以连写多个，如 [12][15]）。找不到依据的结论就不要写。
+3. 行动项的负责人只能从花名册里选；无法确定就写「（未识别负责人）」，不要编造人名。
+4. 逐字稿可能由语音识别产生，存在错别字与同音字，按上下文理解，不要照抄错别字。
+5. **直接输出 Markdown 正文**：不要用代码块围栏包起来，不要任何解释性前言或结语。
+
+输出结构（二级标题固定用这四节；某节没有内容就整节省略）：
+## 摘要
+（一到三句话，综观全场）
+
+## 议题
+### 议题标题
+- 要点正文 [12][15]
+
+## 决议
+- 决议正文 [88]
+
+## 行动项
+- 事项 — 负责人，截止 时间 [91][92]"""
+
+MD_REDUCE_PROMPT = """下面是同一场会议的**分段提取结果**（已按顺序给出，是 JSON）。
+请合并去重，写成最终的 Markdown 纪要。摘要要综观全场；引用沿用分段结果里的序号，
+不要新增序号。只写分段结果里出现过的事。直接输出 Markdown 正文，不要代码块围栏。"""
+
+
+def md_system_prompt(template: str = "") -> str:
+    """Markdown 路径的系统提示词：用户自定义模板优先，留空则用内置 Markdown 版。"""
+
+    t = (template or "").strip()
+    return t or MD_SYSTEM_PROMPT
 
 
 def system_prompt(template: str = "") -> str:
@@ -141,6 +183,40 @@ def build_reduce_messages(parts: list[dict[str, Any]], names: dict[int, str],
     ]
 
 
+def build_md_messages(
+    rows: list[Any],
+    names: dict[int, str],
+    *,
+    template: str = "",
+    extra_instruction: str = "",
+) -> list[dict[str, str]]:
+    """一次成稿的 messages（Markdown 版）。extra_instruction 用于「上次输出不像话」的重试。"""
+
+    user = (
+        f"花名册（行动项负责人只能从这里选，逐字稿里的「说话人N」表示尚未认名）：\n"
+        f"{roster_lines(names)}\n\n逐字稿：\n{transcript_text(rows, names)}"
+    )
+    if extra_instruction:
+        user += f"\n\n补充要求：{extra_instruction}"
+    return [
+        {"role": "system", "content": md_system_prompt(template)},
+        {"role": "user", "content": user},
+    ]
+
+
+def build_md_reduce_messages(parts: list[dict[str, Any]], names: dict[int, str],
+                             template: str = "") -> list[dict[str, str]]:
+    """map-reduce 的 reduce 段：分段 JSON 结果 → 最终 Markdown 纪要。"""
+
+    body = "\n\n".join(
+        f"第 {i} 部分：{json.dumps(p, ensure_ascii=False)}" for i, p in enumerate(parts, 1)
+    )
+    return [
+        {"role": "system", "content": md_system_prompt(template) + "\n\n" + MD_REDUCE_PROMPT},
+        {"role": "user", "content": f"花名册：\n{roster_lines(names)}\n\n分段结果：\n{body}"},
+    ]
+
+
 def parse_json(text: str) -> dict[str, Any]:
     """从模型输出里抠出 JSON。允许它套一层 ```json 代码块（本地兜底，不依赖提示词）。"""
 
@@ -158,6 +234,71 @@ def parse_json(text: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise LlmBadJson("模型输出的 JSON 顶层不是对象")
     return data
+
+
+def strip_fences(text: str) -> str:
+    """去掉模型习惯性套上的代码块围栏 —— 提示词里说了不要，但本地兜底才靠谱。"""
+
+    s = (text or "").strip()
+    if not s.startswith("```"):
+        return s
+    first_nl = s.find("\n")
+    if first_nl == -1:
+        return s.strip("`").strip()
+    s = s[first_nl + 1 :]
+    fence = s.rfind("```")
+    if fence != -1:
+        s = s[:fence]
+    return s.strip()
+
+
+def looks_like_markdown(text: str) -> bool:
+    """粗判「这像不像一份纪要 Markdown」。
+
+    只要有一个标题行（# / ## / ###）且不是两三行敷衍话，就当它是一份稿子。
+    门槛刻意松：真正的质量判断是用户的事，这里只拦「我无法生成纪要」这类拒答。
+    """
+
+    t = (text or "").strip()
+    if len(t) < 40:
+        return False
+    for line in t.splitlines():
+        s = line.lstrip()
+        if s.startswith("# ") or s.startswith("## ") or s.startswith("### "):
+            return True
+    return False
+
+
+# 只认「[数字]」且后面不是 "("：Markdown 的链接写法 [文字](url) 不会被误伤。
+_CITE_RE = re.compile(r"\[(\d{1,6})\](?!\()")
+
+
+def sanitize_md_cites(md: str, valid_seqs: set[int]) -> tuple[str, list[str]]:
+    """Markdown 版的防幻觉规则 1：越界的引用角标直接删掉，并如实告警。
+
+    结构化路径能靠 validate() 整条丢弃无引用的要点；Markdown 是一段自由文本，
+    本地做不到「按条目校验」，只能守住「引用不能指向不存在的句子」这一条，
+    剩下的交给用户核对 —— 所以 runner 必须把这里的告警显示出来。
+    """
+
+    dropped = 0
+    total = 0
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal dropped, total
+        total += 1
+        if int(m.group(1)) in valid_seqs:
+            return m.group(0)
+        dropped += 1
+        return ""
+
+    out = _CITE_RE.sub(repl, md or "")
+    warns: list[str] = []
+    if dropped:
+        warns.append(f"删除了 {dropped} 处指向不存在句子的引用角标（防幻觉规则1）")
+    if total == 0:
+        warns.append("本版纪要没有任何引用角标，请人工核对结论是否有原文依据")
+    return out, warns
 
 
 def _cites(raw: Any, valid: set[int]) -> list[int]:
