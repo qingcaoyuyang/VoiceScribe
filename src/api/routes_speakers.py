@@ -41,6 +41,7 @@ from src.pipeline.errors import (
     SpeakerNotFound,
     VoiceScribeError,
 )
+from src.profile import sync as profile_sync
 from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb, emb_to_blob
 from src.util import ffmpeg
@@ -115,6 +116,11 @@ def _refresh_status(pid: str) -> None:
     target = "completed_need_review" if pending > 0 else "finalized"
     if proj.status != target:
         repo_projects.set_status(pid, target)
+        if target == "finalized":
+            # S7-new2：定稿 = 这一场的声音归属稳定了 → 把它牵涉到的人的画像排队刷新。
+            # 做不做、花不花钱由 sync 里的门槛与设置开关决定；这里只喊一声（后台跑，
+            # 失败也不影响标注接口的返回）。
+            profile_sync.kick_on_finalized(pid)
 
 
 def _require_project(pid: str) -> repo_projects.ProjectRow:

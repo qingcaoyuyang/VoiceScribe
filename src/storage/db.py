@@ -70,6 +70,8 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "UPDATE notes SET version=(SELECT COUNT(*) FROM notes n2 WHERE n2.project_id=notes.project_id "
         "AND (n2.created_at<notes.created_at OR (n2.created_at=notes.created_at AND n2.rowid<=notes.rowid)))",
     ),
+    # S7-new2：画像的版本轨迹（八维分数 + 语料量）。雷达图的「上一版虚线」与分数变化都读它。
+    ("M-14", "ALTER TABLE speaker_profiles ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]'"),
 )
 
 

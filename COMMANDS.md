@@ -42,11 +42,16 @@
 | 声纹库 | http://127.0.0.1:8787/speakers.html |
 | 设置（费用 / 清理 / 开关） | http://127.0.0.1:8787/settings.html |
 
+看某个人的**人物画像**：打开声纹库 → 顶部「人物画像总览」点「查看画像」，或某人卡片上的「🧠 人物画像」。
+页面上没有入口时也可直接访问 `http://127.0.0.1:8787/speakers.html?profile=<speaker_id>`（工程详情
+页发言人卡片上的「🧠 画像」按钮就是这么跳的）。画像总览里「一键补跑历史」会把还没做 / 过期的
+人排队生成一次（语料不足的人不排队、不花钱）；设置页两个开关控制「定稿后自动更新 / 自动新建」。
+
 ## 开发常用
 
 | 命令 | 作用 |
 |---|---|
-| `uv run pytest tests -q` | 全量测试（286 条，离线，约 45s） |
+| `uv run pytest tests -q` | 全量测试（357 条，离线，约 52s） |
 | `uv run pytest tests/test_realtime.py -q` | 只跑某个文件 |
 | `uv run ruff check src tests scripts` | 静态检查 |
 | `uv run mypy src` | 类型检查（strict） |

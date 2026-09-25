@@ -24,7 +24,7 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, ProfileFailed
 from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
-from src.profile import prompts, stats
+from src.profile import axes, prompts, stats
 from src.storage import (
     repo_audit,
     repo_llm,
@@ -34,11 +34,14 @@ from src.storage import (
     repo_utterances,
 )
 from src.storage.files import profile_md
+from src.util.ids import now_sec
 
 log = get_logger(__name__)
 
 # 画像的推断口径说明：跟着证据一起落库、一起回显给用户，避免「AI 给我做了个性格诊断」的误解。
 BASIS_NOTE = "性格与风格依据发言文本推断，非临床诊断；语速、音色等声学线索不参与判断。"
+
+MAX_HISTORY = 30      # 画像版本轨迹（雷达图上的「上一版」与分数变化都从这里来）
 
 
 def _group_by_project(speaker_id: str) -> dict[str, list[Any]]:
@@ -115,6 +118,42 @@ def _old_quotes(sid: str) -> list[dict[str, Any]]:
     return [q for q in quotes if isinstance(q, dict)]
 
 
+def _old_history(sid: str) -> list[dict[str, Any]]:
+    """历史版本轨迹（新的在前）。缺失/脏数据一律当空表处理 —— 轨迹是锦上添花，不该拖垮作业。"""
+
+    row = repo_profiles.get_profile(sid)
+    if row is None:
+        return []
+    rows = row.history()
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _history_entry(
+    gen: int,
+    content: dict[str, Any],
+    stats_view: dict[str, Any],
+    call_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """一版轨迹：只留「能画在图上、能算出变化」的少量数字，避免历史表越滚越大。
+
+    call_ids 让每一版都能回溯到当次「喂给模型的原文 + 模型的回复」—— 版本清单上
+    直接点得进审计日志，不用去翻整份作业的调用记录。
+    """
+
+    return {
+        "gen": gen,
+        "ts": now_sec(),
+        "axes": axes.axis_scores(content.get("axes")),
+        "stats": {
+            "utterances": int(stats_view.get("utterances") or 0),
+            "seconds": int(stats_view.get("seconds") or 0),
+            "projects": int(stats_view.get("projects") or 0),
+        },
+        "insufficient": bool(content.get("insufficient")),
+        "calls": list(call_ids or []),
+    }
+
+
 def _save(
     ctx: TaskContext,
     sid: str,
@@ -125,20 +164,23 @@ def _save(
     call_ids: list[str],
     cost: float,
     corpus_ms: int,
+    history: list[dict[str, Any]] | None = None,
 ) -> None:
     """落库 + 写 md 资产。落盘失败只告警 —— DB 里的全文才是权威副本。"""
 
-    repo_profiles.upsert_profile(
-        sid,
-        content_json=content,
-        evidence_json=evidence,
-        corpus_ms=corpus_ms,
-        llm_call_id=call_ids[-1] if call_ids else None,
-        call_ids_json=call_ids,
-        generation=gen,
-        cost_yuan=round(cost, 6),
-        status="ok",
-    )
+    fields: dict[str, Any] = {
+        "content_json": content,
+        "evidence_json": evidence,
+        "corpus_ms": corpus_ms,
+        "llm_call_id": call_ids[-1] if call_ids else None,
+        "call_ids_json": call_ids,
+        "generation": gen,
+        "cost_yuan": round(cost, 6),
+        "status": "ok",
+    }
+    if history is not None:
+        fields["history_json"] = history
+    repo_profiles.upsert_profile(sid, **fields)
     try:
         profile_md(ctx.settings.projects_dir, sid).write_text(
             render_md(content, speaker_name, evidence, gen), encoding="utf-8")
@@ -175,6 +217,9 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     name_of = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
     local = stats.local_stats(sid, by_project, name_of)
     corpus = stats.build_corpus(by_project, sid, name_of)
+    # 八维基线**先本地算**（¥0、确定性）：语料不足时它就是全部内容，够门槛时它是模型的尺子。
+    local_axes = axes.local_axes(corpus)
+    axis_hint = axes.render_local_axes(local_axes)
     corpus_ms = sum(max(0, int(c["end_ms"]) - int(c["start_ms"])) for c in corpus)
     proj_names = _proj_names(list(by_project))
     emit(0.05, {"stage": "prepare", "sentences": len(corpus), "projects": len(by_project)})
@@ -190,17 +235,20 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         content: dict[str, Any] = {
             "stats": local["stats"], "fillers": local["fillers"],
             "top_words": local["top_words"], "relations": local["relations"],
+            "axes": axes.merge_model({}, local_axes),   # 只有本地基线，没有模型分
             "insufficient": True, "insufficient_reason": reason,
         }
         gen = _next_generation(sid)
         carried = _old_quotes(sid)
         if carried:
             content["quotes"] = carried   # 一次「语料不足」不该把已经沉淀下来的金句抹掉
+        # 语料不足也要记一版轨迹：雷达图上「这条线为什么是浅的」要说得清。
+        history = [_history_entry(gen, content, local["stats"]), *_old_history(sid)][:MAX_HISTORY]
         _save(ctx, sid, name, content, {
             "provider_name": "（未调用模型）", "model": "", "sentences": len(corpus),
             "corpus_ms": corpus_ms, "projects": _project_list(by_project, proj_names),
             "calls": [], "warnings": [], "basis_note": BASIS_NOTE,
-        }, gen, [], 0.0, corpus_ms)
+        }, gen, [], 0.0, corpus_ms, history)
         log.info("画像语料不足，已短路未调模型 speaker=%s 句数=%d", sid, len(corpus))
         emit(1.0, {"stage": "done", "insufficient": True})
         return {
@@ -230,14 +278,14 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 partials.append(llm_prompts.parse_json(res.text))
             emit(0.7, {"stage": "reduce"})
             res = await chat(
-                prompts.build_reduce_messages(partials, local, proj_names),
+                prompts.build_reduce_messages(partials, local, proj_names, axis_hint=axis_hint),
                 settings=ctx.settings, provider=provider, project_id=None,
                 purpose="profile_reduce",
             )
         else:
             emit(0.35, {"stage": "call"})
             res = await chat(
-                prompts.build_messages(corpus, local, proj_names, extra=extra),
+                prompts.build_messages(corpus, local, proj_names, extra=extra, axis_hint=axis_hint),
                 settings=ctx.settings, provider=provider, project_id=None,
                 purpose="profile_final",
             )
@@ -265,6 +313,11 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         "top_words": local["top_words"], "relations": local["relations"],
     }
     full.update(content)
+    # 八维分数在这里融合：模型的判断与本地基线等权，两个数都留在 items 里给用户看。
+    model_axes = full.pop("axes_model", None)
+    scores = model_axes.get("scores") if isinstance(model_axes, dict) else None
+    notes = model_axes.get("notes") if isinstance(model_axes, dict) else None
+    full["axes"] = axes.merge_model(scores, local_axes, notes)
     call_ids = [c.call_id for c in calls if c.call_id]
     cost = round(sum(c.cost_yuan for c in calls), 6)
     tokens = sum(int(c.usage.get("total_tokens") or 0) for c in calls)
@@ -273,12 +326,13 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     full["quotes"] = prompts.merge_quotes(
         _old_quotes(sid), full.get("quotes") or [], gen, corpus
     )
+    history = [_history_entry(gen, full, local["stats"], call_ids), *_old_history(sid)][:MAX_HISTORY]
     _save(ctx, sid, name, full, {
         "provider_id": provider.id, "provider_name": provider.name, "model": provider.model,
         "sentences": len(corpus), "corpus_ms": corpus_ms,
         "projects": _project_list(by_project, proj_names),
         "calls": call_ids, "warnings": warns, "basis_note": BASIS_NOTE,
-    }, gen, call_ids, cost, corpus_ms)
+    }, gen, call_ids, cost, corpus_ms, history)
     repo_audit.record("profile_generate", target=name, project_id=ctx.project_id,
                       detail="speaker=" + sid + " gen=" + str(gen))
     log.info("画像完成 speaker=%s gen=%d 调用=%d chunk=%d 费用=¥%.6f",
@@ -289,4 +343,5 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         "provider": provider.name, "model": provider.model,
         "sentences": len(corpus), "corpus_ms": corpus_ms, "chunks": len(chunks),
         "calls": len(calls), "total_tokens": tokens, "cost_yuan": cost, "warnings": warns,
+        "axes": axes.axis_scores(full.get("axes")),
     }

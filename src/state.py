@@ -19,6 +19,22 @@ from src.util.crypto import get_box
 log = get_logger(__name__)
 
 
+# ---------------- 进程内当前 AppState（给「没有请求上下文」的后台钩子用）----------------
+# 为什么要有它：标注接口把工程刷成「已定稿」时（routes_*._refresh_status）要顺带排一次
+# 画像刷新，而那个函数拿不到 Request。lifespan 启动时写入、停止时清空；测试里没起 app
+# 时它是 None，钩子安静跳过 —— 「拿不到状态」不该让任何主流程失败。
+_CURRENT: AppState | None = None
+
+
+def set_current(st: AppState | None) -> None:
+    global _CURRENT
+    _CURRENT = st
+
+
+def current() -> AppState | None:
+    return _CURRENT
+
+
 class AppState:
     """编排器与提取器的持有者。orchestrator 延迟导入以避免循环依赖。"""
 
@@ -134,3 +150,32 @@ class AppState:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+
+    # ---------- 后台协程（fire-and-forget）----------
+    def spawn(self, coro: Any) -> None:
+        """把一个后台协程挂到当前事件循环上，不阻塞调用方。
+
+        画像刷新这类「顺带做的事」绝不能让主接口等它、更不能把它带崩：所以这里持有任务
+        引用（避免被 GC 提前回收），并在结束时吞掉异常、只记日志。
+        """
+
+        async def _guard() -> None:
+            try:
+                await coro
+            except Exception:
+                log.warning("后台任务失败（不影响主流程）", exc_info=True)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_guard())
+        except RuntimeError:          # 没有事件循环（同步上下文）：放弃，主流程照常
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            return
+        self._tasks.append(task)
+
+        def _drop(t: asyncio.Task[None]) -> None:
+            if t in self._tasks:
+                self._tasks.remove(t)
+
+        task.add_done_callback(_drop)

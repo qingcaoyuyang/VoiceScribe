@@ -37,7 +37,7 @@ from src.config import Settings, load_settings
 from src.constants import ErrorCode
 from src.logging_setup import get_logger, setup_logging
 from src.pipeline.errors import VoiceScribeError
-from src.state import AppState
+from src.state import AppState, set_current
 from src.storage import db
 from src.util.crypto import CryptoError
 
@@ -78,6 +78,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = AppState(settings=s, log_file=log_file)
         await state.start()
         app.state.vs = state
+        # S7-new2：把当前状态挂到进程内，供「已定稿 → 自动刷新画像」这类后台钩子取用。
+        set_current(state)
         log.info(
             "VoiceScribe 启动 v%s port=%d data=%s ffmpeg=%s sherpa=%s",
             VS_VERSION,
@@ -90,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await state.stop()
+            set_current(None)
             log.info("VoiceScribe 已停止")
 
     app = FastAPI(

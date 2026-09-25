@@ -5,6 +5,7 @@
   overrides_json —— 用户对 MBTI 等的主观纠正，**重跑不覆盖**（合并视图时优先级更高）
   evidence_json  —— 生成元信息：语料覆盖、provider/model、告警、口径说明
   call_ids_json  —— 本次生成调用了哪几次大模型（前端据此逐条拉「交互记录」）
+  history_json   —— 版本轨迹（每版只存维度分与语料量）：雷达图的「上一版」与分数变化
 
 ⚠️ 本模块只做存取与合并；语料取样、统计与提示词都在 src/profile/ 里。
 """
@@ -24,8 +25,12 @@ log = get_logger(__name__)
 # 允许 upsert/update 写的列（防拼错列名 / 防注入；H10 只在本模块出现 SQL）
 _UPDATABLE: frozenset[str] = frozenset(
     {"content_json", "overrides_json", "evidence_json", "corpus_ms",
-     "llm_call_id", "call_ids_json", "generation", "cost_yuan", "status"}
+     "llm_call_id", "call_ids_json", "generation", "cost_yuan", "status",
+     "history_json"}
 )
+
+# 这几个列存的是 JSON 数组（默认值不同，不能和对象列共用 "{}"）
+_JSON_LIST_COLS: frozenset[str] = frozenset({"call_ids_json", "history_json"})
 
 
 def _dump(v: Any, default: str) -> str:
@@ -55,6 +60,7 @@ class ProfileRow:
     corpus_ms: int
     llm_call_id: str | None
     call_ids_json: str
+    history_json: str
     generation: int
     cost_yuan: float
     status: str
@@ -76,6 +82,13 @@ class ProfileRow:
 
     def call_ids(self) -> list[str]:
         return [str(x) for x in _load(self.call_ids_json, [])]
+
+    def history(self) -> list[dict[str, Any]]:
+        """版本轨迹（新的在前）。列缺失/脏数据 → 空表，调用方不必各自兜底。"""
+
+        raw = getattr(self, "history_json", "") or "[]"
+        rows = _load(raw, [])
+        return [r for r in rows if isinstance(r, dict)]
 
 
 def get_profile(sid: str) -> ProfileRow | None:
@@ -101,8 +114,8 @@ def upsert_profile(sid: str, **fields_in: Any) -> ProfileRow:
     for k in ("content_json", "overrides_json", "evidence_json"):
         if k in pairs:
             pairs[k] = _dump(pairs[k], "{}")
-    if "call_ids_json" in pairs:
-        pairs["call_ids_json"] = _dump(pairs["call_ids_json"], "[]")
+    for k in _JSON_LIST_COLS & pairs.keys():
+        pairs[k] = _dump(pairs[k], "[]")
     ts = now_sec()
     if get_profile(sid) is None:
         cols = ["speaker_id", "created_at", "updated_at", *pairs.keys()]

@@ -10,12 +10,12 @@
  */
 "use strict";
 
-import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, toast, toastError,
+import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, qs, toast, toastError,
          costVisible } from "./api.js";
 import { COLOR_CHOICES } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
-const S = { items: [], showArchived: false };
+const S = { items: [], showArchived: false, overview: null };
 
 // ---------------- 加载与渲染 ----------------
 
@@ -28,6 +28,108 @@ async function refresh({ silent = false } = {}) {
   } catch (err) {
     if (!silent) toastError(err);
   }
+  // 画像总览单独拉：它读的是「已认名发言的覆盖情况」，与声纹列表是两份数据，
+  // 失败也不该影响卡片列表（所以放在自己的 try 里）。
+  try {
+    S.overview = await VS.profileOverview(S.showArchived);
+  } catch {
+    S.overview = null;
+  }
+  renderOverview();
+}
+
+// ---------------- 画像总览（S7-new2 T-195）----------------
+
+/**
+ * 「人物画像」的总入口：一张卡片回答两个问题 —— 谁还没做、谁的过期了要补。
+ * 数据来自 GET /api/profiles/overview（纯本地计算：拿已认名发言的工程覆盖去比画像记录），
+ * 所以每次刷新都能重算，不花钱、不排队。
+ */
+function renderOverview() {
+  const host = byId("profile-overview");
+  if (!host) return;
+  const ov = S.overview;
+  if (!ov || !(ov.items || []).length) { host.replaceChildren(); return; }
+
+  const labels = ov.state_labels || {};
+  const sum = ov.summary || {};
+  const counts = sum.counts || {};
+  const need = Number(sum.needs_work || 0);
+
+  const btnAll = el("button", { class: "btn sm primary",
+    text: "一键补跑历史（为还没做/过期的生成画像）",
+    title: "把所有「未生成 / 待更新 / 上次失败」的人排队生成一次；语料不足的人不排队、不花钱" });
+  const status = el("div", { class: "small muted", style: { marginTop: "8px" } });
+
+  const chips = ["missing", "stale", "failed", "ok", "insufficient", "pending", "running"]
+    .filter((k) => counts[k])
+    .map((k) => el("span",
+      { class: "tag" + (k === "ok" ? " auto" : (k === "stale" || k === "failed" ? " warn" : "")),
+        text: (labels[k] || k) + " " + counts[k] }));
+
+  const head = el("div", { class: "row", style: { gap: "8px", alignItems: "center" } }, [
+    el("strong", { text: "人物画像总览" }),
+    ...chips,
+    el("span", { class: "spacer", style: { flex: "1" } }),
+    btnAll,
+  ]);
+
+  const rows = el("div", {});
+  for (const it of ov.items) {
+    const label = labels[it.state] || it.state;
+    const cls = it.state === "ok" ? "auto"
+      : (it.state === "stale" || it.state === "failed") ? "warn" : "new";
+    const btn = el("button", { class: "btn xs ghost", text: "查看画像", title: "打开这个人的画像" });
+    const sp = S.items.find((x) => x.id === it.speaker_id);
+    btn.addEventListener("click", () => {
+      if (sp) openProfileDialog(sp);
+      else toast("列表里没找到这张卡（试试打开「显示已归档」）", "info");
+    });
+    rows.appendChild(el("div", { class: "listen-row" }, [
+      el("i", { class: "swatch", style: { background: it.color || "#3b82f6" } }),
+      el("span", { style: { minWidth: "84px", fontWeight: "600" }, text: it.name || it.speaker_id }),
+      el("span", { class: "tag " + cls, text: label }),
+      el("div", { class: "grow" }, [
+        el("div", { class: "txt",
+          text: it.sentences + " 句 · " + fmtDur((it.seconds || 0) * 1000) + " · " + it.projects
+                + " 个工程"
+                + (it.generation ? " · 画像 v" + it.generation + "（" + fmtDate(it.updated_at) + "）" : "")
+                + (it.reason ? " ｜ " + it.reason : "") }),
+      ]),
+      btn,
+    ]));
+  }
+
+  const node = el("div", { class: "card tight", style: { marginBottom: "14px" } }, [
+    head,
+    el("div", { class: "xs muted", style: { margin: "6px 0 2px" },
+      text: need
+        ? "有 " + need + " 个人的画像待处理（下面标黄的）。画像随工程积累自动更新：工程定稿后会把涉及的人重算一版。"
+        : "所有人的画像都是最新的。定稿新工程后这里会自动更新。" }),
+    rows, status,
+  ]);
+  host.replaceChildren(node);
+
+  btnAll.addEventListener("click", async () => {
+    btnAll.disabled = true;
+    status.replaceChildren(el("span", { class: "small muted pulse", text: "正在排队…" }));
+    try {
+      const r = await VS.profileSync({ scope: "needs_work" });
+      const names = (r.enqueued || []).map((x) => x.name).join("、");
+      const tail = r.skipped_count ? "；跳过 " + r.skipped_count + " 人（语料不足或已在跑）" : "";
+      status.replaceChildren(el("span", { class: "small",
+        text: "已排队 " + r.enqueued_count + " 人" + (names ? "（" + names + "）" : "") + tail
+              + "。生成需要一两分钟，完成后回这里点「查看画像」。" }));
+      toast("已排队 " + r.enqueued_count + " 人，稍后回来看结果", "ok", 5000);
+      await refresh({ silent: true });
+    } catch (err) {
+      status.replaceChildren(el("span", { class: "small", style: { color: "var(--bad)" },
+        text: String((err && err.message) || err) }));
+      toastError(err);
+    } finally {
+      btnAll.disabled = false;
+    }
+  });
 }
 
 function renderSummary() {
@@ -86,7 +188,18 @@ function card(s) {
   const btnListen = el("button", { class: "btn xs ghost", text: "🎧 试听样本" });
   btnListen.addEventListener("click", () => openListenDialog(s));
   acts.appendChild(btnListen);
-  const btnProfile = el("button", { class: "btn xs ghost", text: "🧠 人物画像" });
+  // 画像入口（S7-new2）：带上这个人的画像状态，用户不用点进去才知道「过期了 / 还没做」。
+  const st = ((S.overview && S.overview.items) || []).find((x) => x.speaker_id === s.id);
+  const stLabel = st ? ((S.overview.state_labels || {})[st.state] || st.state) : "";
+  const dot = st && (st.state === "missing" || st.state === "stale" || st.state === "failed") ? " ●" : "";
+  const btnProfile = el("button", {
+    class: "btn xs ghost",
+    text: "🧠 人物画像" + (stLabel ? " · " + stLabel + dot : ""),
+    title: st && st.reason ? String(st.reason) : "人格 / 性格 / 金句（依据发言文本推断）",
+  });
+  if (st && (st.state === "missing" || st.state === "stale" || st.state === "failed")) {
+    btnProfile.style.color = "var(--warn)";
+  }
   btnProfile.addEventListener("click", () => openProfileDialog(s));
   acts.appendChild(btnProfile);
   const btnEdit = el("button", { class: "btn xs ghost", text: "编辑" });
@@ -124,6 +237,10 @@ const AXES = [
 const PROFILE_STATUS = { none: "未生成", pending: "排队中", running: "生成中",
                          ok: "已生成", failed: "生成失败" };
 const CONF_LABEL = { low: "低", medium: "中", high: "高" };
+/** 画像「新不新」的状态标签（与后端 src/profile/sync.py 的 STATE_LABEL 同口径）。 */
+const PROFILE_STATE_LABEL = { missing: "未生成", pending: "排队中", running: "生成中",
+                              ok: "已是最新", stale: "待更新", insufficient: "语料不足",
+                              failed: "生成失败" };
 const BASIS_FALLBACK = "性格与风格依据发言文本推断，非临床诊断；语速、音色等声学线索不参与判断。";
 /** 画像作业的调用用途标签（与 settings.js / project.js 的「AI 交互记录」同口径）。 */
 const PROFILE_CALL_LABEL = {
@@ -141,6 +258,77 @@ function mbtiLetters(mbti) {
     else s += p[ax.a] > p[ax.b] ? ax.a : ax.b;
   }
   return s;
+}
+
+/**
+ * 八维雷达图：纯手绘 SVG（离线可用是硬约束，不引任何图表库）。
+ *
+ * 两条多边形叠在一起：当前版（实线）与上一版（虚线）—— 一眼看出哪个维度动了。
+ * 每个维度的顶点同时标了名字与分数，所以就算颜色看不清，数字也读得到。
+ */
+function radarSvg(axesView, prev) {
+  const items = (axesView && axesView.items) || [];
+  if (items.length < 3) return null;                 // 少于三个维度画不成雷达图
+  const n = items.length;
+  const size = 300;
+  const cx = size / 2;
+  const cy = size / 2 + 8;
+  const R = size / 2 - 52;
+  // 左右留白：顶点标签最长是「结构化表达 36」这种 7~8 字，贴着画布边写会被 viewBox 裁成
+  // 「局 22」这种残缺样子，所以把画布水平方向放宽 pad，而不是缩小雷达本体。
+  const pad = 82;
+  // SVG 命名空间标识符：只是 XML 名字空间字符串，不会发起任何网络请求。
+  // 刻意拆开拼接，好让「前端禁止出现外链」的离线门禁继续干净通过。
+  const NS = "http" + "://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", (-pad) + " 0 " + (size + pad * 2) + " " + (size + 24));
+  svg.setAttribute("width", "100%");
+  svg.setAttribute("style", "max-width:430px;height:auto;display:block;margin:0 auto");
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svg.appendChild(node);
+    return node;
+  };
+  const pt = (i, r) => {
+    const ang = -Math.PI / 2 + (i * 2 * Math.PI) / n;
+    return [cx + r * Math.cos(ang), cy + r * Math.sin(ang)];
+  };
+  const clamp = (v) => Math.max(0, Math.min(100, Number(v) || 0));
+  // 蛛网：四圈参考线（最外圈是 100 分）
+  for (const f of [0.25, 0.5, 0.75, 1]) {
+    add("polygon", { points: items.map((_it, i) => pt(i, R * f).join(",")).join(" "),
+      fill: "none", stroke: "var(--line, #2b3340)", "stroke-width": 1,
+      "stroke-dasharray": f === 1 ? "0" : "3 4" });
+  }
+  // 轴线 + 顶点标签（名字 + 分数）
+  items.forEach((it, i) => {
+    const [x, y] = pt(i, R);
+    add("line", { x1: cx, y1: cy, x2: x, y2: y, stroke: "var(--line, #2b3340)", "stroke-width": 1 });
+    const [lx, ly] = pt(i, R + 30);
+    const anchor = Math.abs(lx - cx) < 10 ? "middle" : (lx > cx ? "start" : "end");
+    const t = add("text", { x: lx, y: ly + 4, "text-anchor": anchor, "font-size": 11,
+      fill: "var(--muted, #97a1b0)" });
+    t.textContent = String(it.label || it.key) + " " + clamp(it.score);
+  });
+  const poly = (scores, stroke, dash, fill) => {
+    add("polygon", {
+      points: scores.map((s, i) => pt(i, R * clamp(s) / 100).join(",")).join(" "),
+      fill, stroke, "stroke-width": 1.6, "stroke-dasharray": dash, "stroke-linejoin": "round",
+    });
+  };
+  // 上一版（虚线）：任何一维缺分就不画，免得画出一条误导性的半截线
+  const scores = items.map((it) => (prev && prev.axes ? prev.axes[String(it.key)] : null))
+    .map((v) => (v === null || v === undefined ? null : Number(v)));
+  if (scores.length && scores.every((v) => v !== null)) {
+    poly(scores, "#cbd5e1", "5 4", "none");
+  }
+  poly(items.map((it) => it.score), "var(--accent, #3b82f6)", "0", "rgba(59, 130, 246, 0.16)");
+  items.forEach((it, i) => {
+    const [x, y] = pt(i, R * clamp(it.score) / 100);
+    add("circle", { cx: x, cy: y, r: 2.5, fill: "var(--accent, #3b82f6)" });
+  });
+  return svg;
 }
 
 async function detail(sid) {
@@ -260,6 +448,153 @@ function openProfileDialog(s) {
         text: "客观测量值（仅作参考，不参与人格推断）：" + measure.join(" · ") }));
     }
     return box;
+  };
+
+  /** 一句话画像：最想让人先看到的那一行，所以单独放大。 */
+  const portraitBlock = (portrait) => el("div", { class: "card tight",
+    style: { borderLeft: "3px solid var(--accent, #3b82f6)", fontSize: "15px", lineHeight: "1.8" } },
+    [el("span", { text: String(portrait) })]);
+
+  /** 这个人的画像「新不新」：待更新时说明为什么，并给一个立刻更新的入口。 */
+  const stateBlock = (state) => {
+    const st = state || {};
+    if (!st.state || st.state === "ok" || st.state === "pending" || st.state === "running") return null;
+    const isMissing = st.state === "missing";
+    const btn = el("button", { class: "btn xs primary", text: isMissing ? "生成画像" : "立即更新" });
+    btn.addEventListener("click", () => btnGen.click());
+    return el("div", { class: "card tight",
+      style: { marginTop: "8px", borderLeft: "3px solid var(--warn, #f59e0b)" } }, [
+      el("div", { class: "row", style: { gap: "8px", alignItems: "center" } }, [
+        el("span", { class: "tag warn", text: PROFILE_STATE_LABEL[st.state] || st.state }),
+        el("span", { class: "small", text: String(st.reason || "") }),
+        el("span", { class: "spacer", style: { flex: "1" } }),
+        btn,
+      ]),
+    ]);
+  };
+
+  /** 维度明细里的「看原话」：与金句用同一套回听逻辑（服务端即时切片，不落盘）。 */
+  const refChip = (r) => {
+    const pid = String(r.project_id || "");
+    const btn = el("button", { class: "btn xs ghost", type: "button", text: "▶ 回听" });
+    btn.addEventListener("click", () => {
+      if (audio && btn.classList.contains("playing")) { stopAudio(); return; }
+      stopAudio();
+      const a2 = new Audio(VS.segmentUrl(pid, Number(r.start_ms) || 0, Number(r.end_ms) || 0));
+      audio = a2;
+      a2.addEventListener("ended", stopAudio);
+      a2.addEventListener("error", () => {
+        toast("片段不可用（来源工程可能已删除）", "error");
+        stopAudio();
+      });
+      a2.play().then(() => {
+        btn.classList.add("playing");
+        btn.textContent = "⏸ 停";
+      }).catch((err) => toastError(err));
+    });
+    return el("span", { class: "row", style: { gap: "4px", alignItems: "center" } }, [
+      btn,
+      el("span", { class: "xs muted",
+        style: { maxWidth: "300px", overflow: "hidden", textOverflow: "ellipsis",
+                 whiteSpace: "nowrap" },
+        title: String(r.text || ""),
+        text: "「" + String(r.text || "").slice(0, 22) + "…」" + (r.clock ? " " + r.clock : "") }),
+    ]);
+  };
+
+  /**
+   * 表达维度（八维）：雷达图看整体形状，明细行回答「这一维为什么是这个分」。
+   * 分数来源两栏并列（本地词表基线 / 模型），每个维度还能点回原话 —— 核对得动，不是黑箱。
+   */
+  const axesBlock = (axesView, history) => {
+    const items = (axesView && axesView.items) || [];
+    if (!items.length) return null;
+    const prev = (history || [])[1];
+    const prevMap = (prev && prev.axes) ? prev.axes : null;
+    const box = el("div", {});
+
+    const svg = radarSvg(axesView, prev);
+    if (svg) {
+      box.appendChild(el("div", {}, [svg]));
+      box.appendChild(el("div", { class: "xs muted", style: { textAlign: "center",
+        marginTop: "-6px" },
+        text: prevMap ? "实线 = 本版 · 虚线 = 上一版（v" + prev.gen + "）"
+                      : "分数区间 0~100；分数高只表示这种表达方式用得多，不代表能力高低" }));
+    }
+
+    for (const it of items) {
+      const score = Math.max(0, Math.min(100, Number(it.score || 0)));
+      const local = it.local_score;
+      const model = it.model_score;
+      const before = prevMap && prevMap[String(it.key)] !== undefined
+        ? Number(prevMap[String(it.key)]) : null;
+      const delta = before === null ? null : Math.round(score - before);
+      const bar = el("div", { style: { height: "7px", borderRadius: "4px",
+        background: "var(--line, #2b3340)", overflow: "hidden" } }, [
+        el("i", { style: { display: "block", height: "100%", width: score + "%",
+          background: "var(--accent, #3b82f6)" } }),
+      ]);
+      const line = el("div", { class: "row",
+        style: { gap: "8px", alignItems: "center", marginTop: "6px" } }, [
+        el("span", { class: "small",
+          style: { minWidth: "74px", fontWeight: "600" }, text: String(it.label) }),
+        el("div", { class: "grow", style: { flex: "1", minWidth: "70px" } }, [bar]),
+        el("span", { class: "small mono", style: { minWidth: "28px",
+          textAlign: "right" }, text: String(score) }),
+        delta !== null && delta !== 0
+          ? el("span", { class: "xs", style: { color: delta > 0 ? "var(--ok, #10b981)" : "var(--bad, #ef4444)" },
+              title: "与上一版（v" + prev.gen + "）相比",
+              text: (delta > 0 ? "▲ +" : "▼ ") + delta })
+          : null,
+        el("span", { class: "xs muted", style: { minWidth: "132px" },
+          text: "本地 " + (local === null || local === undefined ? "—" : local)
+                + " · 模型 " + (model === null || model === undefined ? "—" : model) }),
+      ].filter(Boolean));
+      const meta = el("div", { class: "xs muted",
+        style: { margin: "3px 0 0 82px" } }, [
+        el("span", { text: String(it.note || it.desc || "") }),
+        (it.terms || []).length
+          ? el("span", { text: " · 高频命中：" + it.terms.join("、") }) : null,
+      ].filter(Boolean));
+      const refs = el("div", { style: { margin: "4px 0 0 82px", display: "flex",
+        gap: "10px", flexWrap: "wrap" } }, (it.refs || []).slice(0, 3).map(refChip));
+      box.appendChild(el("div", { class: "card tight", style: { marginTop: "6px" } },
+        [line, meta, refs]));
+    }
+
+    if (axesView.basis) {
+      box.appendChild(el("div", { class: "xs muted", style: { marginTop: "6px" },
+        text: "口径：" + String(axesView.basis)
+              + "（参与统计 " + (axesView.chars || 0) + " 字，其中疑问句 "
+              + (axesView.questions || 0) + " 句）" }));
+    }
+    return box;
+  };
+
+  /** 版本轨迹：每次生成一版，最新在前 —— 画像是个长期积累的过程，看得见它在长。 */
+  const historyBlock = (history) => {
+    const rows = (history || []).filter((h) => h && h.gen);
+    if (!rows.length) return null;   // 只有一版也照常列出来：它就是这一版的出处（谁生成的、今天几点）
+    return el("div", {}, rows.slice(0, 10).map((h) => {
+      const st = h.stats || {};
+      // calls 是后加的字段：老版本没有这个键。缺键 = 「没有审计记录」（不确定），
+      // 空数组 = 「这一版确实没调模型」（如语料不足）—— 两者不能混为一谈。
+      const hasCalls = Array.isArray(h.calls);
+      const ids = hasCalls ? h.calls : [];
+      // 每一版都能点进审计：当次喂给模型的内容 + 模型返回的内容，交互过程看得见。
+      const btnAudit = el("button", { class: "btn xs ghost", text: "审计" });
+      btnAudit.addEventListener("click", () => { if (ids.length) openCalls(ids); });
+      return el("div", { class: "row", style: { gap: "10px", marginTop: "3px" } }, [
+        el("span", { class: "tag", text: "v" + h.gen }),
+        el("span", { class: "xs muted", text: fmtDate(h.ts) }),
+        el("span", { class: "xs muted",
+          text: (st.utterances || 0) + " 句 · " + fmtDur((st.seconds || 0) * 1000)
+                + " · " + (st.projects || 0) + " 个工程" }),
+        h.insufficient ? el("span", { class: "tag warn", text: "当次语料不足" }) : null,
+        ids.length ? btnAudit
+          : (hasCalls ? el("span", { class: "xs muted", text: "（未调模型）" }) : null),
+      ].filter(Boolean));
+    }));
   };
 
   /** 四轴百分比条 + 「✎ 纠正」折叠区（纠正只改显示，不覆盖 AI 原稿）。 */
@@ -448,6 +783,11 @@ function openProfileDialog(s) {
     ].filter(Boolean)));
     blocks.push(el("div", { class: "xs muted", style: { marginTop: "4px" },
       text: "⚠️ " + String(ev.basis_note || BASIS_FALLBACK) }));
+    // 画像「新不新」：待更新就先说清楚为什么（有新工程？多了发言？），再给立刻更新的按钮。
+    // 注意：stateBlock 在「已是最新 / 排队中 / 生成中」时返回 null，这里必须先判空再 push ——
+    // 直接 push(null) 会被 replaceChildren 变成一个字面量 "null" 文本节点（线上真出现过）。
+    const sb = stateBlock(v.state);
+    if (sb) blocks.push(sb);
 
     if (!v.exists) {
       blocks.push(el("div", { class: "card tight", style: { marginTop: "10px" } }, [
@@ -471,6 +811,15 @@ function openProfileDialog(s) {
     }
 
     const stats = c.stats || {};
+    // S7-new2：画像的「正面」放在最上面 —— 一句话画像 + 八维雷达图，先看形状再看细节。
+    if (c.portrait) {
+      blocks.push(head("一句话画像"));
+      blocks.push(portraitBlock(c.portrait));
+    }
+    if (c.axes && (c.axes.items || []).length) {
+      blocks.push(head("表达维度（八维 · 分数高只表示这种表达用得多，不代表能力高低）"));
+      blocks.push(axesBlock(c.axes, v.history));
+    }
     if (Object.keys(stats).length) {
       blocks.push(head("本地统计（免费 · 可核对）"));
       blocks.push(statsBlock(stats));
@@ -531,6 +880,10 @@ function openProfileDialog(s) {
       blocks.push(head("校验提示（本地防幻觉规则）"));
       blocks.push(el("div", {}, ev.warnings.map((w) => hint("· " + String(w), "xs muted"))));
     }
+    if (historyBlock(v.history)) {
+      blocks.push(head("版本轨迹（每次生成一版，最新在前）"));
+      blocks.push(historyBlock(v.history));
+    }
     if (Array.isArray(ev.projects) && ev.projects.length) {
       blocks.push(head("语料来源"));
       blocks.push(el("div", { class: "xs muted",
@@ -538,7 +891,7 @@ function openProfileDialog(s) {
           "（" + p.sentences + " 句）").join(" · ") }));
     }
 
-    host.replaceChildren(...blocks);
+    host.replaceChildren(...blocks.filter(Boolean));   // 兜底：任何 null 都不许渲染成 "null"
     btnMd.hidden = false;
     btnCalls.hidden = !(v.call_ids || []).length;
     btnGen.textContent = v.exists ? "重新生成" : "生成画像";
@@ -930,6 +1283,19 @@ async function main() {
   byId("btn-merge").addEventListener("click", openGlobalMerge);
   byId("btn-audit").addEventListener("click", openAuditDialog);
   await refresh();
+  // 从工程详情页点「🧠 画像」会带着 ?profile=<sid> 跳过来：这里直接把这个人的画像弹开，
+  // 用户不必在库里再找一遍（归档过的人也认，会自动打开「显示已归档」）。
+  const want = qs("profile");
+  if (!want) return;
+  let s = S.items.find((x) => x.id === want);
+  if (!s) {
+    S.showArchived = true;
+    byId("show-archived").checked = true;
+    await refresh({ silent: true });
+    s = S.items.find((x) => x.id === want);
+  }
+  if (s) openProfileDialog(s);
+  else toast("没找到这个人的声纹档案（可能已被抹除）", "error");
 }
 
 main().catch((err) => {

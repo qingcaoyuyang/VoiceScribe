@@ -19,6 +19,7 @@ import unicodedata
 from typing import Any
 
 from src.pipeline.errors import LlmBadJson
+from src.profile.axes import AXIS_SPECS
 from src.util.timefmt import ms_to_clock
 
 AXES: dict[str, tuple[str, str]] = {
@@ -34,6 +35,7 @@ MAX_VALUES = 6
 MAX_QUOTES = 10
 MAX_QUOTE_LIBRARY = 30      # 金句是**累积**的（每次重算把新抽到的并进来），所以另给一个总量上限
 MAX_CONSISTENCY = 5
+MAX_PORTRAIT = 200           # 「一句话画像」的硬上限（模型话痨是常态，截断比放任好）
 
 
 PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你会读到**同一个人**在若干场会议/对话里的全部发言
@@ -54,8 +56,18 @@ PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你�
    宁可少写，不要为了凑答案而编。
 7. 只输出 JSON，不要 Markdown 代码块，也不要任何解释文字。
 
+8. axes 是**八个表达维度**的 0~100 整数分。注意口径：分数高只表示「这种表达方式用得多」，
+   **不是能力高低**，也不是心理测量。请参照给出的本地基线（同一把尺子），只在你有把握时
+   偏离它 ±25 分以内；拿不准就贴着基线给。axes_note 里每个维度用**不超过 20 字**说明依据。
+9. portrait 是**一句话画像**：30~60 字，点出这个人最突出的特点，必须能从上面的发言里看出来，
+   不要堆形容词，不要「是一个非常优秀的人」这种废话。
+
 输出 JSON 结构（字段必须齐全；没有内容的数组就留空 []）：
-{"mbti": {"EI": {"E": 62, "I": 38}, "SN": {"S": 41, "N": 59},
+{"portrait": "一句话画像",
+ "axes": {"data": 62, "structure": 55, "decision": 70, "warmth": 40,
+          "risk": 35, "pragmatic": 78, "vision": 45, "inquiry": 30},
+ "axes_note": {"data": "开口就是数字", "inquiry": "很少提问"},
+ "mbti": {"EI": {"E": 62, "I": 38}, "SN": {"S": 41, "N": 59},
           "TF": {"T": 70, "F": 30}, "JP": {"J": 55, "P": 45},
           "confidence": "medium", "basis": "一句话说明判断依据"},
  "style": {"summary": "百字以内的沟通风格概述", "sentence": "句式特点",
@@ -66,17 +78,28 @@ PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你�
  "insufficient": false, "insufficient_reason": ""}"""
 
 
+def axis_legend() -> str:
+    """八个维度的口径说明（从 axes.AXIS_SPECS 生成，保证提示词与本地评分同一份定义）。"""
+
+    return "\n".join(
+        "- " + str(s["key"]) + " " + str(s["label"]) + "：" + str(s["desc"])
+        for s in AXIS_SPECS
+    )
+
+
 PROFILE_MAP_PROMPT = """这是这个人全部发言的其中一部分。只提取这一部分里的素材，不要下总结性结论。
 每条都带 cites（全局序号）。输出 JSON：
 {"style_clues": [{"text": "...", "cites": [1]}],
  "values": [{"text": "...", "cites": [1]}],
  "quotes": [{"text": "原文摘录", "why": "...", "cites": [1]}],
  "consistency": [{"text": "议题", "points": [{"text": "...", "cites": [1]}]}]}
+**不要**输出 portrait / axes / axes_note / mbti —— 那是合并阶段的活，分段里给分只会失真。
 同样只输出 JSON。"""
 
 
 PROFILE_REDUCE_PROMPT = """下面是**同一个人**的分段提取结果（已按顺序给出）。
-请合并去重，写出这个人完整的性格与沟通风格画像：MBTI 四轴百分比、风格、价值观、金句、观点时间线。
+请合并去重，写出这个人完整的性格与沟通风格画像：一句话画像、八个维度的分数、MBTI 四轴百分比、
+风格、价值观、金句、观点时间线。维度分请参照本地基线，不要因为分段里没提到就一律给 0。
 引用沿用分段结果里的全局序号，不要新增；金句必须是分段结果里**原文摘录**的那几句，不要改写。
 只写分段结果里出现过的事。直接输出与系统提示词同结构的 JSON。"""
 
@@ -164,12 +187,14 @@ def build_messages(
     proj_names: dict[str, str] | None = None,
     *,
     extra: str = "",
+    axis_hint: str = "",
 ) -> list[dict[str, str]]:
     """一次性归纳（语料不长时走这条路）。"""
 
     user = (
         "【本地统计（仅供背景参考，不得作为人格证据）】\n"
         + render_local(local)
+        + _axis_block(axis_hint)
         + "\n\n【这个人的全部发言】\n"
         + render_corpus(corpus, proj_names)
     )
@@ -179,6 +204,20 @@ def build_messages(
         {"role": "system", "content": PROFILE_SYSTEM_PROMPT},
         {"role": "user", "content": user},
     ]
+
+
+def _axis_block(hint: str) -> str:
+    """维度基线段落：把本地分与口径一起给模型，让它在一把尺子上打分。"""
+
+    if not hint:
+        return ""
+    return (
+        "\n\n【八个表达维度（请在同一把尺子上给 axes 分数）】\n"
+        + axis_legend()
+        + "\n本地词表基线：\n"
+        + hint
+        + "\n（分数高 = 这种表达方式用得多，不是能力评价。）"
+    )
 
 
 def build_map_messages(
@@ -204,6 +243,8 @@ def build_reduce_messages(
     partials: list[dict[str, Any]],
     local: dict[str, Any],
     proj_names: dict[str, str] | None = None,
+    *,
+    axis_hint: str = "",
 ) -> list[dict[str, str]]:
     """map-reduce 的 reduce 段：分段素材 → 最终画像 JSON。"""
 
@@ -213,6 +254,7 @@ def build_reduce_messages(
     )
     user = (
         "【本地统计（仅供背景参考，不得作为人格证据）】\n" + render_local(local)
+        + _axis_block(axis_hint)
         + "\n\n【分段提取结果】\n" + body
     )
     return [
@@ -338,6 +380,28 @@ def _clean_items(
     return out
 
 
+def _axes_scores(raw: Any, warns: list[str]) -> dict[str, int]:
+    """八维分数清洗：只收已知维度、夹到 0~100 的整数；缺项不补（本地分会顶上）。"""
+
+    if not isinstance(raw, dict):
+        if raw is not None:
+            warns.append("模型给的 axes 不是对象，八维分数已退回本地基线")
+        return {}
+    out: dict[str, int] = {}
+    bad = 0
+    for spec in AXIS_SPECS:
+        key = str(spec["key"])
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            if key in raw:
+                bad += 1
+            continue
+        out[key] = max(0, min(100, round(float(val))))
+    if bad:
+        warns.append("八维分数里有 " + str(bad) + " 项不是 0~100 的数字，已退回本地基线")
+    return out
+
+
 def _clean_consistency(raw: Any, valid: set[int], warns: list[str]) -> list[dict[str, Any]]:
     """观点时间线：每个议题至少要有一个「带引用的时间点」，否则整个议题丢弃。"""
 
@@ -385,6 +449,17 @@ def validate(data: Any, corpus: list[dict[str, Any]]) -> tuple[dict[str, Any], l
     valid_gids = {int(c["gid"]) for c in corpus}
     located = [(int(c["gid"]), _norm(str(c.get("text") or ""))) for c in corpus]
     content: dict[str, Any] = {}
+
+    portrait = data.get("portrait")
+    if isinstance(portrait, str) and portrait.strip():
+        content["portrait"] = portrait.strip()[:MAX_PORTRAIT]
+
+    # 八维分数先原样带出（只清洗不融合）：本地基线在 runner 里算，两边等权平均后才是最终分。
+    # 这样 validate() 仍然是纯函数、可单独测，也不依赖语料之外的任何东西。
+    scores = _axes_scores(data.get("axes"), warns)
+    notes = data.get("axes_note") if isinstance(data.get("axes_note"), dict) else {}
+    if scores or notes:
+        content["axes_model"] = {"scores": scores, "notes": notes}
 
     mbti = _mbti(data.get("mbti"), warns)
     if mbti is not None:
@@ -537,6 +612,8 @@ def to_markdown(content: dict[str, Any], speaker_name: str, meta: str = "") -> s
     lines: list[str] = ["# " + (speaker_name or "未命名") + " · 人物画像"]
     if meta:
         lines += ["", "> " + meta]
+    if content.get("portrait"):
+        lines += ["", "## 一句话画像", "", str(content["portrait"])]
     stats = content.get("stats") or {}
     if stats:
         lines += ["", "## 统计概览", "",
@@ -544,6 +621,25 @@ def to_markdown(content: dict[str, Any], speaker_name: str, meta: str = "") -> s
                   "- 累计时长：" + str(stats.get("seconds", 0)) + " 秒",
                   "- 语速：" + str(stats.get("wpm", 0)) + " 字/分",
                   "- 覆盖工程数：" + str(stats.get("projects", 0))]
+    axes = content.get("axes")
+    rows = axes.get("items") if isinstance(axes, dict) else None
+    if rows:
+        lines += ["", "## 表达维度（0~100，分数高只表示用得多，不代表能力高低）", "",
+                  "| 维度 | 综合 | 本地基线 | 模型 | 说明 |", "|---|---|---|---|---|"]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            local = row.get("local_score")
+            model = row.get("model_score")
+            lines.append(
+                "| " + str(row.get("label")) + " | " + str(row.get("score")) + " | "
+                + (str(local) if local is not None else "—") + " | "
+                + (str(model) if model is not None else "—") + " | "
+                + str(row.get("note") or row.get("desc") or "") + " |"
+            )
+        basis = axes.get("basis") if isinstance(axes, dict) else None
+        if isinstance(basis, str) and basis:
+            lines += ["", "　　" + str(basis)]
     if content.get("insufficient"):
         lines += ["", "## 数据不足", "",
                   str(content.get("insufficient_reason") or "语料太少，暂不做人格分析。")]

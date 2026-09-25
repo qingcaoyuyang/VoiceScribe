@@ -16,6 +16,7 @@ from src.api.schemas import ReplaceTextBody, UttBatchBody, UttPatchBody, UttRest
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
+from src.profile import sync as profile_sync
 from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
 from src.util.timefmt import ms_to_clock
 from src.voice import matcher
@@ -455,6 +456,9 @@ def _refresh_status(pid: str) -> None:
     target = "completed_need_review" if pending > 0 else "finalized"
     if proj.status != target:
         repo_projects.set_status(pid, target)
+        if target == "finalized":
+            # S7-new2：定稿后自动刷新画像（与 routes_speakers 的同名钩子同一套逻辑）。
+            profile_sync.kick_on_finalized(pid)
 
 
 # ---------------- 逐字稿导出（优化点2：txt / pdf，文件名 = 工程名）----------------

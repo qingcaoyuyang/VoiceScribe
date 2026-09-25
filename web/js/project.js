@@ -529,6 +529,16 @@ function speakerCard(c) {
     setFilter({ kind: "raw", value: c.speaker_raw });
   });
   acts.appendChild(btnJump);
+  // 画像入口（S7-new2）：认过名的人才有画像可看。画像住在声纹库里（跨工程累积的，
+  // 不属于单个工程），所以开新标签过去并自动弹开 —— 不打断正在核对逐字稿的上下文。
+  if (c.speaker_id) {
+    const btnProfile = el("button", { class: "btn sm ghost", text: "🧠 画像",
+      title: "看这个人的画像：一句话画像 + 八维雷达图 + 金句（依据发言文本推断）" });
+    btnProfile.addEventListener("click", () => {
+      window.open("/speakers.html?profile=" + encodeURIComponent(c.speaker_id), "_blank");
+    });
+    acts.appendChild(btnProfile);
+  }
   node.appendChild(acts);
   node.addEventListener("dblclick", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   return node;

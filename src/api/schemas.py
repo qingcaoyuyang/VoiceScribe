@@ -231,6 +231,21 @@ class ProfilePatchBody(BaseModel):
     reset: bool = False          # 恢复 AI 原值：清空全部 overrides（重跑不动 AI 产出）
 
 
+class ProfileSyncBody(BaseModel):
+    """POST /api/profiles/sync：批量补跑画像（S7-new2 T-195）。
+
+    scope 决定补哪些人：
+      needs_work → 未生成 + 待更新 + 上次失败（默认，也是「先把历史跑一遍」的意思）
+      missing    → 只补从来没生成过的
+      stale      → 只补有新语料、该重算的
+      all        → 连「已是最新」的一起重算（慎用，按 token 计费）
+    语料不足的人一律不进队列、不花钱，只在返回的 skipped 里说明原因。
+    """
+
+    scope: str = Field(default="needs_work", pattern="^(needs_work|missing|stale|all)$")
+    provider_id: str | None = None
+
+
 class SettingsPutBody(BaseModel):
     """PUT /api/settings：只接受 TUNABLE_KEYS 白名单里的键（H5：阈值集中管理）。"""
 

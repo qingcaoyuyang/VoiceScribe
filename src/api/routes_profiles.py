@@ -14,12 +14,13 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from src.api.schemas import ProfileBody, ProfilePatchBody, ok, vs
+from src.api.schemas import ProfileBody, ProfilePatchBody, ProfileSyncBody, ok, vs
 from src.constants import TaskKind
 from src.llm import registry as llm_registry
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, SpeakerNotFound
 from src.profile import runner as profile_runner
+from src.profile import sync as profile_sync
 from src.state import AppState
 from src.storage import repo_audit, repo_profiles, repo_speakers
 from src.storage.files import profile_md
@@ -41,11 +42,17 @@ def _view(sid: str, st: AppState, name: str) -> dict[str, Any]:
 
     exists = profile_md(st.settings.projects_dir, sid, create=False).exists()
     row = repo_profiles.get_profile(sid)
+    # 长期积累所需的两个附加视图：
+    #   state   —— 这个人的画像「新不新」，以及待更新时**为什么**（有新工程 / 多了发言）；
+    #   history —— 版本轨迹（新的在前），雷达图的「上一版虚线」与每维加减分都读它。
+    # 两者都算得出来且零费用，所以跟着画像一起下发，前端不必自己拼判断逻辑。
+    state = profile_sync.profile_state(sid)
     if row is None:
         return {"speaker_id": sid, "speaker_name": name, "exists": False,
                 "status": "none", "generation": 0, "call_ids": [],
-                "has_md_file": exists}
+                "has_md_file": exists, "state": state, "history": []}
     overrides = row.overrides()
+    call_ids = row.call_ids()
     return {
         "speaker_id": sid,
         "speaker_name": name,
@@ -55,14 +62,34 @@ def _view(sid: str, st: AppState, name: str) -> dict[str, Any]:
         "corpus_ms": row.corpus_ms,
         "cost_yuan": row.cost_yuan,
         "llm_call_id": row.llm_call_id,
-        "call_ids": row.call_ids(),
+        "call_ids": call_ids,
         "has_md_file": exists,
         "content": repo_profiles.apply_overrides(row.content(), overrides),
         "overrides": overrides,
         "evidence": row.evidence(),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
+        "state": state,
+        "history": _backfill_calls(row.history(), row.generation, call_ids),
     }
+
+
+def _backfill_calls(
+    history: list[dict[str, Any]], generation: int, call_ids: list[str]
+) -> list[dict[str, Any]]:
+    """给「早于 calls 字段」的历史版本补上审计入口：只有最新一版能补。
+
+    row.call_ids 记的就是最新一版的调用，所以 generation 对得上时可以直接填；
+    更早的版本调用记录本来就没存，保持缺省（前端显示为「无审计记录」而不是假装没调模型）。
+    """
+
+    if not history or not call_ids or "calls" in history[0]:
+        return history
+    if int(history[0].get("gen") or 0) != int(generation):
+        return history
+    head = dict(history[0])
+    head["calls"] = list(call_ids)
+    return [head, *history[1:]]
 
 
 @router.get("/api/speakers/{sid}/profile")
@@ -86,6 +113,11 @@ async def create_profile(
         raise InvalidRequest("这个人还没有已认名的发言，无法生成画像")
     b = body or ProfileBody()
     provider = llm_registry.resolve(st.settings, b.provider_id)
+    # 防重复计费：已经有画像作业在跑时不再排第二个。用户连点两下「生成画像」是常事，
+    # 而画像要跨工程汇总全量语料 —— 重复排队就是实打实的两倍 token 账单。
+    row = repo_profiles.get_profile(sid)
+    if row is not None and row.status in ("pending", "running"):
+        raise InvalidRequest("这个人已有一个画像作业在跑，等它跑完再看结果（避免重复计费）")
     # Provider 的选择先记在画像行的 evidence 里（tasks.ref_id 已用于 speaker_id）
     repo_profiles.upsert_profile(
         sid,
@@ -159,3 +191,44 @@ async def download_profile_markdown(request: Request, sid: str) -> Response:
     name = _safe_filename(str(sp.name), sid)
     return _download(body.encode("utf-8"), name + "-画像.md",
                      "text/markdown; charset=utf-8")
+
+
+# ---------------- 长期积累（S7-new2 T-195）：总览 / 批量补跑 ----------------
+
+@router.get("/api/profiles/overview")
+async def profiles_overview(request: Request, include_archived: bool = False) -> dict[str, Any]:
+    """声纹库里每个人的画像状态一览 —— 声纹库页顶部那张「画像总览」卡片的唯一数据源。
+
+    回答用户最常问的两句：**谁的画像还没做**、**为什么说它过期了**。纯本地计算，零费用。
+    """
+
+    vs(request)
+    data = profile_sync.overview(include_archived=include_archived)
+    data["state_labels"] = profile_sync.STATE_LABEL
+    return ok(data)
+
+
+@router.post("/api/profiles/sync")
+async def profiles_sync(
+    request: Request, body: ProfileSyncBody | None = None
+) -> dict[str, Any]:
+    """批量补跑画像（用户说的「先把历史的记录跑一次，为每个人生成画像」）。
+
+    语料不足的人**不入队、不花钱**，只列在 skipped 里说明原因 —— 这条规则写死在
+    src/profile/sync.batch 里，接口层不再各判一次。
+    """
+
+    st = vs(request)
+    b = body or ProfileSyncBody()
+    try:
+        result = await profile_sync.batch(st, scope=b.scope, provider_id=b.provider_id)
+    except ValueError as exc:
+        raise InvalidRequest(str(exc)) from None
+    repo_audit.record(
+        "profile_sync", target="画像批量补跑",
+        detail=("scope=" + b.scope + " 入队=" + str(result["enqueued_count"])
+                + " 跳过=" + str(result["skipped_count"])),
+    )
+    log.info("画像批量补跑 scope=%s 入队=%d 跳过=%d",
+             b.scope, result["enqueued_count"], result["skipped_count"])
+    return ok({**result, "scope": b.scope})

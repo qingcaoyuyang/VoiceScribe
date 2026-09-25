@@ -156,6 +156,11 @@ export const VS = {
   patchProfile: (sid, body) => api.patch(`/api/speakers/${sid}/profile`, body),
   /** 画像的 Markdown 资产（与界面上看到的是同一份渲染）。 */
   profileMarkdown: (sid) => downloadFile(`/api/speakers/${sid}/profile/markdown`, "画像.md"),
+  /** 画像总览（S7-new2）：每个人的画像状态 + 为什么待更新。纯本地计算，零费用。 */
+  profileOverview: (includeArchived = false) =>
+    api.get(`/api/profiles/overview?include_archived=${includeArchived}`),
+  /** 批量补跑画像（S7-new2）：scope = needs_work | missing | stale | all。 */
+  profileSync: (body = {}) => api.post("/api/profiles/sync", body),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),

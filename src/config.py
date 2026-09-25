@@ -57,6 +57,8 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "notes_prompt_template",
     "asr_channel",
     "auto_notes",
+    "profile_auto_update",
+    "profile_auto_create",
 )
 
 
@@ -128,6 +130,11 @@ class Settings:
     # S8a R8-5：流水线跑到终态后自动排一个纪要作业（没配 Provider 就静默跳过）
     auto_notes: bool = True
 
+    # S7-new2：工程定稿（声纹认完）后自动把涉及的人的画像排队刷新。
+    # 默认只更新「已经有画像」的人 —— 自动建档会在用户没打算做人格分析时也花钱，所以默认关。
+    profile_auto_update: bool = True
+    profile_auto_create: bool = False
+
     # S4 T-144：极速通道本期不接入（D3）。字段先留好，值只允许 standard，
     # 填 fast 会在 _validate 里被明确拒绝并说明原因 —— 不留一个「配了也没用」的哑开关。
     asr_channel: str = "standard"
@@ -187,6 +194,8 @@ class Settings:
             "notes_prompt_template": self.notes_prompt_template or "(内置默认)",
             "asr_channel": self.asr_channel,
             "auto_notes": self.auto_notes,
+            "profile_auto_update": self.profile_auto_update,
+            "profile_auto_create": self.profile_auto_create,
         }
 
 
@@ -273,6 +282,8 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         notes_prompt_template=_env("VS_NOTES_PROMPT_TEMPLATE", ""),
         asr_channel=_env("VS_ASR_CHANNEL", "standard"),
         auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
+        profile_auto_update=_as_bool(_env("VS_PROFILE_AUTO_UPDATE", "true"), True),
+        profile_auto_create=_as_bool(_env("VS_PROFILE_AUTO_CREATE", "false"), False),
     )
 
     if strict:

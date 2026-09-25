@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS speaker_profiles (
   corpus_ms      INTEGER NOT NULL DEFAULT 0,   -- 参与推断的发言总时长（数据不足判定）
   llm_call_id    TEXT,                         -- 最后一次（收尾）调用
   call_ids_json  TEXT NOT NULL DEFAULT '[]',   -- 本次生成的全部调用 id（交互记录）
+  history_json   TEXT NOT NULL DEFAULT '[]',   -- 版本轨迹：每版存维度分 + 语料量（雷达图对比）
   generation     INTEGER NOT NULL DEFAULT 0,   -- 第几次生成（每次重算 +1）
   cost_yuan      REAL NOT NULL DEFAULT 0,
   status         TEXT NOT NULL DEFAULT 'pending', -- pending | running | ok | failed

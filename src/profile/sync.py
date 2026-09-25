@@ -1,0 +1,314 @@
+"""画像的「长期积累」机制（S7-new2 T-195）：过期判定、总览、批量补跑、自动更新。
+
+画像不是一次性的：每来一个新工程、每次声纹认名有变动，这个人的语料就变了一份。
+所以这里回答三个问题：
+  1. **谁的画像过期了**（有新工程 / 新增发言没纳入）—— 纯计算，零费用、零网络；
+  2. **批量补跑**：用户在新机上（或补历史）一次把所有该生成的生成掉；
+  3. **自动更新**：工程定稿（声纹认完了）时，把它涉及的每个人的画像排队刷新。
+
+过期判定刻意**不用任何时间戳标记**，而是「当前语料覆盖的工程集合 vs 上次生成的记录」：
+标记位会漏（认名来回改、工程后来被删），而集合比对永远算得对，也没有要维护的状态。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from src.constants import TaskKind
+from src.logging_setup import get_logger
+from src.profile import runner as profile_runner
+from src.profile import stats
+from src.storage import repo_llm, repo_profiles, repo_projects, repo_speakers, repo_utterances
+
+log = get_logger(__name__)
+
+# 与 stats 同门槛：过不了就别排作业（否则只是白写一行「语料不足」）
+MIN_CORPUS_MS = stats.MIN_CORPUS_MS
+MIN_UTTERANCES = stats.MIN_UTTERANCES
+
+STALE_SENTENCE_RATIO = 1.2   # 同一批工程里又多出 20% 发言 → 也算该重算
+
+STATE_LABEL = {
+    "missing": "未生成",
+    "pending": "排队中",
+    "running": "生成中",
+    "ok": "已是最新",
+    "stale": "待更新",
+    "insufficient": "语料不足",
+    "failed": "生成失败",
+}
+
+
+def coverage(sid: str) -> dict[str, Any]:
+    """这个人的当前语料覆盖：工程集合 + 句数 + 时长（全部来自已认名的发言）。"""
+
+    rows = repo_utterances.all_by_speaker(sid)
+    per_project: dict[str, int] = {}
+    total_ms = 0
+    for r in rows:
+        pid = str(r.project_id)
+        per_project[pid] = per_project.get(pid, 0) + 1
+        total_ms += max(0, int(r.end_ms) - int(r.start_ms))
+    return {
+        "sentences": len(rows),
+        "seconds": round(total_ms / 1000),
+        "project_ids": sorted(per_project),
+        "per_project": per_project,
+        "enough": len(rows) >= MIN_UTTERANCES and total_ms >= MIN_CORPUS_MS,
+    }
+
+
+def _project_names(pids: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pid in pids:
+        proj = repo_projects.get_project(pid)
+        out[pid] = str(proj.name) if proj and proj.name else pid
+    return out
+
+
+def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, Any]:
+    """一个人的画像状态：未生成 / 待更新（说明为什么）/ 已是最新 / 语料不足 / 失败。
+
+    返回的 state 同时给界面标签与批量筛选用，避免前端各自拼一套判断。
+    """
+
+    cov = cov if cov is not None else coverage(sid)
+    row = repo_profiles.get_profile(sid)
+    base: dict[str, Any] = {
+        "sentences": cov["sentences"], "seconds": cov["seconds"],
+        "projects": len(cov["project_ids"]), "enough": cov["enough"],
+        "generation": int(row.generation) if row else 0,
+        "updated_at": int(row.updated_at) if row else 0,
+        "has_md": False, "stale": False, "reason": "", "new_projects": [],
+        "new_sentences": 0, "cost_yuan": float(row.cost_yuan) if row else 0.0,
+    }
+    # 顺序有意为之：**在跑 / 失败** 比「生成过没有」更该先说出口。首次生成时 generation
+    # 还是 0，若先判 generation，排队中的作业会显示成「未生成」——列表说没生成、点下去却
+    # 报「已有作业在跑」，用户看到的界面自相矛盾；首跑失败同理会被说成没生成过。
+    if row is not None and row.status in ("pending", "running"):
+        base["state"] = row.status
+        return base
+    if row is not None and row.status == "failed":
+        base["state"] = "failed"
+        base["reason"] = "上次生成失败，可重试"
+        return base
+    if row is None or int(row.generation or 0) == 0:
+        base["state"] = "missing"
+        base["reason"] = ("还没有画像" if cov["enough"]
+                          else "语料不足（需 ≥180 秒且 ≥20 句已认名发言）")
+        return base
+
+    evidence = row.evidence()
+    content = row.content()
+    recorded_pids = {
+        str(p.get("project_id"))
+        for p in (evidence.get("projects") or []) if isinstance(p, dict)
+    }
+    recorded_sentences = sum(
+        int(p.get("sentences") or 0)
+        for p in (evidence.get("projects") or []) if isinstance(p, dict)
+    )
+    new_pids = [p for p in cov["project_ids"] if p not in recorded_pids]
+    base["new_projects"] = [
+        {"project_id": p, "name": name, "sentences": cov["per_project"].get(p, 0)}
+        for p, name in _project_names(new_pids).items()
+    ]
+    base["new_sentences"] = max(0, cov["sentences"] - recorded_sentences)
+    base["covered_projects"] = len(recorded_pids)
+    base["covered_sentences"] = recorded_sentences
+
+    if content.get("insufficient") and not cov["enough"]:
+        base["state"] = "insufficient"
+        base["reason"] = "语料仍然不足，未调用模型（不产生费用）"
+        return base
+    if not cov["enough"]:
+        # 画像已经生成过，但后来语料被删/改少到门槛以下：不重算，只说明。
+        base["state"] = "insufficient"
+        base["reason"] = "当前语料已低于门槛，保留上一版结果"
+        return base
+    if not recorded_pids:
+        base["state"] = "stale"
+        base["reason"] = "这份画像没有记录语料来源，建议重算一次"
+        base["stale"] = True
+        return base
+    if new_pids:
+        base["state"] = "stale"
+        base["stale"] = True
+        base["reason"] = "有 " + str(len(new_pids)) + " 个新工程还没纳入画像"
+        return base
+    if cov["sentences"] > recorded_sentences * STALE_SENTENCE_RATIO and cov["sentences"]:
+        base["state"] = "stale"
+        base["stale"] = True
+        base["reason"] = "同一批工程里又新增了 " + str(base["new_sentences"]) + " 句发言"
+        return base
+    base["state"] = "ok"
+    return base
+
+
+def overview(*, include_archived: bool = False) -> dict[str, Any]:
+    """声纹库里每个人的画像状态一览（声纹库页的「画像总览」整块由它渲染）。"""
+
+    items: list[dict[str, Any]] = []
+    for sp in repo_speakers.list_speakers(include_archived=include_archived):
+        st = profile_state(sp.id)
+        items.append({"speaker_id": sp.id, "name": str(sp.name),
+                      "color": sp.color, "archived": bool(sp.archived), **st})
+    items.sort(key=lambda x: (x["state"] == "ok", -int(x["seconds"] or 0), x["name"]))
+    counts: dict[str, int] = {}
+    for it in items:
+        counts[str(it["state"])] = counts.get(str(it["state"]), 0) + 1
+    return {
+        "items": items,
+        "summary": {
+            "total": len(items),
+            "counts": counts,
+            "needs_work": sum(counts.get(k, 0) for k in ("missing", "stale", "failed")),
+            "ready": sum(1 for it in items if it.get("enough")),
+        },
+    }
+
+
+async def enqueue_profile(st: Any, sid: str, *, provider_id: str | None = None) -> str | None:
+    """给一个人排一次画像作业。有语料门槛与「已在跑」双重闸门 → 返回 task_id，否则 None。
+
+    ⚠️ 入队前先把 Provider 记进行 evidence（与单人生成走同一条路）：自动更新用的就是
+    用户在设置里选的默认 Provider，不会因为「没人在旁边点按钮」而用错模型。
+    """
+
+    cov = coverage(sid)
+    if not cov["enough"]:
+        return None
+    row = repo_profiles.get_profile(sid)
+    if row is not None and row.status in ("pending", "running"):
+        return None
+    anchor = profile_runner.anchor_project(sid)
+    if not anchor:
+        return None
+    from src.llm import registry as llm_registry
+
+    try:
+        provider = llm_registry.resolve(st.settings, provider_id)
+    except Exception as exc:      # 没配 Provider / 指定的那个被删了
+        log.info("画像入队跳过（无法解析 Provider）speaker=%s：%s", sid, exc)
+        return None
+    evidence = dict(row.evidence()) if row is not None else {}
+    evidence.update({"requested_provider_id": provider.id,
+                     "requested_provider_name": provider.name,
+                     "requested_model": provider.model})
+    repo_profiles.upsert_profile(sid, status="pending", evidence_json=evidence)
+    tid: str = await st.orchestrator.enqueue(anchor, kind=TaskKind.PROFILE.value, ref_id=sid)
+    return tid
+
+
+async def batch(st: Any, *, scope: str = "needs_work", provider_id: str | None = None) -> dict[str, Any]:
+    """批量补跑（用户说的「先把历史记录跑一次，为每个人生成画像」）。
+
+    scope：needs_work（未生成 + 待更新 + 失败）/ missing（只补没生成过的）/ all（全部重算）。
+    先按门槛筛一遍再入队 —— 语料不足的人**不排队、不花钱**，只列在 skipped 里说明原因。
+    """
+
+    want = {"needs_work": ("missing", "stale", "failed"),
+            "missing": ("missing",),
+            "stale": ("stale",),
+            "all": ("missing", "stale", "failed", "ok", "insufficient")}.get(scope)
+    if want is None:
+        raise ValueError("未知的 scope：" + str(scope))
+    enqueued: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for sp in repo_speakers.list_speakers():
+        state = profile_state(sp.id)
+        if state["state"] not in want:
+            continue
+        if not state.get("enough"):
+            skipped.append({"speaker_id": sp.id, "name": str(sp.name),
+                            "reason": state.get("reason") or "语料不足"})
+            continue
+        tid = await enqueue_profile(st, sp.id, provider_id=provider_id)
+        if tid:
+            enqueued.append({"speaker_id": sp.id, "name": str(sp.name),
+                             "task_id": tid, "from": state["state"]})
+        else:
+            skipped.append({"speaker_id": sp.id, "name": str(sp.name), "reason": "已在队列中"})
+    log.info("画像批量入队 scope=%s 入队=%d 跳过=%d", scope, len(enqueued), len(skipped))
+    return {"enqueued": enqueued, "skipped": skipped,
+            "enqueued_count": len(enqueued), "skipped_count": len(skipped)}
+
+
+def _speakers_in_project(pid: str) -> list[str]:
+    """这个工程里所有「已认名到某个声纹档案」的人（去重）。"""
+
+    seen: list[str] = []
+    for r in repo_utterances.all_by_project(pid):
+        sid = str(r.speaker_id or "")
+        if sid and sid not in seen:
+            seen.append(sid)
+    return seen
+
+
+async def on_project_finalized(st: Any, pid: str) -> dict[str, Any]:
+    """工程定稿（声纹认完了）→ 把它涉及的每个人的画像排队刷新。
+
+    为什么选「定稿」这个时机：认名还在来回改的时候重算，语料下一秒就变了，钱等于白花；
+    定稿意味着这一场的声音归属已经稳定，正好并进画像。
+
+    两道开关（设置页可关）：profile_auto_update 更新已有画像的人；
+    profile_auto_create 连没有画像的人也一起建档。都没开 → 什么都不做。
+    """
+
+    auto_update = bool(getattr(st.settings, "profile_auto_update", True))
+    auto_create = bool(getattr(st.settings, "profile_auto_create", False))
+    if not (auto_update or auto_create):
+        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0}
+    proj = repo_projects.get_project(pid)
+    if proj is None or str(proj.status) != "finalized":
+        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0}
+    if repo_llm.get_default_provider() is None and not repo_llm.list_providers():
+        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0,
+                "reason": "还没有配置模型（Provider），自动更新跳过"}
+
+    enqueued: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for sid in _speakers_in_project(pid):
+        sp = repo_speakers.get_speaker(sid)
+        if sp is None or sp.archived:
+            continue
+        state = profile_state(sid)
+        if state["state"] in ("pending", "running"):
+            continue
+        if state["state"] == "ok":
+            continue
+        if state["state"] == "missing" and not auto_create:
+            skipped.append({"speaker_id": sid, "name": str(sp.name),
+                            "reason": "还没有画像（未开启自动建档）"})
+            continue
+        if state["state"] == "insufficient" and not state.get("enough"):
+            continue
+        tid = await enqueue_profile(st, sid)
+        if tid:
+            enqueued.append({"speaker_id": sid, "name": str(sp.name),
+                             "task_id": tid, "from": state["state"]})
+    if enqueued:
+        log.info("工程定稿触发画像更新 project=%s 入队=%d", pid, len(enqueued))
+    return {"enqueued": enqueued, "skipped": skipped,
+            "enqueued_count": len(enqueued), "skipped_count": len(skipped)}
+
+
+def kick_on_finalized(pid: str) -> None:
+    """标注接口把工程刷成「已定稿」时喊一声 —— 同步、fire-and-forget、绝不抛异常。
+
+    为什么要有这一层：真正干活的 on_project_finalized 需要 AppState（编排器、设置里的
+    开关），而 _refresh_status 拿不到 Request。于是从进程内注册表取状态（src.state），
+    把协程丢给 AppState.spawn 后台跑：失败只写日志，标注接口该返回什么还返回什么。
+    """
+
+    from src import state as app_state
+
+    st = app_state.current()
+    if st is None:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:              # 同步上下文（脚本 / 测试直调）：不硬造事件循环
+        return
+    st.spawn(on_project_finalized(st, pid))
