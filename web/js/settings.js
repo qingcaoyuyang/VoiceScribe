@@ -12,7 +12,9 @@
  */
 "use strict";
 
-import { VS, dialog, el, fmtDate, fmtSize, initChrome, toast, toastError } from "./api.js";
+import {
+  VS, costVisible, dialog, el, fmtDate, fmtSize, initChrome, setCostVisible, toast, toastError,
+} from "./api.js";
 
 const byId = (id) => document.getElementById(id);
 
@@ -515,6 +517,36 @@ function openProviderDialog(existing, preset) {
 
 // ---------------- ③ 成本审计 ----------------
 
+/**
+ * 费用开关（T-190）：金额默认收起。用户反馈「总是显示意义不大」——
+ * 这里做成一个全站开关（localStorage），打开后工程列表/详情页/录制页一起显示。
+ * warnTag 是超预算预警，属于要盯的信号，不随开关隐藏（折叠时也留在外面）。
+ */
+function costToggleRow(warnTag) {
+  const btn = el("button", {
+    class: "btn ghost sm", type: "button",
+    title: "金额默认收起；打开后工程列表、详情页、录制页也会一起显示",
+    text: costVisible() ? "隐藏费用数字" : "显示费用数字",
+  });
+  btn.addEventListener("click", () => {
+    setCostVisible(!costVisible());
+    loadCosts();  // 重绘本卡：按钮文案与折叠页的展开态一起刷新
+  });
+  const row = el("div", { class: "row", style: { marginBottom: "8px" } }, [btn]);
+  if (warnTag) row.appendChild(warnTag);
+  return row;
+}
+
+/** 费用明细折叠壳：默认收起，展开状态跟开关走（隐藏时也允许临时摊开看一眼）。 */
+function costDetails(node) {
+  const d = el("details", {}, [
+    el("summary", { class: "small muted", text: "费用明细（逐笔）" }),
+    node,
+  ]);
+  d.open = costVisible();
+  return d;
+}
+
 async function loadCosts() {
   const host = byId("costs");
   try {
@@ -534,9 +566,18 @@ async function loadCosts() {
         text: "已超预算 ¥" + (month - budget).toFixed(3) }) : null,
     ].filter(Boolean));
     host.replaceChildren(head, aiRow);
+    // 开销数字整体收进 details；超预算预警留在外面，藏了它也看得见
+    const wrap = el("div", {}, [head, aiRow]);
+    const warnTag = c.over_budget ? el("span", {
+      class: "tag", style: { color: "var(--warn)" },
+      title: "本月 AI 花费已超预算；属于预警，不随费用开关隐藏",
+      text: "本月 AI 超预算 ¥" +
+        (Number(c.month_total_yuan || 0) - Number(c.monthly_budget_yuan || 0)).toFixed(3),
+    }) : null;
+    host.replaceChildren(costToggleRow(warnTag), costDetails(wrap));
     const recent = c.recent || [];
     if (!recent.length) {
-      host.appendChild(el("div", { class: "small muted", text: "尚无云端调用记录。" }));
+      wrap.appendChild(el("div", { class: "small muted", text: "尚无云端调用记录。" }));
       return;
     }
     const table = el("table", { class: "list" });
@@ -556,7 +597,7 @@ async function loadCosts() {
       ]));
     }
     table.appendChild(tb);
-    host.appendChild(table);
+    wrap.appendChild(table);
   } catch (err) {
     host.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
     toastError(err);

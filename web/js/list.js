@@ -7,7 +7,9 @@
  */
 "use strict";
 
-import { STATUS_LABEL, VS, dialog, el, fmtDate, fmtDur, fmtSize, initChrome, toast, toastError } from "./api.js";
+import {
+  STATUS_LABEL, VS, costVisible, dialog, el, fmtDate, fmtDur, fmtSize, initChrome, toast, toastError,
+} from "./api.js";
 import { miniBar } from "./progress.js";
 
 const byId = (id) => document.getElementById(id);
@@ -78,7 +80,8 @@ function card(p) {
       text: (p.source_ext || "").toUpperCase() || (p.source_kind === "video" ? "视频" : "音频"),
     }),
     el("span", { text: fmtDate(p.created_at) }),
-    p.cost_yuan ? el("span", { text: "¥" + Number(p.cost_yuan).toFixed(3) }) : null,
+    // T-190：金额默认收起（设置页可打开）
+    costVisible() && p.cost_yuan ? el("span", { text: "¥" + Number(p.cost_yuan).toFixed(3) }) : null,
   ]));
 
   const bar = el("div", {});

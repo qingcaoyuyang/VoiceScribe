@@ -9,14 +9,15 @@
  *      免得用户以为「它认得我」；
  *   2) **本地始终留一份 WAV**：云端断了、鉴权没过、用户中途暂停，录到的音频都不丢，
  *      随时能「保存为工程」补走 8 阶段流水线；
- *   3) 费用按**说出的话**算（暂停不计），1.0 元/小时，实时显示，拒绝「不知不觉花掉」。
+ *   3) 费用按**说出的话**算（暂停不计），1.0 元/小时；T-190 起默认收起（设置页可打开），
+ *      不再让金额一直占着屏幕。
  *
  * 为什么不用 MediaRecorder：它输出的是压缩容器（webm/ogg），而流式识别要的是裸 PCM，
  * 转码反而多一道失真；AudioWorklet 直接拿原始采样，最干净。
  */
 "use strict";
 
-import { VS, toast, toastError, fmtClock, initChrome, qs } from "/js/api.js";
+import { VS, costVisible, toast, toastError, fmtClock, initChrome, qs } from "/js/api.js";
 
 const TARGET_RATE = 16000;               // 流式识别只认 16k/16bit/单声道
 const FRAME_MS = 200;                    // 与后端 realtime_client.FRAME_MS 同口径
@@ -79,15 +80,19 @@ function setPhase(phase) {
 function render() {
   byId("rec-timer").textContent = fmtClock(Math.round(S.captured / TARGET_RATE * 1000));
   // 没连上云端（纯本地录制）时不能显示费用：那会儿一个字节都没上行，显示钱会吓人也不实。
-  if (!S.metered) {
-    byId("rec-cost").textContent = S.phase === "idle"
+  const costEl = byId("rec-cost");
+  if (!costVisible()) {
+    // T-190：默认不显示金额（用户反馈总是显示意义不大）；录制中干脆留白，避免误以为在计费
+    costEl.textContent = S.phase === "idle" ? "费用显示已关闭（设置页可打开）" : "";
+  } else if (!S.metered) {
+    costEl.textContent = S.phase === "idle"
       ? "实时转写按 " + PRICE_YUAN_PER_HOUR.toFixed(1) + " 元/小时计（暂停不计费）"
       : "本次未上行云端，无实时转写费用";
   } else {
     const min = S.captured / TARGET_RATE / 60;
     const yuan = S.sentMs ? S.sentMs / 3600000 * PRICE_YUAN_PER_HOUR
                           : min / 60 * PRICE_YUAN_PER_HOUR;
-    byId("rec-cost").textContent = "已产生费用 " + yuan.toFixed(3) + " 元";
+    costEl.textContent = "已产生费用 " + yuan.toFixed(3) + " 元";
   }
   byId("rec-level").style.width = Math.round(Math.min(1, S.level) * 100) + "%";
 

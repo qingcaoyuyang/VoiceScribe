@@ -14,7 +14,7 @@
 
 import {
   STATE_LABEL, STATUS_LABEL, VS, dialog, el, fmtClock, fmtDate, fmtDur, fmtSize,
-  initChrome, pidFromUrl, toast, toastError,
+  costVisible, initChrome, pidFromUrl, toast, toastError,
 } from "./api.js";
 import { createPlayer } from "./player.js";
 import { createProgressPanel } from "./progress.js";
@@ -348,7 +348,8 @@ function renderHeader() {
     el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
     btnHelp,
     pending ? el("span", { class: "tag candidate", text: pending + " 段待确认" }) : null,
-    p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
+    // T-190：金额默认收起，跟着设置页的开关走（超预算预警不受影响，见下）
+    costVisible() && p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
     // T-143 预算告警：只提示、不拦（正跑着的转写已经花过钱了，拦下来等于白花）
     S.costs && S.costs.over_budget ? el("span", {
       class: "tag", style: { color: "var(--warn)" },
@@ -802,7 +803,9 @@ function renderInfo() {
     ["待确认", (ms.candidate || 0) + " 段 · 新人 " + (ms.new || 0) + " 段"],
     ["云端模型", "Doubao-录音文件识别 2.0（ssd_version=" + (p.ssd_version || "300") + "）"],
     ["云端副本", p.tos_cleaned ? "已清理（处理完即删）" : "仍在中转桶"],
-    ["本工程费用", p.cost_yuan ? "¥" + Number(p.cost_yuan).toFixed(3) : "¥0（本地重算，未调用云端）"],
+    // 费用行跟随开关（T-190）；关掉时整行不占位置，信息面板更干净
+    ...(costVisible() ? [["本工程费用",
+      p.cost_yuan ? "¥" + Number(p.cost_yuan).toFixed(3) : "¥0（本地重算，未调用云端）"]] : []),
     ["磁盘占用", p.disk
       ? fmtSize(p.disk.total_bytes) + "（源 " + fmtSize(p.disk.source_bytes) +
         " · 播放音频 " + fmtSize(p.disk.audio_bytes) + "）"

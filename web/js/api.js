@@ -372,6 +372,28 @@ export function qs(name) {
   return new URLSearchParams(location.search).get(name);
 }
 
+// ---------------- 费用可见性开关（T-190）：默认收起，别再让数字刷屏 ----------------
+
+// 产品口径：金额是审计用的，不是随时要看的仪表盘。默认全站隐藏，用户在设置页
+// 打开一次即可（localStorage 记忆），所有页面（列表/详情/录制/成本审计）跟着一起变。
+// 超预算告警不受此开关影响：那是预警，不是例行数字。
+const COST_KEY = "vs_cost_visible";
+
+export function costVisible() {
+  try {
+    return localStorage.getItem(COST_KEY) === "1";
+  } catch {
+    return false;  // 隐私模式 / 禁用存储：按隐藏处理，绝不因此报错
+  }
+}
+
+export function setCostVisible(on) {
+  try {
+    localStorage.setItem(COST_KEY, on ? "1" : "0");
+  } catch { /* 存不下就只在本次会话生效 */ }
+  window.dispatchEvent(new CustomEvent("vs-cost-visible", { detail: !!on }));
+}
+
 /**
  * 顶栏健康指示灯：所有页面共用（H7：同源同端口，只探测 /api/health）。
  * 顺带把「服务不可达」变成一句人话，而不是让页面各处各自失败。

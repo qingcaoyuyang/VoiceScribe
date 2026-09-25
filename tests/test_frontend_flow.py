@@ -74,6 +74,32 @@ def test_no_external_urls_in_frontend() -> None:
     assert bad == [], f"前端出现外部引用：{bad}"
 
 
+def test_cost_display_is_opt_in() -> None:
+    """T-190：金额默认收起。开关只在 api.js 定义一次，各页面按它渲染，预警不受影响。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert "export function costVisible()" in api
+    assert "export function setCostVisible(" in api
+    assert 'const COST_KEY = "vs_cost_visible";' in api
+    assert 'localStorage.getItem(COST_KEY) === "1"' in api, "默认必须是隐藏（只有显式存 1 才显示）"
+
+    # 各处例行金额必须挂开关；漏一处就会「有的页面藏、有的页面露」
+    for js, needle in [
+        ("list.js", "costVisible() && p.cost_yuan"),
+        ("project.js", "costVisible() && p.cost_yuan"),
+        ("project.js", "...(costVisible() ? [[\"本工程费用\""),
+        ("record.js", "if (!costVisible())"),
+    ]:
+        text = (WEB / "js" / js).read_text(encoding="utf-8")
+        assert needle in text, f"{js} 未按 T-190 挂费用开关：{needle}"
+
+    settings = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+    assert "setCostVisible(!costVisible())" in settings, "设置页要有开关按钮"
+    assert 'el("details"' in settings, "明细要收进可展开的折叠块"
+    # 超预算预警是信号不是例行数字：开关关掉也得看得见，所以外层的 over_budget 判断必须留着
+    assert settings.count("over_budget") >= 2
+
+
 def test_js_dom_ids_exist_in_html() -> None:
     """JS byId("x") 引用的 id 必须在对应页面 HTML 里真实存在（含 wireToolbar 映射值）。"""
 

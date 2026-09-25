@@ -40,7 +40,8 @@
         <button class="btn ghost" id="btn-discard" disabled>放弃</button>
         <span class="spacer" style="flex:1;"></span>
         <span class="time-now" id="rec-timer">00:00</span>
-        <span class="small muted" id="rec-cost">已产生费用 0.00 元</span>
+        <!-- 文案由 record.js render() 填：T-190 起默认隐藏金额，这里不能写死一个数，免得闪一下 -->
+        <span class="small muted" id="rec-cost"></span>
       </div>
 
       <div class="row" style="margin-top:12px;">
