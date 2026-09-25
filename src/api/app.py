@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import sqlite3
@@ -17,8 +18,9 @@ import numpy
 import sherpa_onnx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from src import __version__ as VS_VERSION
 from src.api import (
@@ -44,6 +46,31 @@ from src.util.crypto import CryptoError
 log = get_logger(__name__)
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+
+
+class FreshStaticFiles(StaticFiles):
+    """静态托管：一律回源校验，避免浏览器把旧 JS/CSS 一直留在本地。
+
+    起因（真实故障）：前端改动后服务端发的确实已是新文件，但页面还是老样子。
+    根因是没有 Cache-Control —— 浏览器于是按 Last-Modified 做「启发式缓存」，
+    在一个不短的时间窗内直接吃本地副本，连问都不问服务端。
+
+    no-cache 不等于「不缓存」：它要求每次带上 If-None-Match 问一次，
+    没变就回 304（几乎零成本），变了就立刻拿到新内容。
+    本地开发的正确取舍：宁可每次多一次 304，也不要让用户看到已经改掉的界面。
+    """
+
+    def file_response(
+        self,
+        full_path: str | os.PathLike[str],
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        # 200 与 304 两条分支都要带这个头，否则浏览器下次又失去校验依据。
+        resp = super().file_response(full_path, stat_result, scope, status_code)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 def _ffmpeg_version() -> str | None:
@@ -216,7 +243,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(router)
 
     if WEB_DIR.is_dir():
-        app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+        app.mount("/", FreshStaticFiles(directory=str(WEB_DIR), html=True), name="web")
     return app
 
 

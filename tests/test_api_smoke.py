@@ -1603,3 +1603,28 @@ def test_cancel_finished_task_reports_not_cancelled(client: TestClient, pid: str
     db.init_db(st.settings.db_path)
     after = repo_projects.get_task(row.id)
     assert after is not None and after.status == "succeeded", "终态任务不得被取消改写"
+
+
+def test_static_assets_force_revalidation(client: TestClient) -> None:
+    """静态文件必须带 Cache-Control: no-cache —— 改完前端不该被浏览器旧缓存挡住。
+
+    真实故障：服务端发的确实是新 JS，页面还是老样子。根因是没有 Cache-Control 时，
+    浏览器按 Last-Modified 做启发式缓存，压根不回源。
+    带 no-cache 后每次都校验：没变回 304，变了拿新内容 —— 所以 200 与 304
+    两条分支都得带这个头，漏一条浏览器下次就没得比了。
+    """
+
+    r = client.get("/js/speakers.js")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "no-cache"
+    etag = r.headers["etag"]
+
+    # 拿同一个 ETag 再要一次：命中 304，且仍然带校验头（否则下次又失去依据）
+    again = client.get("/js/speakers.js", headers={"If-None-Match": etag})
+    assert again.status_code == 304
+    assert again.headers["cache-control"] == "no-cache"
+
+    # 首页 HTML 同理：它是每次打开页面的第一跳，缓存住就等于整个界面都旧了
+    html = client.get("/speakers.html")
+    assert html.status_code == 200
+    assert html.headers["cache-control"] == "no-cache"
