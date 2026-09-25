@@ -294,6 +294,22 @@ def _record(
     return cid
 
 
+def _timeout_reason(exc: httpx.TimeoutException, read_limit: float) -> str:
+    """超时要说清是**哪一段**超时，别把所有超时都写成「超过 N 秒未返回」。
+
+    真实踩过：连接阶段 15 秒超时（CONNECT_TIMEOUT_SEC）被落库成「超过 120 秒未返回」，
+    排查方向整个跑偏 —— 以为是模型回得慢去调 read 超时，其实连都没连上。
+    """
+
+    if isinstance(exc, httpx.ConnectTimeout):
+        return f"连不上（{CONNECT_TIMEOUT_SEC:.0f} 秒内没建立连接）—— 检查网络、代理或 base_url"
+    if isinstance(exc, httpx.WriteTimeout):
+        return f"发不出去（{read_limit:.0f} 秒内没能把请求体写完）"
+    if isinstance(exc, httpx.PoolTimeout):
+        return f"连接池排队超时（{read_limit:.0f} 秒）"
+    return f"超过 {read_limit:.0f} 秒没返回（可在 Provider 配置里调大超时）"
+
+
 async def chat(
     messages: list[dict[str, str]],
     *,
@@ -347,15 +363,13 @@ async def chat(
                 url, body = _url_and_body(p, messages, temp, mt, reasoning=False)
                 request_json = audit_json(body)
                 resp = await hc.post(url, json=body, headers=headers)
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
+        why = _timeout_reason(exc, timeout)
         cid = _record(p, purpose=purpose, project_id=project_id, request_json=request_json,
                       settings=settings, latency_ms=elapsed, status="timeout",
-                      error=f"超过 {timeout:.0f} 秒未返回")
-        raise LlmTimeout(
-            f"Provider「{p.name}」超过 {timeout:.0f} 秒没返回（可在 Provider 配置里调大超时）",
-            detail={"call_id": cid},
-        ) from None
+                      error=f"超时 [{type(exc).__name__}] {why}")
+        raise LlmTimeout(f"Provider「{p.name}」{why}", detail={"call_id": cid}) from None
     except httpx.HTTPError as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
         cid = _record(p, purpose=purpose, project_id=project_id, request_json=request_json,

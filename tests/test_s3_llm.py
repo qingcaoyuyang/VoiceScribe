@@ -277,6 +277,49 @@ def test_timeout_is_classified_as_timeout(
     assert repo_llm.list_calls()[0].status == "timeout"
 
 
+def test_connect_timeout_says_cannot_connect(
+    tmp_db: Path, test_settings: Settings, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """连接阶段超时不许写成「超过 N 秒未返回」。
+
+    真实踩过：15 秒连不上被落库成「超过 120 秒未返回」，排查方向被彻底带偏
+    （以为模型回得慢去调超时，其实连都没连上）。
+    """
+
+    p = _provider(test_settings)
+
+    def boom(req: Any) -> httpx.Response:
+        raise httpx.ConnectTimeout("too slow")
+
+    llm_transport(boom)
+    with pytest.raises(LlmTimeout) as ei:
+        asyncio.run(llm_client.chat([{"role": "user", "content": "x"}],
+                                    settings=test_settings, provider=p))
+    msg = str(ei.value)
+    assert "连不上" in msg and "15" in msg and "120" not in msg
+    row = repo_llm.list_calls()[0]
+    assert row.status == "timeout" and "ConnectTimeout" in (row.error or "")
+
+
+def test_read_timeout_reports_the_configured_limit(
+    tmp_db: Path, test_settings: Settings, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """读取超时才是「调大超时」能解决的那一类，报文里要带真实上限。"""
+
+    p = _provider(test_settings, timeout_sec=42)
+
+    def boom(req: Any) -> httpx.Response:
+        raise httpx.ReadTimeout("too slow")
+
+    llm_transport(boom)
+    with pytest.raises(LlmTimeout) as ei:
+        asyncio.run(llm_client.chat([{"role": "user", "content": "x"}],
+                                    settings=test_settings, provider=p))
+    msg = str(ei.value)
+    assert "没返回" in msg and "42" in msg and "连不上" not in msg
+    assert repo_llm.list_calls()[0].status == "timeout"
+
+
 def test_no_provider_configured_says_what_to_do(tmp_db: Path, test_settings: Settings) -> None:
     with pytest.raises(ProviderNotFound) as ei:
         registry.resolve(test_settings)
