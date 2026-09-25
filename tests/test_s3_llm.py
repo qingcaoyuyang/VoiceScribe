@@ -41,6 +41,7 @@ from src.storage.files import ProjectFiles
 from src.util.crypto import CryptoError, SecretBox
 from src.util.docxwriter import make_docx
 from src.util.ids import new_id
+from src.util.mdtext import md_to_blocks
 
 API_KEY_PLAINTEXT = "sk-ark-0123456789abcdef"
 GOOD_JSON: dict[str, Any] = {
@@ -655,3 +656,257 @@ def test_search_across_projects_and_empty_query(api: TestClient, s3_env: dict[st
 
     assert api.get("/api/search", params={"q": ""}).json()["data"]["total"] == 0
     assert api.get("/api/search", params={"q": "绝不存在的字符串zzz"}).json()["data"]["items"] == []
+
+
+# ---------------- S9：思考深度 / 空回复 / 模型清单 / md 资产 ----------------
+
+
+def test_chat_asks_for_high_reasoning_and_audits_it(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """S9：思考深度=高 → 请求带 reasoning_effort=high，且落进「AI 交互记录」。"""
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json=_chat_body("嗯"))
+
+    llm_transport(handler)
+    s = api_settings(api)
+    p = _provider(s, name="思考深度")
+    res = asyncio.run(llm_client.chat([{"role": "user", "content": "hi"}],
+                                      settings=s, provider=p, purpose="s9_reasoning"))
+
+    assert bodies[0]["reasoning_effort"] == "high"
+    assert bodies[0]["thinking"] == {"type": "enabled"}
+    assert bodies[0]["max_tokens"] >= 16384      # 4096 会被思考内容吃光（纪要失败的真因）
+    call = repo_llm.get_call(res.call_id)
+    assert call is not None and call.status == "ok"
+    params = json.loads(call.request_json)["params"]
+    assert params["reasoning_effort"] == "high" and params["thinking"] == {"type": "enabled"}
+    assert API_KEY_PLAINTEXT not in call.request_json
+
+
+def test_chat_downgrades_when_reasoning_params_are_rejected(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """不认思考参数的兼容口 → 第一次 400 照样落一条 error 记录，摘掉参数重发成功。"""
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        bodies.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(400, json={"error": {"message": "unknown parameter"}})
+        return httpx.Response(200, json=_chat_body("降级成功"))
+
+    llm_transport(handler)
+    s = api_settings(api)
+    p = _provider(s, name="不认思考参数")
+    res = asyncio.run(llm_client.chat([{"role": "user", "content": "hi"}],
+                                      settings=s, provider=p, purpose="s9_downgrade"))
+
+    assert res.text == "降级成功"
+    assert len(bodies) == 2 and "reasoning_effort" not in bodies[1]
+    rows = repo_llm.list_calls(provider_id=p.id, limit=10)
+    assert [r.status for r in rows] == ["ok", "error"]     # 最新在前：重发成功的那条
+    assert "思考参数" in (rows[1].error or "")
+
+
+def test_empty_content_with_only_reasoning_is_an_actionable_error(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """纪要「生成失败」的真因：思考内容吃光 max_tokens，正式回复是空串。
+
+    报错必须告诉用户「怎么改」，否则他只会看到失败两个字 —— 线上那次调用
+    f5eb47b7b6754b83983e3831b08ce14a 就是这样白跑了 21 秒。
+    """
+
+    llm_transport(lambda req: httpx.Response(200, json={
+        "choices": [{"message": {"role": "assistant", "content": "",
+                                 "reasoning_content": "先读逐字稿…配额全用在思考上了"},
+                     "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 3000, "completion_tokens": 4096, "total_tokens": 7096},
+    }))
+    s = api_settings(api)
+    p = _provider(s, name="思考吃光配额")
+    with pytest.raises(LlmError) as ei:
+        asyncio.run(llm_client.chat([{"role": "user", "content": "写纪要"}],
+                                    settings=s, provider=p, purpose="s9_empty"))
+    msg = str(ei.value)
+    assert "思考" in msg and "max_tokens" in msg and "32768" in msg and "length" in msg
+    latest = repo_llm.list_calls(provider_id=p.id, limit=1)
+    assert latest and latest[0].status == "error" and "思考" in (latest[0].error or "")
+
+
+def test_models_endpoint_lists_models_and_skips_audit(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """S9：模型名点一下就拉出来；元数据探测**不**落 llm_calls（没有 prompt、不计费）。"""
+
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        return httpx.Response(200, json={"data": [
+            {"id": "deepseek-flash", "name": "DeepSeek Flash", "context_window": 1048576,
+             "max_output_tokens": 393216,
+             "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}},
+            {"id": "deepseek-v4-pro"},
+            {"noid": True},
+        ]})
+
+    llm_transport(handler)
+    s = api_settings(api)
+    p = _provider(s, name="查模型", base_url="https://api.deepseek.com")
+    before = len(repo_llm.list_calls(provider_id=p.id, limit=500))
+    r = api.get("/api/llm/models", params={"provider_id": p.id})
+    assert r.status_code == 200, r.text
+    d = r.json()["data"]
+    assert [m["id"] for m in d["items"]] == ["deepseek-flash", "deepseek-v4-pro"]
+    assert d["items"][0]["context_window"] == 1048576
+    assert d["items"][0]["effort"]["default_level"] == "high"
+    assert seen == ["https://api.deepseek.com/models"]
+    assert len(repo_llm.list_calls(provider_id=p.id, limit=500)) == before
+
+
+def test_models_endpoint_falls_back_to_root_when_v1_missing(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """用户常把 base_url 写成 …/v1；有的服务只在根上挂 /models → 自动再试一次。"""
+
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        if req.url.path.endswith("/v1/models"):
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(200, json={"data": [{"id": "m-1"}]})
+
+    llm_transport(handler)
+    p = _provider(api_settings(api), name="v1 结尾", base_url="https://api.deepseek.com/v1")
+    r = api.get("/api/llm/models", params={"provider_id": p.id})
+    assert r.status_code == 200, r.text
+    assert [m["id"] for m in r.json()["data"]["items"]] == ["m-1"]
+    assert seen == ["https://api.deepseek.com/v1/models", "https://api.deepseek.com/models"]
+
+
+def test_models_endpoint_surfaces_http_error_with_hint(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """拉不到就给一条能照着做的提示（很多服务根本没挂 /models，允许手填）。"""
+
+    llm_transport(lambda req: httpx.Response(403, text="forbidden"))
+    p = _provider(api_settings(api), name="没挂 models")
+    r = api.get("/api/llm/models", params={"provider_id": p.id})
+    assert r.status_code >= 400 and "手填" in r.text
+
+
+def test_sanitize_md_cites_keeps_valid_and_drops_out_of_range() -> None:
+    """防幻觉规则1（Markdown 版）：越界角标删掉、合法角标保留、链接写法不误伤。"""
+
+    mixed = "  ".join(["- 结论甲[1]", "- 结论乙[99]", "[1](docs/05.md) 是文档链接"])
+    out, warns = prompts.sanitize_md_cites(mixed, {1, 2})
+    assert "结论甲[1]" in out and "[99]" not in out
+    assert "docs/05.md" in out and "[1](docs/05.md)" in out   # Markdown 链接不是角标
+    assert warns and "1 处" in warns[0]
+
+    clean, quiet = prompts.sanitize_md_cites("## 会议纪要 一句话", {1})
+    assert clean == "## 会议纪要 一句话"
+    assert any("没有任何引用角标" in w for w in quiet)   # 没角标本身也要如实告警
+
+
+def test_md_to_blocks_maps_headings_bullets_and_meta() -> None:
+    """S9：md 资产 → docx 段落块（不引第三方 md 库，只认我们自己规定的结构）。"""
+
+    md = "\n".join([
+        "# 月会 · 会议纪要",
+        "> 第 1 版 · 由 DeepSeek 于 2026-09-25 生成",
+        "",
+        "## 摘要",
+        "本次达成一致",
+        "### 产能爬坡",
+        "- 9 月切换产线 [1]",
+        "```",
+        "# 代码块里的井号不算标题",
+        "```",
+    ])
+    blocks = md_to_blocks(md)
+    assert blocks[0] == ("h1", "月会 · 会议纪要")
+    assert blocks[1][0] == "meta" and "第 1 版" in blocks[1][1]
+    assert ("h1", "摘要") in blocks and ("h2", "产能爬坡") in blocks
+    assert ("p", "· 9 月切换产线 [1]") in blocks
+    assert ("p", "# 代码块里的井号不算标题") in blocks
+    assert all(kind != "title" for kind, _ in blocks)   # title 由调用方补
+
+
+def test_notes_runner_writes_md_asset_with_version(
+    s3_env: dict[str, Any], llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """S9：md 正路 —— 模型直接回 Markdown，正文落库 + 落进工程目录 notes_vN.md。"""
+
+    pid = s3_env["pid"]
+    md = "，".join(["# 月会纪要 · 关键决议",
+                    "本次会议就产能爬坡达成一致：9 月起切换到新产线并输出排期表"])
+    llm_transport(lambda req: httpx.Response(200, json=_chat_body(md)))
+    note_id, ctx = _notes_ctx(s3_env["settings"], pid)
+    out = asyncio.run(notes_runner.run(ctx))
+
+    note = repo_llm.get_note(note_id)
+    assert note is not None and note.status == "ok"
+    body = note.markdown or ""
+    assert "关键决议" in body and f"第 {note.version} 版" in body
+    assert out["version"] == note.version and out["calls"] == 1
+    assert len(json.loads(note.call_ids_json)) == 1        # 审计：这一版由哪次调用产出
+    assert json.loads(note.content_json or "{}") == {}     # md 正路不落结构化 content
+
+    asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_md(note.version)
+    assert asset.exists() and asset.read_text(encoding="utf-8") == body
+
+
+def test_note_versions_increment_and_list_newest_first(
+    api: TestClient, s3_env: dict[str, Any]
+) -> None:
+    """S9：每次生成一个新版本号；清单里最新的排第一行（v 越大越新）。"""
+
+    pid = s3_env["pid"]
+    v1 = repo_llm.next_note_version(pid)
+    a = repo_llm.create_note(project_id=pid, version=v1, provider_id="x",
+                             provider_name="P", model="m")
+    assert repo_llm.next_note_version(pid) == v1 + 1
+    b = repo_llm.create_note(project_id=pid, version=v1 + 1, provider_id="x",
+                             provider_name="P", model="m")
+
+    items = api.get(f"/api/projects/{pid}/notes").json()["data"]["items"]
+    assert items[0]["id"] == b.id and items[0]["version"] == a.version + 1
+    assert {"version", "call_ids", "has_md_file"} <= set(items[0])
+    assert items[0]["call_ids"] == []
+
+
+def test_note_markdown_download_and_patch_syncs_asset(
+    api: TestClient, s3_env: dict[str, Any]
+) -> None:
+    """S9：md 能下载（附件名带工程名与版本号）；手工改 md 会同步进工程目录。"""
+
+    pid = s3_env["pid"]
+    note = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                                provider_id="x", provider_name="P", model="m")
+    repo_llm.update_note(note.id, status="ok", content_json="{}", markdown="# 初稿 一句话")
+
+    r = api.get(f"/api/notes/{note.id}/markdown")
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/markdown")
+    assert r.text == "# 初稿 一句话"
+    assert f"纪要-v{note.version}.md" in unquote(r.headers["content-disposition"])
+
+    patched = api.patch(f"/api/notes/{note.id}", json={"markdown": "# 改过的 一句话"})
+    assert patched.status_code == 200, patched.text
+    asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_md(note.version)
+    assert asset.read_text(encoding="utf-8") == "# 改过的 一句话"
+    assert api.get(f"/api/notes/{note.id}/markdown").text == "# 改过的 一句话"
+
+    empty = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                                 provider_id="x", provider_name="P", model="m")
+    assert api.get(f"/api/notes/{empty.id}/markdown").status_code >= 400   # 没正文就明确报错

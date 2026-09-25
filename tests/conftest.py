@@ -15,6 +15,7 @@ import asyncio
 import shutil
 import sqlite3
 import tempfile
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -136,11 +137,9 @@ def golden() -> Iterator[dict[str, Any]]:
     }
 
 
-@pytest.fixture(scope="module")
-def golden_copy(golden: dict[str, Any], request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
-    """golden 的**隔离副本**（每个测试模块一份，互不污染 session 级 golden）。
+def _copy_golden_tree(golden: dict[str, Any], suffix: str) -> dict[str, Any]:
+    """把 session 级 golden 复制成一份独立副本，并把全局 db 指过去。
 
-    会真实改库的用例（标注 / 改名 / 合并 / 撤销）必须用它，而不是直接用 golden_db。
     复制前先 WAL checkpoint(TRUNCATE) 落盘，再只拷主库文件（不拷 -wal/-shm），
     避免副本带着旧 WAL 出现「库与日志不一致」。
     """
@@ -148,7 +147,7 @@ def golden_copy(golden: dict[str, Any], request: pytest.FixtureRequest) -> Itera
     src_dir = Path(golden["data_dir"])
     from src.storage import db
 
-    work = src_dir.parent / (src_dir.name + "-" + request.module.__name__.rsplit(".", 1)[-1])
+    work = src_dir.parent / (src_dir.name + "-" + suffix)
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -163,11 +162,41 @@ def golden_copy(golden: dict[str, Any], request: pytest.FixtureRequest) -> Itera
     settings = _settings_for(work)
     db.close_thread_connection()
     db.init_db(settings.db_path)
+    return {"pid": GOLDEN_PID, "settings": settings, "data_dir": work}
 
-    yield {"pid": GOLDEN_PID, "settings": settings, "data_dir": work}
+
+def _drop_golden_copy(cfg: dict[str, Any]) -> None:
+    from src.storage import db
 
     db.close_thread_connection()
-    shutil.rmtree(work, ignore_errors=True)
+    shutil.rmtree(Path(cfg["data_dir"]), ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def golden_copy(golden: dict[str, Any], request: pytest.FixtureRequest) -> Iterator[dict[str, Any]]:
+    """golden 的**隔离副本**（每个测试模块一份，互不污染 session 级 golden）。
+
+    会真实改库的用例（标注 / 改名 / 合并 / 撤销）必须用它，而不是直接用 golden_db。
+    注意：同一模块内的用例共用这一份副本 —— 一旦有用例改了库，后面的用例看到的就是
+    被改过的形态。需要「刚跑完流水线」的初始形态时，用 pristine_golden（每个用例一份）。
+    """
+
+    cfg = _copy_golden_tree(golden, request.module.__name__.rsplit(".", 1)[-1])
+    yield cfg
+    _drop_golden_copy(cfg)
+
+
+@pytest.fixture
+def pristine_golden(golden: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """**用例级**的 pristine 副本：保证用例看到的是「刚跑完流水线」的初始形态。
+
+    模块级 golden_copy 会被同模块里先跑的用例改脏（例如 resolve apply_all 把整组认名），
+    于是「组里还有一批句子没认名」这类初始形态就消失了 —— 需要它的用例得自己拿一份新的。
+    """
+
+    cfg = _copy_golden_tree(golden, "pristine-" + uuid.uuid4().hex[:8])
+    yield cfg
+    _drop_golden_copy(cfg)
 
 
 @pytest.fixture

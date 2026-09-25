@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from src.config import TUNABLE_KEYS, Settings, apply_scene
 from src.constants import EMBED_DIM, MatchState, TaskKind
-from src.storage import db, repo_projects, repo_utterances
+from src.storage import db, repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import emb_to_blob
 
 
@@ -204,6 +204,19 @@ def client(golden_copy: dict[str, Any]) -> Iterator[TestClient]:
     db.close_thread_connection()
 
 
+@pytest.fixture
+def pristine_client(pristine_golden: dict[str, Any]) -> Iterator[TestClient]:
+    """跑在**没被本模块其他用例动过**的副本上 —— 才能看到「整组还没人认名」的初始形态。"""
+
+    from src.api.app import create_app
+
+    db.close_thread_connection()
+    db.init_db(pristine_golden['settings'].db_path)
+    with TestClient(create_app(pristine_golden['settings'])) as c:
+        yield c
+    db.close_thread_connection()
+
+
 def _data(resp: Any) -> Any:
     assert resp.status_code == 200, f'{resp.status_code} {resp.text[:400]}'
     body = resp.json()
@@ -337,3 +350,135 @@ def test_utt_view_exposes_recheck_flags(golden_copy: dict[str, Any]) -> None:
     flagged = [r for r in rows if r.recheck_flag]
     assert flagged, '黄金样本上复核应至少标出一句（否则阈值太钝）'
     db.close_thread_connection()
+
+
+# ---------------- S9：未认名句不隐身 + 单句建档 ----------------
+
+
+def _dur_ms(u: Any) -> int:
+    return int(u.seg_dur_ms or (u.end_ms - u.start_ms))
+
+
+def _longest(pid: str) -> Any:
+    return max(repo_utterances.all_by_project(pid), key=_dur_ms)
+
+
+def test_unnamed_count_exposes_half_named_groups(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """S9：「说话人2」这类组（长句认了名、短句留着 NULL）以前整组隐身。
+
+    现在卡片与接口都必须把它算出来 —— 用户在右侧清单里看得见「这一组还有 N 句没认名」。
+
+    必须用 pristine 副本：本模块更早的用例会 resolve(apply_all) 把整组认名，
+    那样「组里还剩一批没认名」的初始形态就没了（曾经因此出现只在这一条挂的假失败）。
+    """
+
+    pid = pristine_golden['pid']
+    # 先把组 1 里最长的一句认名 —— 造出「组里有人认了名、大批句子还挂着 NULL」的真实形态
+    # （线上就是这样：长句 auto 认了名，short_follow 的短句留空 →「说话人2」整组隐身）
+    g1 = repo_utterances.rows_by_speaker_raw(pid, 1)
+    assert not any(r.speaker_id for r in g1), 'pristine 副本里组 1 应该还没人认名'
+    target = max(g1, key=_dur_ms)
+    assert _dur_ms(target) >= 1500, '黄金样本组 1 应有一句够长的可建库片段'
+    sid = _data(pristine_client.post(f'/api/projects/{pid}/utterances/{target.id}/enroll',
+                                     json={'action': 'new', 'name': '半认名-张三',
+                                           'consent': True}))['speaker_id']
+
+    d = _data(pristine_client.get(f'/api/projects/{pid}/speakers'))
+    assert 'unlabeled_group_count' in d
+    for c in d['cards']:
+        rows = repo_utterances.rows_by_speaker_raw(pid, c['speaker_raw'])
+        assert c['unnamed_count'] == sum(1 for r in rows if not r.speaker_id)
+        # 口径只有一处：已认名 + 未认名 == 全部（不许两处各说各话）
+        assert c['named_count'] + c['unnamed_count'] == c['utterance_count'] == len(rows)
+    assert d['unlabeled_group_count'] == sum(1 for c in d['cards'] if c['unnamed_count'] > 0)
+    # 黄金样本里「说话人2」就是这种组：short_follow 短句全都没 speaker_id
+    c1 = next(c for c in d['cards'] if c['speaker_raw'] == 1)
+    assert c1['named_count'] == 1                       # 刚认名的那一句
+    assert c1['unnamed_count'] == c1['utterance_count'] - 1
+    assert c1['unnamed_count'] > 0                       # ← 关键：同一张卡上并存，不再隐身
+    assert d['unlabeled_group_count'] >= 1
+    assert any(s.utterance_id == target.id for s in repo_speakers.list_samples(sid))
+
+
+def test_enroll_single_utterance_new_then_confirm(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """S9：双击那一句就能给它建声纹 —— 新建人员 / 补进既有人员两条路都通。"""
+
+    pid = golden_copy['pid']
+    u = _longest(pid)
+    r = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                    json={'action': 'new', 'name': '单句-王小明', 'consent': True})
+    assert r.status_code == 200, r.text
+    d = _data(r)
+    assert d['action'] == 'new' and d['dur_ms'] == _dur_ms(u) >= 1500
+    sid = d['speaker_id']
+    sp = repo_speakers.get_speaker(sid)
+    assert sp is not None and sp.name == '单句-王小明'
+    # 这一句从此既是结论（speaker_id/manual），也是可复用样本
+    u2 = repo_utterances.get(u.id)
+    assert u2 is not None and u2.speaker_id == sid
+    assert u2.match_state == MatchState.MANUAL.value
+    assert any(s.utterance_id == u.id for s in repo_speakers.list_samples(sid))
+    assert repo_speakers.get_speaker(sid).sample_count >= 1  # type: ignore[union-attr]
+
+    # 同名再建 → 409（同名活跃档案唯一，提示改用合并）
+    dup = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                      json={'action': 'new', 'name': '单句-王小明', 'consent': True})
+    assert dup.status_code == 409 and '合并' in dup.text
+
+    # confirm：把第二句作为样本补进同一个人，中心只小幅挪一版
+    u3 = next(x for x in sorted(repo_utterances.all_by_project(pid), key=_dur_ms,
+                                reverse=True) if x.id != u.id)
+    before = repo_speakers.get_speaker(sid)
+    assert before is not None
+    r3 = client.post(f'/api/projects/{pid}/utterances/{u3.id}/enroll',
+                     json={'action': 'confirm', 'speaker_id': sid, 'consent': True})
+    assert r3.status_code == 200, r3.text
+    assert _data(r3)['action'] == 'confirm'
+    after = repo_speakers.get_speaker(sid)
+    assert after is not None and after.center_version == before.center_version + 1
+    assert after.sample_count == before.sample_count + 1
+    assert repo_utterances.get(u3.id).speaker_id == sid  # type: ignore[union-attr]
+
+
+def test_enroll_rejects_missing_consent_and_short_clip(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """S6/T-162：没勾同意不建档；短于下限的句子明确拒绝并说清下限（不静默失败）。"""
+
+    pid = golden_copy['pid']
+    u = _longest(pid)
+    row = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                      json={'action': 'new', 'name': '未勾同意', 'consent': False})
+    assert row.status_code == 400 and '同意' in row.text
+    assert repo_speakers.get_speaker_by_name('未勾同意') is None
+
+    shortest = min(repo_utterances.all_by_project(pid), key=_dur_ms)
+    if _dur_ms(shortest) < 1500:
+        bad = client.post(f'/api/projects/{pid}/utterances/{shortest.id}/enroll',
+                          json={'action': 'new', 'name': '太空', 'consent': True})
+        assert bad.status_code == 422 and '短' in bad.text
+        assert repo_speakers.get_speaker_by_name('太空') is None
+
+    # 入参本身不合法（action 只能是 new/confirm）→ 直接挡住，不进业务逻辑
+    weird = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                       json={'action': 'whatever', 'name': 'X', 'consent': True})
+    assert weird.status_code >= 400
+
+
+def test_enroll_unknown_speaker_or_utterance_is_404(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """确认时指向不存在的档案 / 不存在的句子 → 明确报错，不产生半个样本。"""
+
+    pid = golden_copy['pid']
+    u = _longest(pid)
+    ghost = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                        json={'action': 'confirm', 'speaker_id': 'nosuchid', 'consent': True})
+    assert ghost.status_code == 404
+    missing = client.post(f'/api/projects/{pid}/utterances/nosuchuid/enroll',
+                     json={'action': 'new', 'name': '无句', 'consent': True})
+    assert missing.status_code >= 400 and repo_speakers.get_speaker_by_name('无句') is None

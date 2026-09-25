@@ -25,6 +25,10 @@ def test_fresh_db_has_all_migrations(tmp_db: Path) -> None:
         ("speakers", "enc_version"),
         ("tasks", "kind"),
         ("tasks", "ref_id"),
+        # S9：思考深度档位 / 纪要版本号 / 每次生成的全部调用 id（审计）
+        ("llm_providers", "reasoning_effort"),
+        ("notes", "version"),
+        ("notes", "call_ids_json"),
     ]:
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         assert col in cols, f"{table}.{col} 缺失"
