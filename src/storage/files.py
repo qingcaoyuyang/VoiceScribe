@@ -357,3 +357,26 @@ def shrink_legacy_derived(projects_root: Path, *, apply: bool = False) -> dict[s
         "before_bytes": before_bytes,
         "after_bytes": before_bytes - freed_total if apply else before_bytes,
     }
+
+
+# ---------------- 人物画像资产（S7-new）----------------
+
+def profiles_dir(root: Path, *, create: bool = True) -> Path:
+    """人物画像的 Markdown 资产目录：data/profiles/。
+
+    画像跨工程（一个人常出现在多个工程里），挂到某个工程目录下都不合适，
+    所以与 data/tmp 平级；文件名用 speaker_id，避免中文名重名与路径事故。
+    create=False 用于「只查在不在」（读接口不该顺手建目录）。
+    """
+
+    d = Path(root).parent / "profiles"
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def profile_md(root: Path, speaker_id: str, *, create: bool = True) -> Path:
+    """某个人画像的 md 资产路径（不保证已存在）。"""
+
+    safe = "".join(ch for ch in str(speaker_id) if ch.isalnum() or ch in "-_")[:64] or "unknown"
+    return profiles_dir(root, create=create) / (safe + ".md")

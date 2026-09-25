@@ -224,6 +224,20 @@ def all_by_project(project_id: str) -> list[UttRow]:
     return [UttRow.from_row(r) for r in db.query(sql, (project_id,))]
 
 
+def all_by_speaker(speaker_id: str) -> list[UttRow]:
+    """某个人**跨全部工程**的发言（S7-new 画像语料）。
+
+    按 (project_id, seq) 排序：同一工程内保持时间顺序，工程之间按 id 聚拢 ——
+    画像要引用原句，所以必须带上 project_id 才能拼回听链接（跨工程聚合，不能只给 seq）。
+    """
+
+    from src.storage import db
+
+    sql = (f"SELECT {_COLS} FROM utterances WHERE speaker_id=? "
+           "ORDER BY project_id ASC, seq ASC")
+    return [UttRow.from_row(r) for r in db.query(sql, (speaker_id,))]
+
+
 def count_by_project(
     project_id: str,
     *,

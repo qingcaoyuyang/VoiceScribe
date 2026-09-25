@@ -147,6 +147,15 @@ export const VS = {
   eraseSpeaker: (sid) => api.post(`/api/speakers/${sid}/erase`, {}),
   /** 审计日志（T-164）：建档 / 确认 / 改派 / 合并 / 拆分 / 抹除 / 导出。 */
   auditLog: (limit = 100) => api.get(`/api/audit-log?limit=${limit}`),
+  // ---- S7-new：人物画像（人格/性格分析 + 金句沉淀）----
+  /** 读画像：没生成过也是 200，exists=false（前端据此显示「生成画像」）。 */
+  profile: (sid) => api.get(`/api/speakers/${sid}/profile`),
+  /** 入队一次画像生成；body.provider_id 省略 = 用设置里的默认 Provider。 */
+  createProfile: (sid, body = {}) => api.post(`/api/speakers/${sid}/profile`, body),
+  /** 用户纠正：只收 MBTI 四轴与性格概述（重跑不覆盖）。 */
+  patchProfile: (sid, body) => api.patch(`/api/speakers/${sid}/profile`, body),
+  /** 画像的 Markdown 资产（与界面上看到的是同一份渲染）。 */
+  profileMarkdown: (sid) => downloadFile(`/api/speakers/${sid}/profile/markdown`, "画像.md"),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),

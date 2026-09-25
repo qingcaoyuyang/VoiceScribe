@@ -244,3 +244,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+
+-- S7-new 人物画像（T-182）：声纹档案之上的人格 / 风格 / 价值观 / 金句沉淀。
+-- 硬边界（VoiceBase《需求文档》X2）：**只依据文本发言内容推断**，不基于声学信号（音高/
+-- 语速以外的副语言特征）下人格结论；MBTI 只给百分比区间 + 置信度，样本不足就标「数据不足」。
+-- 一人一行（upsert）：语料重算是「刷新当前画像」，用户的纠正留在 overrides_json，重跑不覆盖。
+-- 金句（quotes）刻意做**累积**：每次重算都把新抽到的并进 content_json，旧金句不丢。
+CREATE TABLE IF NOT EXISTS speaker_profiles (
+  speaker_id     TEXT PRIMARY KEY REFERENCES speakers(id) ON DELETE CASCADE,
+  content_json   TEXT NOT NULL DEFAULT '{}',   -- 本地统计 + LLM 归纳的完整画像
+  overrides_json TEXT NOT NULL DEFAULT '{}',   -- 用户纠正（MBTI 等），重跑不覆盖
+  evidence_json  TEXT NOT NULL DEFAULT '{}',   -- 生成元信息 / 语料覆盖 / 告警
+  corpus_ms      INTEGER NOT NULL DEFAULT 0,   -- 参与推断的发言总时长（数据不足判定）
+  llm_call_id    TEXT,                         -- 最后一次（收尾）调用
+  call_ids_json  TEXT NOT NULL DEFAULT '[]',   -- 本次生成的全部调用 id（交互记录）
+  generation     INTEGER NOT NULL DEFAULT 0,   -- 第几次生成（每次重算 +1）
+  cost_yuan      REAL NOT NULL DEFAULT 0,
+  status         TEXT NOT NULL DEFAULT 'pending', -- pending | running | ok | failed
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);

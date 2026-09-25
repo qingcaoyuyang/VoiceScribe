@@ -486,6 +486,11 @@ class TaskOrchestrator:
             from src.notes import runner
 
             job_run = runner.run
+        elif kind == TaskKind.PROFILE.value:
+            stage = STAGE_PROFILE
+            from src.profile import runner as profile_runner
+
+            job_run = profile_runner.run
         else:
             self._job_failed(
                 ctx,

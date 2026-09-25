@@ -39,6 +39,7 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "notes",
     "consents",
     "audit_log",
+    "speaker_profiles",
 )
 
 

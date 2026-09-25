@@ -251,6 +251,17 @@ class NotesFailed(VoiceScribeError):
     status_code = 502
 
 
+class ProfileFailed(VoiceScribeError):
+    """人物画像生成失败（本地统计或大模型归纳任一步出问题）。
+
+    与纪要同口径：失败只标任务 + 画像行 failed，**不改工程状态、不写 last_stage**。
+    """
+
+    error_code = ErrorCode.PROFILE_FAILED
+    retryable = True
+    status_code = 502
+
+
 class ConsentRequired(VoiceScribeError):
     """S6：建档/录样本前必须勾选知情同意。"""
 

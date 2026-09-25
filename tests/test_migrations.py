@@ -29,6 +29,11 @@ def test_fresh_db_has_all_migrations(tmp_db: Path) -> None:
         ("llm_providers", "reasoning_effort"),
         ("notes", "version"),
         ("notes", "call_ids_json"),
+        # S7-new：人物画像表（新表，新库直接建好；老库由 schema.sql 的 CREATE IF NOT EXISTS 补齐）
+        ("speaker_profiles", "speaker_id"),
+        ("speaker_profiles", "content_json"),
+        ("speaker_profiles", "overrides_json"),
+        ("speaker_profiles", "call_ids_json"),
     ]:
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         assert col in cols, f"{table}.{col} 缺失"

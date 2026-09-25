@@ -609,6 +609,8 @@ async function loadCosts() {
 const PURPOSE_LABEL = {
   connectivity_test: "连通测试", notes_map: "纪要·分段要点",
   notes_reduce: "纪要·合并成稿", notes_minutes: "纪要·一次成稿",
+  profile_map: "画像·分段取素材", profile_reduce: "画像·合并成稿",
+  profile_final: "画像·一次成稿",
 };
 
 /** 只读回看 AI 到底看到了什么、回了什么（T-125）。projectId 省略 → 全部工程。 */

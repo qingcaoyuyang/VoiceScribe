@@ -215,6 +215,22 @@ class NotePatchBody(BaseModel):
     markdown: str | None = None
 
 
+class ProfileBody(BaseModel):
+    """POST /api/speakers/{sid}/profile：不传 provider_id 就用默认 Provider。"""
+
+    provider_id: str | None = None
+
+
+class ProfilePatchBody(BaseModel):
+    """用户对画像的主观纠正（S7-new R7-10）：目前只开放 MBTI 四轴与性格概述。
+
+    刻意收窄可改范围 —— 画像若能被随便改成「自述」，就不再是 AI 分析结果了。"""
+
+    mbti: dict[str, Any] | None = None
+    summary: str | None = None
+    reset: bool = False          # 恢复 AI 原值：清空全部 overrides（重跑不动 AI 产出）
+
+
 class SettingsPutBody(BaseModel):
     """PUT /api/settings：只接受 TUNABLE_KEYS 白名单里的键（H5：阈值集中管理）。"""
 
