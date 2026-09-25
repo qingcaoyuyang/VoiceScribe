@@ -106,6 +106,10 @@ export const VS = {
   batchReassign: (pid, body) => api.post(`/api/projects/${pid}/utterances/reassign`, body),
   /** 撤销/重做的唯一写库入口（S1 T-103）：只写请求体里出现过的列。 */
   restoreUtterances: (pid, items) => api.post(`/api/projects/${pid}/utterances/restore`, { items }),
+  /** 拿**这一句**建声纹（S9）：action = "new"（新建人员，name 必填）| "confirm"（补进既有人员）。
+   *  两者都会把这段声音写进本地声纹库，所以 consent 必须为 true。 */
+  enrollUtterance: (pid, uid, body) =>
+    api.post(`/api/projects/${pid}/utterances/${uid}/enroll`, body),
   /** 工程目录（优化点5）：reveal=true 时后端在 Finder 中显示（仅 macOS）。 */
   openFolder: (pid, reveal = false) =>
     api.post(`/api/projects/${pid}/open-folder${reveal ? "?reveal=1" : ""}`, {}),
@@ -170,6 +174,12 @@ export const VS = {
   deleteProvider: (pid) => api.del(`/api/llm/providers/${pid}`),
   /** mode = "ping"（连通+鉴权）| "json"（结构化输出能力，纪要强依赖）。 */
   testProvider: (pid, mode) => api.post(`/api/llm/providers/${pid}/test`, { mode }),
+  /** 拉 Provider 的模型清单（S9）：openai_compatible → /models，ollama → /api/tags。
+   *  不传 providerId 就用默认 Provider；拉不到时用户可以手填模型名（后端不拦）。 */
+  llmModels: (providerId) =>
+    api.get("/api/llm/models" + (providerId ? `?provider_id=${providerId}` : "")),
+  /** 设为默认模型（S9）：默认只能有一个，后端负责把其余的置 0。 */
+  setDefaultProvider: (providerId) => api.put(`/api/llm/providers/${providerId}`, { is_default: true }),
 
   // ---- S3：AI 交互记录（T-125）----
   llmCalls: (params = {}) => {
@@ -188,6 +198,8 @@ export const VS = {
   createNote: (pid, body = {}) => api.post(`/api/projects/${pid}/notes`, body),
   patchNote: (nid, body) => api.patch(`/api/notes/${nid}`, body),
   deleteNote: (nid) => api.del(`/api/notes/${nid}`),
+  /** 某一版纪要的 Markdown 资产（S9）：优先读工程目录里的 notes_v<N>.md。 */
+  noteMarkdown: (nid) => downloadFile(`/api/notes/${nid}/markdown`, "纪要.md"),
   /** 纪要以 docx 导出（T-131）：只导最近一版 status=="ok" 的成稿。 */
   exportNotesDocx: (pid) =>
     downloadFile(`/api/projects/${pid}/export/notes.docx`, "纪要.docx"),

@@ -72,9 +72,12 @@
       <section class="card" style="grid-column:1 / -1;">
         <h2 style="margin-top:0;">纪要大模型（Provider）</h2>
         <p class="small muted">
-          纪要由你自己的大模型生成，只需一个兼容 OpenAI 的地址。密钥用 AES-GCM 加密落库，
-          界面只显示打码摘要，交互记录里也只有请求体（不含 Authorization 头）。
-          「测试 JSON」是关键一步：能聊天但吐不出合法 JSON 的模型，纪要会失败。
+          纪要由你自己的大模型生成。要你填的就 5 项：名称、协议、base_url、API Key、模型名。
+          模型名不用手抄 —— 点「查询模型」从服务端拉清单挑一个（拉不到也能手填）。
+          配了多个 Provider 时，列表里带「默认」标签的那个就是没指定模型时的兜底；
+          生成纪要时可以单独挑一个模型，不影响这里的默认值。
+          思考深度固定「高」、max_tokens 按 32768 给足，这些都不用你操心。
+          密钥用 AES-GCM 加密落库，界面只显示打码摘要，交互记录里也只有请求体（不含 Authorization 头）。
         </p>
         <div id="providers"></div>
         <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">

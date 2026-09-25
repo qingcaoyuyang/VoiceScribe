@@ -10,6 +10,7 @@
  * 三个入口：
  *   openSpeakerDialog  整个说话人组（apply_all=true，批量认名/建档）
  *   openUttDialog      单句改派（→ match_state=manual, corrected=1）
+  *   openUttDialog      单句改判（→ match_state=manual, corrected=1）或 单句建档（S9）
  *   openTextDialog     单句改文字
  */
 "use strict";
@@ -418,8 +419,99 @@ export async function openUttDialog(o) {
   }
   body.appendChild(listHost);
 
+  // ---- S9：单句建档 ----
+  // 为什么要有这一块：整组认名时短句会被有意留空 speaker_id（short_follow 策略），于是
+  // 「说话人 2」这种组在右侧卡片上顶着别人的名字，逐字稿里却满屏是「说话人 2」——
+  // 用户听清这一句是谁，就该能就地建档，而不必先去找同组里更长的一句。
+  const durMs = Math.max(0, Number(utt.end_ms || 0) - Number(utt.start_ms || 0));
+  const enrollHost = el("div", { style: { marginTop: "12px", borderTop: "1px solid var(--line)", paddingTop: "10px" } });
+  enrollHost.appendChild(el("div", { class: "small muted", style: { marginBottom: "6px" },
+    text: "或者，直接用这一句建声纹（不必先去找同组更长的一句）：" }));
+  const btnEnrollNew = el("button", { class: "btn xs", type: "button", text: "＋ 新建人员" });
+  const btnEnrollAdd = el("button", { class: "btn xs ghost", type: "button", text: "存为既有人员的样本" });
+  enrollHost.appendChild(el("div", { class: "row", style: { gap: "6px" } }, [btnEnrollNew, btnEnrollAdd]));
+  if (durMs > 0 && durMs < 1500) {
+    enrollHost.appendChild(el("div", { class: "xs", style: { color: "var(--warn)", marginTop: "6px" },
+      text: "⚠ 这一句只有 " + (durMs / 1000).toFixed(1) + "s（短于默认建库下限 1.5s）—— 建档很可能被拒绝，" +
+        "建议改挑同组里更长的一句。" }));
+  }
+  const enrollForm = el("div", {});
+  enrollHost.appendChild(enrollForm);
+  body.appendChild(enrollHost);
+
+  /** 展开建档小表单：new = 用这一句建新人员；confirm = 把这一句补进既有人员。 */
+  const openEnrollForm = (mode) => {
+    const errBox = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "6px" } });
+    const nameInput = el("input", { type: "text", placeholder: "姓名 / 代号（例：张总、说话人2-李工）" });
+    const spkSel = el("select", {});
+    for (const s of lib) spkSel.appendChild(el("option", { value: s.id, text: s.name }));
+    const consent = el("input", { type: "checkbox" });
+    const picked = { color: COLOR_CHOICES[0] };
+    const swatches = el("div", { class: "row", style: { gap: "4px" } },
+      COLOR_CHOICES.map((c) => {
+        const b = el("i", { style: { background: c, width: "16px", height: "16px", cursor: "pointer",
+          borderRadius: "3px" } });
+        b.addEventListener("click", () => {
+          picked.color = c;
+          for (const n of swatches.children) n.style.outline = "";
+          b.style.outline = "2px solid var(--fg)";
+        });
+        return b;
+      }));
+    swatches.children[0].style.outline = "2px solid var(--fg)";
+    const rows = [];
+    if (mode === "new") {
+      rows.push(el("div", { class: "field" }, [el("span", { text: "姓名" }), nameInput]));
+      rows.push(el("div", { class: "field" }, [el("span", { text: "颜色" }), swatches]));
+    } else {
+      rows.push(el("div", { class: "field" }, [el("span", { text: "存进谁" }), spkSel]));
+    }
+    rows.push(el("label", { class: "chip", style: { margin: "8px 0" } }, [
+      consent, el("span", { text: " 已获得说话人同意（这段声音会存进本地声纹库）" }),
+    ]));
+    const btnGo = el("button", { class: "btn primary sm",
+      text: mode === "new" ? "建档并录入这一句" : "存为样本" });
+    const btnCancel = el("button", { class: "btn xs ghost", type: "button", text: "取消",
+      onclick: () => enrollForm.replaceChildren() });
+    enrollForm.replaceChildren(el("div", { class: "card tight", style: { marginTop: "8px" } }, [
+      ...rows,
+      el("div", { class: "row", style: { gap: "6px", marginTop: "8px" } }, [btnGo, btnCancel]),
+      errBox,
+    ]));
+    btnGo.addEventListener("click", async () => {
+      const payload = { action: mode, consent: consent.checked };
+      if (mode === "new") {
+        payload.name = nameInput.value.trim();
+        payload.color = picked.color;
+        if (!payload.name) { errBox.textContent = "请填写姓名"; return; }
+      } else {
+        payload.speaker_id = spkSel.value;
+        if (!payload.speaker_id) { errBox.textContent = "声纹库里还没有人，请用「＋ 新建人员」"; return; }
+      }
+      if (!payload.consent) { errBox.textContent = "请先勾选「已获得说话人同意」"; return; }
+      btnGo.disabled = true;
+      errBox.textContent = "";
+      try {
+        const r = await VS.enrollUtterance(pid, utt.id, payload);
+        toast((mode === "new" ? "已建档「" + r.name + "」" : "已存为「" + r.name + "」的样本") +
+          "（这一句 " + (Number(r.dur_ms || 0) / 1000).toFixed(1) + "s）", "ok");
+        d.close();
+        if (o.onSaved) await o.onSaved();
+      } catch (err) {
+        // 后端对短句的拒绝本身就是一句人话（含下限秒数），原样显示比「操作失败」有用得多
+        errBox.textContent = (err && err.message) ? err.message : String(err);
+        toastError(err);
+      } finally { btnGo.disabled = false; }
+    });
+  };
+  btnEnrollNew.addEventListener("click", () => openEnrollForm("new"));
+  btnEnrollAdd.addEventListener("click", () => {
+    if (!lib.length) { toast("声纹库还是空的，先点「＋ 新建人员」", "info"); return; }
+    openEnrollForm("confirm");
+  });
+
   const btnSave = el("button", { class: "btn primary", text: "改判这一句" });
-  const d = dialog("单句改派", body, {
+  const d = dialog("单句改判 / 建档", body, {
     footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
   });
   onDialogGone(d.root, () => {

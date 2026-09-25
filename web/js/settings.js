@@ -244,8 +244,9 @@ const PRESETS = {
   },
   deepseek: {
     name: "DeepSeek", protocol: "openai_compatible",
-    base_url: SCHEME + "api.deepseek.com/v1",
-    model: "deepseek-chat", price_in: 2.0, price_out: 8.0,
+    // 官方 /models 在根路径（客户端对 …/v1 也会自动回退试一次）
+    base_url: SCHEME + "api.deepseek.com",
+    model: "deepseek-flash", price_in: 2.0, price_out: 8.0,
   },
   ollama: {
     name: "本地 Ollama", protocol: "ollama",
@@ -261,17 +262,20 @@ const PROVIDER_FIELDS = [
               ["ollama", "Ollama 原生（本地常驻）"]] },
   { key: "base_url", label: "base_url", required: true,
     hint: "只写到 /v1（Ollama 写到端口）为止，不要带 /chat/completions。" },
-  { key: "model", label: "模型名", required: true,
-    hint: "方舟填推理接入点 ID 或模型名；Ollama 填 ollama list 里的名字。" },
+  { key: "model", label: "模型名", type: "model", required: true,
+    // 这一栏带「查询模型」：后端按上面填的配置去问 /models，拉回清单让你选（也允许手填）。
+    hint: "点「查询模型」从服务端拉清单挑一个；拉不到就直接手填" +
+      "（方舟填接入点 ID 或模型名，Ollama 填 ollama list 里的名字）。" },
   { key: "api_key", label: "API Key（编辑时留空 = 不改）", type: "password",
     hint: "加密存库（AES-GCM），只在请求头里出现，交互记录里不存这个头。Ollama 可留空。" },
-  { key: "price_in", label: "输入价（元/百万 token）", type: "number", step: "0.1" },
-  { key: "price_out", label: "输出价（元/百万 token）", type: "number", step: "0.1" },
-  { key: "temperature", label: "temperature", type: "number", step: "0.1" },
-  { key: "max_tokens", label: "max_tokens", type: "number", step: "256" },
-  { key: "timeout_sec", label: "超时（秒）", type: "number", step: "10" },
-  { key: "is_default", label: "设为默认（生成纪要默认用它）", type: "bool" },
 ];
+
+// S9：表单只留「必须你来决定」的 5 项。temperature / max_tokens / timeout_sec /
+// reasoning_effort 全部走后端默认值（思考档固定 high、max_tokens 32768）——
+// 界面上堆一大片可调参数，正是此前纪要「总是配不对」的土壤。
+// 计费单价同理不进表单，但模板会顺带带上（新建时一起提交，编辑时不动），
+// 这样「成本审计」还有数可看，而用户不必知道它存在。
+const HIDDEN_COST_KEYS = ["price_in", "price_out"];
 
 async function loadProviders() {
   const host = byId("providers");
@@ -286,7 +290,7 @@ async function loadProviders() {
     const table = el("table", { class: "list" });
     table.appendChild(el("thead", {}, [el("tr", {}, [
       el("th", { text: "名称" }), el("th", { text: "协议" }), el("th", { text: "模型" }),
-      el("th", { text: "Key" }), el("th", { text: "单价 入/出" }), el("th", { text: "" }),
+      el("th", { text: "Key" }), el("th", { text: "默认" }), el("th", { text: "" }),
     ])]));
     const tb = el("tbody");
     for (const p of items) {
@@ -304,13 +308,28 @@ async function loadProviders() {
       tb.appendChild(el("tr", {}, [
         el("td", { class: "small" }, [
           el("span", { text: p.name }),
-          p.is_default ? el("span", { class: "tag auto", text: "默认", style: { marginLeft: "6px" } }) : null,
           p.enabled ? null : el("span", { class: "tag", text: "已停用", style: { marginLeft: "6px" } }),
         ].filter(Boolean)),
         el("td", { class: "small mono", text: p.protocol }),
         el("td", { class: "small mono", text: p.model }),
         el("td", { class: "small mono", text: p.has_api_key ? (p.api_key || "（解不开）") : "未配置" }),
-        el("td", { class: "num small", text: Number(p.price_in || 0) + " / " + Number(p.price_out || 0) }),
+        // S9：单价列换成「默认」列。多个 Provider 之后，用户最需要一眼看清的是
+        // 「不指定模型时到底用谁」，而不是两个本来也不用他填的单价。
+        el("td", { class: "small" }, [
+          p.is_default
+            ? el("span", { class: "tag auto", text: "默认" })
+            : el("button", {
+                class: "btn xs ghost", text: "设为默认",
+                title: "生成纪要等没指定模型的地方都用它",
+                onclick: async () => {
+                  try {
+                    await VS.setDefaultProvider(p.id);
+                    toast("「" + p.name + "」已设为默认模型", "ok");
+                    await loadProviders();
+                  } catch (err) { toastError(err); }
+                },
+              }),
+        ]),
         ops,
       ]));
     }
@@ -337,7 +356,7 @@ function openProviderDialog(existing, preset) {
       input.checked = !!seed.is_default;
     } else {
       input = el("input", {
-        type: f.type || "text", step: f.step || null,
+        type: f.type === "model" ? "text" : (f.type || "text"), step: f.step || null,
         placeholder: f.key === "api_key" ? (existing ? "留空 = 不修改（当前 " + (existing.api_key || "未配置") + "）" : "粘贴你的 API Key")
                                        : (f.hint && f.key === "base_url" ? "如 …/api/v3 或 …/v1" : null),
       });
@@ -346,9 +365,20 @@ function openProviderDialog(existing, preset) {
       }
     }
     pinputs.set(f.key, input);
-    const field = el("label", { class: "field" }, [el("span", { text: f.label })]);
+    // 模型名那一栏要放「查询模型」按钮：用 div 而不是 label，避免点按钮顺带触发 label 的聚焦
+    const field = el(f.type === "model" ? "div" : "label", { class: "field" },
+                     [el("span", { text: f.label })]);
     if (f.type === "bool") {
       field.replaceChildren(el("span", { class: "chip" }, [input, el("span", { text: " " + f.label })]));
+    } else if (f.type === "model") {
+      const select = el("select", {});   // 查询成功后出现，选谁就填谁；不出现也不影响手填
+      select.hidden = true;
+      select.addEventListener("change", () => { input.value = select.value; });
+      const btnModels = el("button", { class: "btn xs ghost", type: "button", text: "查询模型",
+        title: "按上面的地址与 Key 去服务端问一次模型清单（未保存时会先保存配置）" });
+      btnModels.addEventListener("click", () => runModelQuery(input, select, btnModels));
+      field.appendChild(el("div", { class: "row", style: { gap: "6px" } }, [input, btnModels]));
+      field.appendChild(select);
     } else {
       field.appendChild(input);
     }
@@ -384,11 +414,61 @@ function openProviderDialog(existing, preset) {
 
   const save = async () => {
     const payload = collect();
+    // S9：单价这类「用户不必知道」的字段只在新建时静默带上（模板里预置），编辑时不动 ——
+    // 这样「成本审计」还有数可看，表单上却不会多出一堆把人绕晕的参数。
+    if (!existing) {
+      for (const k of HIDDEN_COST_KEYS) {
+        if (seed[k] !== undefined && seed[k] !== null) payload[k] = seed[k];
+      }
+    }
     const r = existing ? await VS.updateProvider(existing.id, payload)
                        : await VS.createProvider(payload);
     existing = r;   // 保存后再点测试就知道测谁了
     await loadProviders();
     return r;
+  };
+
+  /** 「查询模型」：拿当前表单的配置去问服务端的 /models，把清单填进下拉框。
+   *  未保存的新 Provider 会先保存一次（否则后端没有 id 可查）。查询失败也不挡手填。 */
+  const runModelQuery = async (input, select, btnModels) => {
+    const oldText = btnModels.textContent;
+    btnModels.disabled = true;
+    btnModels.textContent = "查询中…";
+    result.replaceChildren(el("span", { class: "muted pulse", text: "正在向服务端要模型清单…" }));
+    try {
+      const p = await save();
+      const r = await VS.llmModels(p.id);
+      const items = r.items || [];
+      if (!items.length) throw new Error("服务端没返回任何模型");
+      select.replaceChildren();
+      for (const m of items) {
+        const ctx = m.context_window ? " · " + Math.round(m.context_window / 1000) + "k 上下文" : "";
+        const eff = m.effort && m.effort.default_level ? " · 思考默认 " + m.effort.default_level : "";
+        const nm = m.name && m.name !== m.id ? "（" + m.name + "）" : "";
+        select.appendChild(el("option", { value: m.id, text: m.id + nm + ctx + eff }));
+      }
+      // 输入框里已有且清单里也有 → 尊重用户写的；否则默认取第一个（第一个就是默认模型）。
+      const known = input.value && items.some((m) => m.id === input.value);
+      select.value = known ? input.value : items[0].id;
+      input.value = select.value;
+      select.hidden = false;
+      result.replaceChildren(
+        el("div", { class: "small", style: { color: "var(--ok, #0a0)" },
+          text: "✓ 拉到 " + items.length + " 个模型，当前选中：" + select.value }),
+        el("div", { class: "xs muted", text: "也可以直接在输入框里手填 / 改成别的模型名。" }),
+      );
+    } catch (err) {
+      result.replaceChildren(
+        el("div", { class: "small", style: { color: "var(--bad)" },
+          text: "✗ 拉不到模型清单：" + (err && err.message ? err.message : String(err)) }),
+        el("div", { class: "xs muted",
+          text: "可直接手填模型名（方舟填接入点 ID，Ollama 填 ollama list 里的名字）。" }),
+      );
+      toastError(err);
+    } finally {
+      btnModels.disabled = false;
+      btnModels.textContent = oldText;
+    }
   };
 
   const runTest = async (mode) => {
