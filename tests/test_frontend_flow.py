@@ -25,11 +25,11 @@ WEB = REPO_ROOT / "web"
 PAGES = ["index.html", "project.html", "record.html", "settings.html", "speakers.html"]
 JS_FILES = ["api.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
-            "undo.js", "glossary.js", "record.js"]
+            "undo.js", "glossary.js", "record.js", "match_ui.js"]
 
 
 def test_web_files_exist() -> None:
-    """5 个页面 + 12 个 JS + CSS + vendor 全部在位（交付完整性）。"""
+    """5 个页面 + 13 个 JS + CSS + vendor 全部在位（交付完整性）。"""
 
     for page in PAGES:
         p = WEB / page
@@ -44,7 +44,7 @@ def test_web_files_exist() -> None:
 
 
 def test_js_syntax_with_node() -> None:
-    """node --check：12 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
+    """node --check：13 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
 
     node = shutil.which("node")
     if node is None:
@@ -113,9 +113,9 @@ def test_js_dom_ids_exist_in_html() -> None:
         text = (WEB / page).read_text(encoding="utf-8")
         page_scripts[page] = re.findall(r'src="/js/([^"]+)"', text)
 
-    # project.js 会 import player/progress/transcript/annotate → 一并纳入工程页
+    # project.js 会 import player/progress/transcript/annotate/match_ui → 一并纳入工程页
     extra = {
-        "project.html": ["player.js", "progress.js", "transcript.js", "annotate.js"],
+        "project.html": ["player.js", "progress.js", "transcript.js", "annotate.js", "match_ui.js"],
         "index.html": ["api.js"],
     }
 

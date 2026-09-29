@@ -20,6 +20,7 @@ import { createPlayer } from "./player.js";
 import { createProgressPanel } from "./progress.js";
 import { createTranscript } from "./transcript.js";
 import { openSpeakerDialog, openTextDialog, openUttDialog } from "./annotate.js";
+import { openMatchAnalysisDialog, openMatchesDialog } from "./match_ui.js";
 import { createUndo } from "./undo.js";
 import { openGlossaryDialog } from "./glossary.js";
 
@@ -78,7 +79,7 @@ function decorate(u, speakerIndex) {
     stateTag: u.match_state && u.match_state !== "auto" ? (STATE_LABEL[u.match_state] || u.match_state) : "",
     // 待确认 → 显示 Top-1 候选与百分比；已认名 → 显示认名时的置信度
     pctText: u.match_state === "candidate" && top
-      ? top.pct.toFixed(0) + "% → " + (top.name || "?")
+      ? (top.pct * 100).toFixed(0) + "% → " + (top.name || "?")
       : (u.match_state === "auto" && u.confidence ? (Number(u.confidence) * 100).toFixed(0) + "%" : ""),
     durationText: u.seg_dur_ms ? (u.seg_dur_ms / 1000).toFixed(1) + "s" : "",
   };
@@ -190,6 +191,13 @@ function speakerDialogOpts(card, label) {
     run: (body) => S.undo.capture(label, groupUids(card.speaker_raw), MATCH_FIELDS,
       () => VS.resolveSpeaker(PID, card.speaker_raw, body)),
   };
+}
+
+/** 按声纹排行指定归属（T-199）：写库 + 撤销栈 + 整页刷新，两个排行弹窗共用这一个入口。
+ *  弹窗本身是只读的（GET /matches、GET /match-analysis），落库只发生在用户点「认给他」之后。 */
+function assignByMatch(raw, body) {
+  return S.undo.capture("按声纹指定归属", groupUids(raw), MATCH_FIELDS,
+    () => VS.resolveSpeaker(PID, raw, body)).then(async (r) => { await reload(); return r; });
 }
 
 /** 单句改判 / 单句建档弹窗的统一入口：改判只回退这一句的认名三列（建档走 audit 日志）。 */
@@ -504,13 +512,13 @@ function speakerCard(c) {
     const box = el("div", { class: "cands" });
     for (const cand of c.candidates) {
       const bar = el("div", { class: "pctbar" });
-      bar.appendChild(el("i", { style: { width: Math.max(2, Math.min(100, cand.pct || 0)) + "%" } }));
+      bar.appendChild(el("i", { style: { width: Math.max(2, Math.min(100, (cand.pct || 0) * 100)) + "%" } }));
       box.appendChild(el("div", { class: "cand-row" }, [
         el("i", { class: "swatch", style: { background: cand.color || "#3b82f6" } }),
         el("span", { text: cand.name || "（未命名）" }),
         el("span", { class: "spacer", style: { flex: "1" } }),
         bar,
-        el("span", { class: "mono", text: (cand.pct || 0).toFixed(0) + "%" }),
+        el("span", { class: "mono", text: ((cand.pct || 0) * 100).toFixed(0) + "%" }),
       ]));
     }
     node.appendChild(box);
@@ -529,6 +537,15 @@ function speakerCard(c) {
     setFilter({ kind: "raw", value: c.speaker_raw });
   });
   acts.appendChild(btnJump);
+  // 声纹匹配排行（T-199）：把这一组和声纹库里**每个人**比一遍（降序），用户按排行直接指定。
+  // 只读接口，¥0；「认给他」才走写库（含撤销栈与知情同意）。这是「说话人 2」那类
+  // 「库里明明有这个人，但机器没认出来」的最近出路 —— 不必先听 40 段再手工比对。
+  const btnMatch = el("button", { class: "btn sm ghost", text: "🔍 声纹匹配",
+    title: "和声纹库里每个人比一遍，按相似度降序排行，可直接指定这一组属于谁（只读、不花钱）" });
+  btnMatch.addEventListener("click", () => openMatchesDialog({
+    pid: PID, card: c, onApply: assignByMatch,
+  }));
+  acts.appendChild(btnMatch);
   // 画像入口（S7-new2）：认过名的人才有画像可看。画像住在声纹库里（跨工程累积的，
   // 不属于单个工程），所以开新标签过去并自动弹开 —— 不打断正在核对逐字稿的上下文。
   if (c.speaker_id) {
@@ -1091,27 +1108,37 @@ function wireHeader() {
     }
   });
 
-  // 重新认名（优化点3）：库里新增了人之后，回来把整工程重新比一遍
-  byId("btn-rematch").addEventListener("click", async () => {
-    const btn = byId("btn-rematch");
-    btn.disabled = true;
-    btn.textContent = "认名中…";
-    try {
-      const r = await VS.rematch(PID);
-      const states = r.states || {};
-      toast(
-        (r.open_groups
-          ? "重新认名完成：重认 " + r.open_groups + " 组未认领的说话人 → 自动认名 " +
-            r.auto_named_groups + " 组、待你确认 " + r.candidate_groups + " 组"
-          : "所有说话人都已认名，没有需要重认的组") +
-        "（已认名的 " + r.skipped_groups + " 组保持原样）", "ok", 6000);
-      await reload();
-    } catch (err) {
-      toastError(err);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "重新认名";
-    }
+  // 重新认名（T-199 升级）：点一下先给「全工程 vs 声纹库」的匹配分析（只读 · ¥0），
+  // 每个说话人一段降序排行，用户可以直接在弹窗里按排行指定归属。弹窗底部的
+  // 「按机器口径自动认名」才是原来那个 rematch 写操作 —— 逻辑与文案一字未改，只是搬了家。
+  byId("btn-rematch").addEventListener("click", () => {
+    const autoRematch = async () => {
+      const btn = byId("btn-rematch");
+      btn.disabled = true;
+      btn.textContent = "认名中…";
+      try {
+        const r = await VS.rematch(PID);
+        const states = r.states || {};
+        toast(
+          (r.open_groups
+            ? "重新认名完成：重认 " + r.open_groups + " 组未认领的说话人 → 自动认名 " +
+              r.auto_named_groups + " 组、待你确认 " + r.candidate_groups + " 组"
+            : "所有说话人都已认名，没有需要重认的组") +
+          "（已认名的 " + r.skipped_groups + " 组保持原样）", "ok", 6000);
+        await reload();
+      } catch (err) {
+        toastError(err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "重新认名";
+      }
+    };
+    openMatchAnalysisDialog({
+      pid: PID,
+      cards: (S.spkCards && S.spkCards.cards) || [],
+      onApply: assignByMatch,
+      onAutoRematch: autoRematch,
+    });
   });
 
   byId("btn-export").addEventListener("click", async () => {

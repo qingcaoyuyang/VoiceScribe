@@ -34,8 +34,9 @@ function onDialogGone(root, cleanup) {
   mo.observe(document.body, { childList: true, subtree: false });
 }
 
-/** 取某人员第一条可试听样本的 URL（试听对比用）；没有则 null。 */
-async function firstSampleUrl(sid) {
+/** 取某人员第一条可试听样本的 URL（试听对比用）；没有则 null。
+ *  match_ui.js 的「匹配排行」弹窗复用同一个取样本口径，所以对外导出。 */
+export async function firstSampleUrl(sid) {
   try {
     const s = await VS.speaker(sid);
     const list = s.samples || [];
@@ -46,12 +47,18 @@ async function firstSampleUrl(sid) {
   }
 }
 
-/** 百分比条 + 数字（候选人行的右半部分）。 */
-function pctWidget(pct) {
+/** 百分比条 + 数字（候选人行的右半部分）。
+ *
+ *  入参是全库相对概率的**分数**（0~1，与后端 matcher 的 pct 同口径）—— 归一化放在这里，
+ *  调用方直接传后端原值即可。此前调用方传 0.87 而这里按 0~100 渲染，界面显示成「1%」
+ *  （库越大越离谱），用户吐槽的「1%、0% 都认一个人」有一半就来自这个口径错位。
+ *  两个弹窗（标注 / 匹配排行）必须长一样，否则同一份数据会看起来像两个含义。 */
+export function pctWidget(frac) {
+  const pct = Math.max(0, Math.min(100, (Number(frac) || 0) * 100));
   const wrap = el("div", { class: "row", style: { gap: "6px" } });
   const bar = el("div", { class: "pctbar" });
-  bar.appendChild(el("i", { style: { width: Math.max(2, Math.min(100, Number(pct) || 0)) + "%" } }));
-  wrap.append(bar, el("span", { class: "mono small", text: (Number(pct) || 0).toFixed(0) + "%" }));
+  bar.appendChild(el("i", { style: { width: Math.max(2, pct) + "%" } }));
+  wrap.append(bar, el("span", { class: "mono small", text: pct.toFixed(0) + "%" }));
   return wrap;
 }
 

@@ -187,6 +187,114 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
     })
 
 
+# ---------------- 全库匹配度（用户可指定归属的看板）----------------
+
+def _match_view(
+    raw: int,
+    rows: list[repo_utterances.UttRow],
+    speakers: list[Any],
+    centers: Any,
+    s: Any,
+) -> dict[str, Any]:
+    """一个说话人组 vs 声纹库全体的排行 + 建议（只读，零费用、零副作用）。
+
+    特意不做「先筛 Top-K」：用户要的是能**自己确认**的清单 —— 库里每个人都在，
+    分数很低的也在，这样「确实不是他」才看得见，也才敢新建档。
+    """
+
+    gq = matcher.group_query(rows)
+    if gq is None:
+        res = matcher.RankResult(
+            reason="这一组没有可建库的长片段（全是短句 / 无嵌入），声纹比对没有依据 —— "
+                   "先听代表片段人工指定",
+        )
+    else:
+        res = matcher.rank_all(gq[0], centers, speakers, s)
+    return {
+        "speaker_raw": raw,
+        "enrollable_count": sum(1 for r in rows if r.enrollable),
+        "enrollable_ms": int(matcher.enrollable_dur_ms(rows)),
+        "library_size": len(speakers),
+        "items": [c.to_json() for c in res.items],
+        "suggestion": res.suggestion.to_json() if res.suggestion else None,
+        "reason": res.reason,
+        # 阈值随排行一起下发：界面要能原话解释「为什么建议 / 为什么不建议」，
+        # 硬编码在前端就会与 Settings 漂移（H5）。
+        "thresholds": {
+            "high": s.threshold_high,
+            "low": s.threshold_low,
+            "auto_confirm_pct": s.auto_confirm_pct,
+        },
+    }
+
+
+@router.get("/api/projects/{pid}/speakers/{raw}/matches")
+async def speaker_matches(request: Request, pid: str, raw: int) -> dict[str, Any]:
+    """某个说话人组与声纹库里**每个人**的匹配度排行（降序）。
+
+    场景（用户原话）：「点开说话人的时候可以看到说话人的声纹，在声纹库里跟每一个人
+    匹配的百分比」—— 便于用户直接按排行把这一组指定给某个人，而不是靠系统替他猜。
+    纯读：不算新中心、不写入库、不花一分钱。
+    """
+
+    st = vs(request)
+    _require_project(pid)
+    rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if not rows:
+        raise InvalidRequest(f"工程内不存在说话人编号 {raw}")
+    speakers, centers = repo_speakers.active_centers()
+    log.info("匹配排行 project=%s raw=%d 库内=%d 可建库=%d", pid, raw, len(speakers),
+             sum(1 for r in rows if r.enrollable))
+    return ok(_match_view(raw, rows, speakers, centers, st.settings))
+
+
+@router.get("/api/projects/{pid}/match-analysis")
+async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
+    """整工程的匹配分析：每个说话人组一行排行，供「重新认名」弹窗**一次看全**。
+
+    与 rematch 的分工：这里只分析与建议（不动库），认不认、认给谁由用户在弹窗里点；
+    rematch 才是那个「按机器口径自动认领」的写操作。分开是为了让用户先看清楚再动手。
+    """
+
+    st = vs(request)
+    _require_project(pid)
+    rows = repo_utterances.all_by_project(pid)
+    if not rows:
+        raise InvalidRequest("该工程还没有逐字稿，无法做匹配分析")
+
+    speakers, centers = repo_speakers.active_centers()
+    by_raw: dict[int, list[repo_utterances.UttRow]] = {}
+    for r in rows:
+        by_raw.setdefault(int(r.speaker_raw), []).append(r)
+
+    groups: list[dict[str, Any]] = []
+    suggested = 0
+    for raw in sorted(by_raw):
+        g = by_raw[raw]
+        enrollable = [r for r in g if r.enrollable]
+        probe = enrollable[0] if enrollable else g[0]
+        sp = repo_speakers.get_speaker(probe.speaker_id) if probe.speaker_id else None
+        view = _match_view(raw, g, speakers, centers, st.settings)
+        if view["suggestion"]:
+            suggested += 1
+        groups.append({
+            **view,
+            "match_state": probe.match_state,
+            "speaker_id": probe.speaker_id,
+            "name": sp.name if sp else None,
+            "utterance_count": len(g),
+            "duration_ms": sum(int(r.seg_dur_ms or (r.end_ms - r.start_ms)) for r in g),
+            "named_count": sum(1 for r in g if r.speaker_id),
+        })
+    log.info("匹配分析 project=%s 组=%d 库内=%d 有建议=%d", pid, len(groups), len(speakers), suggested)
+    return ok({
+        "project_id": pid,
+        "library_size": len(speakers),
+        "groups": groups,
+        "suggested_count": suggested,
+    })
+
+
 @router.post("/api/projects/{pid}/speakers/{raw}/resolve")
 async def resolve_speaker(
     request: Request, pid: str, raw: int, body: ResolveBody

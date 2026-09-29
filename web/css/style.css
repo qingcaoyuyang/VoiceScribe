@@ -302,6 +302,40 @@ button.chip { font-family: inherit; }
 .pctbar > i { display: block; height: 100%; background: var(--accent); }
 .spk-card .acts { margin-top: 9px; display: flex; gap: 6px; flex-wrap: wrap; }
 
+/* ---------- 声纹匹配排行（T-199：「这一组到底像库里谁」）---------- */
+/* 建议条（绿）与「不下结论」提示条（黄）：阈值口径来自后端 thresholds，前端不硬编码 */
+.match-suggest {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: 9px; margin-bottom: 10px;
+  background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.match-suggest .grow { flex: 1; min-width: 0; }
+.match-hint {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: 9px; margin-bottom: 10px;
+  background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #f5c14e;
+}
+.match-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 8px; background: var(--bg-soft); margin-bottom: 6px;
+}
+.match-row.best { outline: 1px solid rgba(16, 185, 129, 0.45); }
+.match-row.playing { outline: 1px solid var(--accent); }
+.match-row .rank { width: 24px; flex: none; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.match-row .nm { min-width: 88px; font-weight: 600; font-size: 13px; }
+.match-row .score { flex: none; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.match-row .pct-w { flex: 1 1 auto; display: flex; justify-content: flex-end; }
+.match-row .acts { flex: none; display: flex; align-items: center; gap: 6px; }
+.match-grp {
+  border: 1px solid var(--line); border-left-width: 4px; border-radius: var(--radius);
+  padding: 10px 13px; background: var(--panel); margin-bottom: 10px;
+}
+.match-grp .head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.match-grp .head .who { font-weight: 650; }
+.match-legend { margin-top: 10px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.match-legend > div { margin-top: 3px; }
+
 /* ---------- 弹窗 ---------- */
 .modal-mask {
   position: fixed; inset: 0; z-index: 100;

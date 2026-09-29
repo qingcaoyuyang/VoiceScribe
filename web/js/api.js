@@ -121,6 +121,10 @@ export const VS = {
 
   projectSpeakers: (pid) => api.get(`/api/projects/${pid}/speakers`),
   resolveSpeaker: (pid, raw, body) => api.post(`/api/projects/${pid}/speakers/${raw}/resolve`, body),
+  /** 某个说话人 vs 声纹库**每个人**的匹配排行（降序 · 只读 · ¥0）。 */
+  speakerMatches: (pid, raw) => api.get(`/api/projects/${pid}/speakers/${raw}/matches`),
+  /** 整工程的匹配分析：每个说话人一行排行，供「重新认名」弹窗一次看全（只读 · ¥0）。 */
+  matchAnalysis: (pid) => api.get(`/api/projects/${pid}/match-analysis`),
   mergeHints: (pid, onlyOpen = true) => api.get(`/api/projects/${pid}/merge-hints?only_open=${onlyOpen}`),
   resolveMergeHint: (pid, hid, action) =>
     api.post(`/api/projects/${pid}/merge-hints/${hid}/resolve`, { action }),

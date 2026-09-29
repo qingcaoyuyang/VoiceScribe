@@ -1,0 +1,306 @@
+/**
+ * match_ui.js —— 「声纹匹配排行」看板（T-199 · 只读 · ¥0 · 不写库）
+ *
+ * 用户原话（2026-09）：「在工程右侧的说话人这部分，点开说话人的时候可以看到在声纹库里
+ * 跟每一个人匹配的百分比……或者在『重新认名』里点一下，对整工程的说话人做一次分析，
+ * 弹出对话框，把说话人1/2/3 逐个列出，每人按倒序看到库里每个人的匹配情况，
+ * 我就能在里面指定这一组属于谁；匹配度高于阈值就提示我按最高的那个人来指定。」
+ *
+ * 两个入口：
+ *   openMatchesDialog        单个说话人组 vs 声纹库**每个人**的排行（降序）
+ *   openMatchAnalysisDialog  整工程：每个组一段排行（「重新认名」弹窗）
+ *
+ * 两条硬边界：
+ *   1) 这里只**读**（GET /speakers/{raw}/matches、GET /match-analysis），不写库、不花一分钱。
+ *      真正指定归属仍走既有的 POST /speakers/{raw}/resolve，由调用方用 onApply 传进来 ——
+ *      于是撤销栈、刷新、审计留痕全都沿用原来那一套，不在这里另起炉灶。
+ *   2) 库里**每个人都要出现**（不是只给 Top-K）：用户要能确认「确实不是他」，才敢新建档。
+ *      分数很低的也在，这一点是有意为之（与后端 rank_all 的注释同源）。
+ */
+"use strict";
+
+import { STATE_LABEL, VS, dialog, el, fmtDur, toast, toastError } from "./api.js";
+import { playCompare } from "./player.js";
+import { firstSampleUrl, pctWidget } from "./annotate.js";
+
+// 与 project.js 的 PALETTE 同序。各写一份是刻意的：前端模块之间不互相 import，
+// 否则 project.js ←→ match_ui.js 会形成循环依赖（N5：无构建链，循环依赖会炸）。
+const PALETTE = ["#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
+  "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1"];
+
+function rawColor(raw) { return PALETTE[((Number(raw) || 1) - 1) % PALETTE.length]; }
+
+/** 卡片/分组的显示名：认过名用名字，否则「说话人 N」（与右侧卡片同口径）。 */
+function who(card) { return card.name || ("说话人 " + card.speaker_raw); }
+
+/**
+ * 「认给他」按钮：确认 → onApply(raw, body) → 关窗。
+ *
+ * consent 必须为 true（T-162）：确认认名会把这段声音写进本地声纹库，后端要一句知情同意。
+ * 这里用 window.confirm 而不是自建勾选框：同意流程已经在标注弹窗里有一套，
+ * 排行榜只做「快速指定」，不该再复制一份表单；文案里把「写进声纹库」说清楚即可。
+ */
+function applyButton(cand, opts) {
+  const card = opts.card;
+  const btn = el("button", { class: "btn xs primary", type: "button", text: opts.label || "认给他" });
+  btn.addEventListener("click", async () => {
+    const n = card.utterance_count ? "全部 " + card.utterance_count + " 段" : "全部发言";
+    const msg = "确认把「" + who(card) + "」的" + n + "认给「" + cand.name + "」？\n\n"
+      + "同时会把这段声音写进「" + cand.name + "」的本地声纹库（需已获得本人同意，记录会留痕可查）。";
+    if (!window.confirm(msg)) return;
+    btn.disabled = true;
+    try {
+      await opts.onApply(card.speaker_raw, {
+        action: "confirm", speaker_id: cand.speaker_id, apply_all: true, consent: true,
+      });
+      toast("已认给「" + cand.name + "」", "ok");
+      if (opts.close) opts.close();
+    } catch (err) {
+      toastError(err);
+      btn.disabled = false;
+    }
+  });
+  return btn;
+}
+
+/**
+ * 「试听对比」：先播当前组的代表片段 → 停 300ms → 播该候选的历史样本。
+ * 顺序在界面上明示（「▶ 当前片段 / ▶ 历史样本」），否则不知道自己在听谁 —— 与
+ * 标注弹窗（《01》§7.3）同一套体验，不重新发明。
+ */
+function compareButton(cand, opts) {
+  const rep = (opts.card.representatives || [])[0];
+  const state = el("span", { class: "small muted", style: { minWidth: "76px" } });
+  if (!rep) {
+    state.textContent = "无可对比片段";
+    return el("span", { class: "small muted" }, [state]);
+  }
+  const btn = el("button", { class: "btn xs ghost", type: "button", text: "试听对比",
+    title: "先播这一组的代表片段，再播对方在声纹库里的历史样本" });
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      const sampleUrl = await firstSampleUrl(cand.speaker_id);
+      if (!sampleUrl) {
+        toast("「" + cand.name + "」暂无可试听的历史样本", "info");
+        return;
+      }
+      await playCompare(opts.pid, rep, sampleUrl, {
+        onStep: (step) => {
+          state.textContent = step === "current" ? "▶ 当前片段"
+            : step === "candidate" ? "▶ 历史样本" : "✓ 播完";
+          opts.row.classList.toggle("playing", step !== "done");
+          if (step === "done") setTimeout(() => { state.textContent = ""; }, 1600);
+        },
+      });
+    } catch (err) {
+      toastError(err);
+      state.textContent = "";
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  return el("span", { class: "row", style: { gap: "6px" } }, [btn, state]);
+}
+
+/** 排行一行：名次 / 色块 / 姓名 / 原始余弦 / 全库相对概率 / 试听对比 / 认给他。 */
+function rankRow(cand, idx, opts) {
+  const row = el("div", { class: "match-row" + (idx === 0 ? " best" : "") });
+  row.append(
+    el("span", { class: "rank", text: "#" + (idx + 1) }),
+    el("i", { class: "swatch", style: { background: cand.color || rawColor(idx + 1), width: "12px", height: "12px" } }),
+    el("span", { class: "nm", text: cand.name || "（未命名）" }),
+    el("span", { class: "score", title: "原始余弦相似度：只说明像不像",
+      text: "相似度 " + (Number(cand.score) || 0).toFixed(3) }),
+    el("span", { class: "pct-w" }, [pctWidget(cand.pct)]),
+  );
+  const acts = el("span", { class: "acts" }, [
+    compareButton(cand, { pid: opts.pid, card: opts.card, row: row }),
+    applyButton(cand, { card: opts.card, onApply: opts.onApply, close: opts.close }),
+  ]);
+  row.appendChild(acts);
+  return row;
+}
+
+/** 排行列表（已降序）；limit 用于「每个组只看前 N 人」。 */
+function rankList(items, opts) {
+  const host = el("div", { style: { marginTop: "8px" } });
+  const list = opts.limit ? items.slice(0, opts.limit) : items;
+  list.forEach((c, i) => host.appendChild(rankRow(c, i, opts)));
+  return host;
+}
+
+/** 「建议认给 X」条（绿）与「不下结论」条（黄）——阈值口径全部来自后端 thresholds。 */
+function suggestionBox(g, opts) {
+  if (g.suggestion) {
+    const s = g.suggestion;
+    return el("div", { class: "match-suggest" }, [
+      el("div", { class: "grow" }, [
+        el("strong", { text: "建议认给「" + s.name + "」" }),
+        el("div", { class: "small", text: g.reason }),
+      ]),
+      applyButton(s, { card: opts.card, onApply: opts.onApply, close: opts.close }),
+    ]);
+  }
+  if (!g.reason) return null;
+  return el("div", { class: "match-hint" }, [el("div", { class: "small", text: g.reason })]);
+}
+
+function legend(data) {
+  const th = data.thresholds || {};
+  return el("div", { class: "match-legend" }, [
+    el("div", { text: "「相对概率」= 在整个声纹库里他最有可能是谁（分母里已计入「库里没有这个人」"
+      + "的参照分），所以库大库小都能横向比；「相似度」是原始余弦，只说明像不像。" }),
+    el("div", { text: "自动认名线：相似度 ≥ " + Number(th.high || 0).toFixed(2) + " 且相对概率 ≥ "
+      + Math.round(Number(th.auto_confirm_pct || 0) * 100) + "%。相似度低于 "
+      + Number(th.low || 0).toFixed(2) + " 连「可能是他」都算不上 —— 这种情况建议直接新建档。" }),
+    el("div", { text: "本页只做比对与建议，不写声纹库、不调用云端（¥0）。指定归属需要你点「认给他」确认。" }),
+  ]);
+}
+
+/**
+ * 单个说话人组 vs 声纹库每个人的排行弹窗。
+ * @param {object} o
+ * @param {string} o.pid
+ * @param {object} o.card   说话人卡片（至少 speaker_raw/name）；representatives 用于试听对比
+ * @param {Function} o.onApply  (raw, body) => Promise —— 真正的写库（调用方包撤销栈 + 刷新）
+ */
+export async function openMatchesDialog(o) {
+  const card = o.card;
+  const host = el("div", {}, [el("div", { class: "small muted", text: "正在和声纹库逐个比对…" })]);
+  const d = dialog("声纹匹配排行 · " + who(card), host, {
+    wide: true,
+    footer: [el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() })],
+  });
+
+  let data;
+  try {
+    data = await VS.speakerMatches(o.pid, card.speaker_raw);
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "比对失败，请稍后重试。" }));
+    toastError(err);
+    return d;
+  }
+
+  const box = el("div");
+  const close = () => d.close();
+  box.appendChild(el("div", { class: "row", style: { marginBottom: "10px" } }, [
+    el("span", { class: "tag " + card.match_state, text: STATE_LABEL[card.match_state] || card.match_state }),
+    el("span", { class: "small muted", text: "共 " + card.utterance_count + " 段 · "
+      + fmtDur(card.duration_ms) + " · 可建库 " + card.enrollable_count + " 段（"
+      + (Number(data.enrollable_ms || 0) / 1000).toFixed(1) + "s）" }),
+    el("span", { class: "small muted", text: "声纹库 " + data.library_size + " 人" }),
+  ]));
+
+  const sug = suggestionBox(data, { card: card, onApply: o.onApply, close: close });
+  if (sug) box.appendChild(sug);
+
+  if (data.items && data.items.length) {
+    box.appendChild(el("div", { class: "small muted", style: { marginBottom: "2px" },
+      text: "和库里每个人逐一比对（降序）—— 分数很低的也列出来，方便你确认「确实不是他」" }));
+    box.appendChild(rankList(data.items, {
+      pid: o.pid, card: card, onApply: o.onApply, close: close,
+    }));
+  } else if (!data.reason) {
+    box.appendChild(el("div", { class: "small muted", text: "声纹库还没有人可比。" }));
+  }
+
+  box.appendChild(legend(data));
+  host.replaceChildren(box);
+  return d;
+}
+
+/**
+ * 整工程匹配分析弹窗（「重新认名」的新入口）：每个说话人组一段「排行 + 建议」。
+ * @param {object} o
+ * @param {string} o.pid
+ * @param {Array}  o.cards        当前页的说话人卡片（用来拿 representatives 试听）
+ * @param {Function} o.onApply    (raw, body) => Promise —— 指定归属（同 openMatchesDialog）
+ * @param {Function} [o.onAutoRematch] 返回 Promise；执行原有的「按机器口径自动认名」写操作
+ */
+export async function openMatchAnalysisDialog(o) {
+  const host = el("div", {}, [el("div", { class: "small muted", text: "正在分析整工程的说话人…" })]);
+  const footer = [];
+  if (o.onAutoRematch) {
+    const btnAuto = el("button", { class: "btn ghost", text: "按机器口径自动认名",
+      title: "原有行为：只认领「还没认名」的组，不动你已经确认过的结果" });
+    btnAuto.addEventListener("click", async () => {
+      btnAuto.disabled = true;
+      try {
+        await o.onAutoRematch();
+        d.close();
+      } catch (err) {
+        toastError(err);
+      } finally {
+        btnAuto.disabled = false;
+      }
+    });
+    footer.push(btnAuto);
+  }
+  footer.push(el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }));
+  const d = dialog("匹配分析 · 全工程说话人", host, { wide: true, footer: footer });
+
+  let data;
+  try {
+    data = await VS.matchAnalysis(o.pid);
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "small muted", text: "分析失败，请稍后重试。" }));
+    toastError(err);
+    return d;
+  }
+
+  const cards = Array.isArray(o.cards) ? o.cards : [];
+  const close = () => d.close();
+  // 分析卡片自己没有 representatives（那是逐字稿侧的信息），这里按 raw 回接到页面上的卡片；
+  // 万一没有（比如工程刚重载完），就退化成一个「没有可试听片段」的最小卡片，弹窗照样能用。
+  const cardOf = (g) => cards.find((c) => c.speaker_raw === g.speaker_raw) || {
+    speaker_raw: g.speaker_raw, name: g.name, utterance_count: g.utterance_count,
+    duration_ms: g.duration_ms, enrollable_count: g.enrollable_count,
+    match_state: g.match_state, representatives: [],
+  };
+
+  const groups = data.groups || [];
+  const box = el("div");
+  box.appendChild(el("div", { class: "small muted", style: { marginBottom: "10px" },
+    text: "工程内 " + groups.length + " 个说话人 · 声纹库 " + data.library_size
+      + " 人 · " + data.suggested_count + " 组有明确建议" }));
+
+  if (!groups.length) {
+    box.appendChild(el("div", { class: "small muted", text: "这个工程还没有说话人数据。" }));
+  }
+
+  for (const g of groups) {
+    const card = cardOf(g);
+    const own = g.speaker_id ? (g.items || []).find((x) => x.speaker_id === g.speaker_id) : null;
+    const color = (own && own.color) || rawColor(g.speaker_raw);
+    const grp = el("div", { class: "match-grp", style: { borderLeftColor: color } });
+    grp.appendChild(el("div", { class: "head" }, [
+      el("i", { class: "swatch", style: { background: color, width: "12px", height: "12px" } }),
+      el("span", { class: "who", text: who(card) }),
+      el("span", { class: "tag " + g.match_state, text: STATE_LABEL[g.match_state] || g.match_state }),
+      el("span", { class: "small muted", text: g.utterance_count + " 段 · " + fmtDur(g.duration_ms)
+        + " · 已认名 " + g.named_count + " 句" }),
+    ]));
+
+    const sug = suggestionBox(g, { card: card, onApply: o.onApply, close: close });
+    if (sug) grp.appendChild(sug);
+
+    const items = g.items || [];
+    if (items.length) {
+      grp.appendChild(rankList(items, {
+        pid: o.pid, card: card, onApply: o.onApply, close: close, limit: 3,
+      }));
+      if (items.length > 3) {
+        grp.appendChild(el("div", { class: "row", style: { marginTop: "6px" } }, [
+          el("button", { class: "btn xs ghost", text: "看全部 " + items.length + " 人排行 →",
+            onclick: () => openMatchesDialog({ pid: o.pid, card: card, onApply: o.onApply }) }),
+        ]));
+      }
+    }
+    box.appendChild(grp);
+  }
+
+  box.appendChild(legend(data));
+  host.replaceChildren(box);
+  return d;
+}

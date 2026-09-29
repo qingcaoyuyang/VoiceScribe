@@ -1628,3 +1628,91 @@ def test_static_assets_force_revalidation(client: TestClient) -> None:
     html = client.get("/speakers.html")
     assert html.status_code == 200
     assert html.headers["cache-control"] == "no-cache"
+
+
+# ================= T-199：全库匹配排行 + 全工程匹配分析（只读看板）=================
+
+def test_speaker_matches_rank_all_members_of_library(client: TestClient, pid: str) -> None:
+    """单个说话人 vs 声纹库**每个人**：降序、库里一个都不能少、阈值随行下发、状态零改动。
+
+    用户原话：「点开说话人的时候可以看到在声纹库里跟每一个人匹配的百分比」。
+    这里的要害是**每个人都在**（分数很低的也在）—— 只有看得见「确实不是他」，
+    用户才敢去新建档，而不是被 Top-K 蒙着硬认一个。
+    """
+
+    card = next(c for c in _cards(client, pid)["cards"] if c["enrollable_count"] > 0)
+    raw = int(card["speaker_raw"])
+    before = _cards(client, pid)["match_states"]
+
+    d = _data(client.get(f"/api/projects/{pid}/speakers/{raw}/matches"))
+    assert d["speaker_raw"] == raw
+    assert d["library_size"] >= 1
+    assert len(d["items"]) == d["library_size"], "库里每个人都要出现，不能只给 Top-K"
+    scores = [it["score"] for it in d["items"]]
+    assert scores == sorted(scores, reverse=True), "必须降序：高的在上，低的也留着"
+    assert d["enrollable_ms"] > 0
+    assert d["thresholds"] == {"high": 0.80, "low": 0.62, "auto_confirm_pct": 0.60}
+    for it in d["items"]:
+        assert it["speaker_id"] and it["name"] and it["color"], it
+        assert 0.0 <= it["pct"] <= 1.0, it
+
+    # 建议只能落在榜首；没有建议时必须给一句人话理由（前端原样显示这句话）
+    if d["suggestion"] is not None:
+        assert d["suggestion"]["speaker_id"] == d["items"][0]["speaker_id"]
+        assert d["suggestion"]["score"] >= 0.80 and d["suggestion"]["pct"] >= 0.60
+    else:
+        assert d["reason"]
+
+    assert _cards(client, pid)["match_states"] == before, "只读接口：不得改动任何认名状态"
+
+
+def test_speaker_matches_unknown_group_or_project(client: TestClient, pid: str) -> None:
+    """编号不存在 → 400（入参错），工程不存在 → 404（资源错）。"""
+
+    r = client.get(f"/api/projects/{pid}/speakers/9999/matches")
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+
+    r = client.get("/api/projects/nope/speakers/1/matches")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_match_analysis_covers_every_group_and_is_readonly(client: TestClient, pid: str) -> None:
+    """「重新认名」弹窗的数据源：每个说话人一行降序排行，只读、不写库。"""
+
+    before = _cards(client, pid)["match_states"]
+    d = _data(client.get(f"/api/projects/{pid}/match-analysis"))
+    assert d["project_id"] == pid
+    groups = d["groups"]
+    assert len(groups) == SPEAKER_GROUPS, "工程里每个说话人编号都要有一行"
+    raws = [int(g["speaker_raw"]) for g in groups]
+    assert raws == sorted(raws), "按说话人编号升序，用户才找得到「说话人 2」"
+    assert d["suggested_count"] == sum(1 for g in groups if g["suggestion"])
+
+    for g in groups:
+        assert g["library_size"] == d["library_size"]
+        assert len(g["items"]) == d["library_size"]
+        assert g["utterance_count"] > 0 and g["duration_ms"] > 0
+        gs = [it["score"] for it in g["items"]]
+        assert gs == sorted(gs, reverse=True)
+        if g["suggestion"] is not None:
+            assert g["suggestion"]["speaker_id"] == g["items"][0]["speaker_id"]
+
+    # 已认名的组要能回填「是谁」（弹窗标题直接显示名字，而不是「说话人 3」）
+    assert any(g["speaker_id"] for g in groups)
+    assert any(g["name"] for g in groups)
+    assert _cards(client, pid)["match_states"] == before, "只读接口：不得改动任何认名状态"
+
+
+def test_match_analysis_requires_transcript_and_project(client: TestClient) -> None:
+    """还没有逐字稿的空工程 → 400（没东西可比，别给一个空弹窗）；工程不存在 → 404。"""
+
+    d = _data(client.post("/api/projects/empty", json={"name": "空工程-匹配分析"}))
+    pid2 = d["project"]["id"]
+    try:
+        r = client.get(f"/api/projects/{pid2}/match-analysis")
+        assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+    finally:
+        client.delete(f"/api/projects/{pid2}")
+
+    r = client.get("/api/projects/nope/match-analysis")
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
