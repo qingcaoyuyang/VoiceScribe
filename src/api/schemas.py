@@ -233,6 +233,7 @@ class NotePatchBody(BaseModel):
 
     content: dict[str, Any] | None = None
     markdown: str | None = None
+    markdown_brief: str | None = None     # T-202：简洁纪要正文（逐字稿式自由文本，直接存）
 
 
 class ProfileBody(BaseModel):

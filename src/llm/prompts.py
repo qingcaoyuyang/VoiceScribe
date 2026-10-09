@@ -87,11 +87,61 @@ MD_REDUCE_PROMPT = """下面是同一场会议的**分段提取结果**（已按
 不要新增序号。只写分段结果里出现过的事。直接输出 Markdown 正文，不要代码块围栏。"""
 
 
-def md_system_prompt(template: str = "") -> str:
-    """Markdown 路径的系统提示词：用户自定义模板优先，留空则用内置 Markdown 版。"""
+# T-202：简洁纪要（一页纸）。用户要的是「详细纪要 + 简洁纪要」两版同时产出，
+# 简洁版只保留四节：会议基本信息 / 会议结论 / 核心内容 / 待办事项（最明确的几项）。
+# 防幻觉三条与详细版同口径（引用必须真实、负责人只能取花名册、只写出现过的事），
+# 因此 sanitize_md_cites 的本地校验对两版一视同仁。
+MD_BRIEF_SYSTEM_PROMPT = """你是一名严谨的中文会议纪要助理。你会读到一段会议/培训录音的逐字稿，
+每行格式为 [序号] 说话人（时间） 内容。请据此写出一份 **精简版** 的 Markdown 会议纪要，
+供没参会的人 1 分钟内读完。
+
+硬性要求：
+1. 只写逐字稿里真正出现过的事。**不要推理、不要补充常识、不要美化**。
+2. 每条结论（结论 / 核心内容 / 待办）末尾都要用 [序号] 标出依据的逐字稿序号，
+   序号必须真实存在（可连写多个，如 [12][15]）。找不到依据的条目就不要写。
+3. 待办事项**只列最明确的几项（最多 5 项）** —— 逐字稿里能明确看出「谁要做什么」的才写；
+   负责人只能从花名册里选，无法确定就写「（未识别负责人）」，不要编造人名。
+4. 会议基本信息只写能确认的：主题（拿不准就用工程名）、参会人（花名册里的人）、
+   时长（用最后一句的时间点）；确认不了就写「—」，不要猜。
+5. 逐字稿可能由语音识别产生，存在错别字与同音字，按上下文理解，不要照抄错别字。
+6. **直接输出 Markdown 正文**：不要用代码块围栏包起来，不要任何解释性前言或结语。
+7. 篇幅控制在一页以内（正文 300~600 字）。宁缺勿滥：细节、过程、来回讨论都不要写进来。
+
+输出结构（四节固定用这些二级标题；某节确实没有内容就写「（无）」）：
+# （会议主题）
+## 一、会议基本信息
+- 主题：… 
+- 参会人：…
+- 时长：…
+## 二、会议结论
+- 结论正文 [88]
+## 三、核心内容
+- 要点正文 [12][15]
+## 四、待办事项
+- 事项 — 负责人，截止 时间 [91][92]"""
+
+MD_BRIEF_REDUCE_PROMPT = """下面是同一场会议的**分段提取结果**（已按顺序给出，是 JSON）。
+请合并去重，写成最终的**精简版** Markdown 纪要：只保留「会议基本信息 / 会议结论 / 核心内容 /
+待办事项」四节，待办事项最多 5 项，正文一页以内（300~600 字）。引用沿用分段结果里的序号，
+不要新增序号。只写分段结果里出现过的事。直接输出 Markdown 正文，不要代码块围栏。"""
+
+
+def md_system_prompt(template: str = "", *, brief: bool = False) -> str:
+    """Markdown 路径的系统提示词：用户自定义模板优先，留空则用内置默认。
+
+    brief=True 走「简洁纪要 Prompt」（Settings.notes_brief_prompt_template）。
+    """
 
     t = (template or "").strip()
-    return t or MD_SYSTEM_PROMPT
+    if t:
+        return t
+    return MD_BRIEF_SYSTEM_PROMPT if brief else MD_SYSTEM_PROMPT
+
+
+def md_reduce_prompt(*, brief: bool = False) -> str:
+    """map-reduce 的 reduce 段附加提示词（详细版 / 简洁版各一份）。"""
+
+    return MD_BRIEF_REDUCE_PROMPT if brief else MD_REDUCE_PROMPT
 
 
 def system_prompt(template: str = "") -> str:
@@ -119,6 +169,23 @@ def transcript_text(rows: list[Any], names: dict[int, str]) -> str:
         who = names.get(int(r.speaker_raw)) or f"说话人{r.speaker_raw}"
         out.append(f"[{r.seq}] {who}（{ms_to_clock(r.start_ms)}） {r.text}")
     return "\n".join(out)
+
+
+def corpus_user_body(
+    rows: list[Any], names: dict[int, str], *, project_name: str = ""
+) -> str:
+    """一次成稿共用的 user 内容：会议名（可选）+ 花名册 + 逐字稿。
+
+    两版纪要（详细 / 简洁）只有系统提示词不同，**用户内容完全一致** ——
+    这样「同一份逐字稿 + 两套提示词」的语义在代码里是显式的。
+    工程名交给模型是为了简洁版的「会议基本信息 · 主题」：模型没法从逐字稿里编出会议名。
+    """
+
+    head = f"会议名称（工程名，可作为纪要标题）：{project_name}\n\n" if project_name else ""
+    return (
+        f"{head}花名册（行动项负责人只能从这里选，逐字稿里的「说话人N」表示尚未认名）：\n"
+        f"{roster_lines(names)}\n\n逐字稿：\n{transcript_text(rows, names)}"
+    )
 
 
 def split_chunks(rows: list[Any], max_chars: int) -> list[list[Any]]:
@@ -189,31 +256,37 @@ def build_md_messages(
     *,
     template: str = "",
     extra_instruction: str = "",
+    brief: bool = False,
+    project_name: str = "",
 ) -> list[dict[str, str]]:
-    """一次成稿的 messages（Markdown 版）。extra_instruction 用于「上次输出不像话」的重试。"""
+    """一次成稿的 messages（Markdown 版）。extra_instruction 用于「上次输出不像话」的重试。
 
-    user = (
-        f"花名册（行动项负责人只能从这里选，逐字稿里的「说话人N」表示尚未认名）：\n"
-        f"{roster_lines(names)}\n\n逐字稿：\n{transcript_text(rows, names)}"
-    )
+    brief=True 时换成简洁纪要的系统提示词（四节、一页以内）。
+    """
+
+    user = corpus_user_body(rows, names, project_name=project_name)
     if extra_instruction:
         user += f"\n\n补充要求：{extra_instruction}"
     return [
-        {"role": "system", "content": md_system_prompt(template)},
+        {"role": "system", "content": md_system_prompt(template, brief=brief)},
         {"role": "user", "content": user},
     ]
 
 
 def build_md_reduce_messages(parts: list[dict[str, Any]], names: dict[int, str],
-                             template: str = "") -> list[dict[str, str]]:
+                             template: str = "", *, brief: bool = False,
+                             project_name: str = "") -> list[dict[str, str]]:
     """map-reduce 的 reduce 段：分段 JSON 结果 → 最终 Markdown 纪要。"""
 
     body = "\n\n".join(
         f"第 {i} 部分：{json.dumps(p, ensure_ascii=False)}" for i, p in enumerate(parts, 1)
     )
+    head = f"会议名称（工程名）：{project_name}\n\n" if project_name else ""
     return [
-        {"role": "system", "content": md_system_prompt(template) + "\n\n" + MD_REDUCE_PROMPT},
-        {"role": "user", "content": f"花名册：\n{roster_lines(names)}\n\n分段结果：\n{body}"},
+        {"role": "system",
+         "content": md_system_prompt(template, brief=brief) + "\n\n" + md_reduce_prompt(brief=brief)},
+        {"role": "user",
+         "content": f"{head}花名册：\n{roster_lines(names)}\n\n分段结果：\n{body}"},
     ]
 
 

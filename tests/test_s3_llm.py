@@ -424,8 +424,9 @@ def _notes_ctx(settings: Settings, pid: str, *,
     s = settings if chunk_chars is None else dataclasses.replace(
         settings, notes_chunk_chars=chunk_chars)
     p = _provider(s, name="纪要-方舟")
-    note = repo_llm.create_note(project_id=pid, provider_id=p.id,
-                                provider_name=p.name, model=p.model)
+    # 版本号按工程递增：同模块的用例共用一份 golden 副本，写死 v1 会让 notes_vN.md 资产互相覆盖
+    note = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                                provider_id=p.id, provider_name=p.name, model=p.model)
     tid = new_id()
     repo_projects.create_task(tid=tid, project_id=pid, stage=STAGE_NOTES,
                               kind=TaskKind.NOTES.value, ref_id=note.id)
@@ -449,6 +450,7 @@ def test_notes_runner_ok_writes_note_and_call(s3_env: dict[str, Any],
 
     note_id, ctx = _notes_ctx(s3_env["settings"], pid)
     before = _count_purpose(pid, "notes_minutes")
+    before_brief = _count_purpose(pid, "notes_brief")
     out = asyncio.run(notes_runner.run(ctx))
 
     note = repo_llm.get_note(note_id)
@@ -456,8 +458,11 @@ def test_notes_runner_ok_writes_note_and_call(s3_env: dict[str, Any],
     assert note.llm_call_id and repo_llm.get_call(note.llm_call_id) is not None
     assert note.provider_name == "纪要-方舟"
     assert "产能爬坡" in (note.markdown or "")
-    assert out["calls"] == 1 and out["chunks"] == 0
+    # T-202：一次生成 = 详细 + 简洁两版 → 两次调用（短稿走一次成稿，不跑 map）
+    assert out["calls"] == 2 and out["chunks"] == 0
+    assert out["kinds"] == ["detail", "brief"]
     assert _count_purpose(pid, "notes_minutes") == before + 1
+    assert _count_purpose(pid, "notes_brief") == before_brief + 1
 
 
 def test_notes_runner_retries_bad_json_then_fails(
@@ -901,12 +906,15 @@ def test_notes_runner_writes_md_asset_with_version(
     assert note is not None and note.status == "ok"
     body = note.markdown or ""
     assert "关键决议" in body and f"第 {note.version} 版" in body
-    assert out["version"] == note.version and out["calls"] == 1
-    assert len(json.loads(note.call_ids_json)) == 1        # 审计：这一版由哪次调用产出
+    assert out["version"] == note.version and out["calls"] == 2   # T-202：详细 + 简洁各一次
+    assert len(json.loads(note.call_ids_json)) == 2        # 审计：这一版由哪两次调用产出
     assert json.loads(note.content_json or "{}") == {}     # md 正路不落结构化 content
 
     asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_md(note.version)
     assert asset.exists() and asset.read_text(encoding="utf-8") == body
+    # T-202：同版本的简洁纪要也落成一份 md（正文同样是模型直接给的 Markdown）
+    brief_asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_brief_md(note.version)
+    assert brief_asset.exists() and "简洁纪要" in brief_asset.read_text(encoding="utf-8")
 
 
 def test_note_versions_increment_and_list_newest_first(
@@ -953,3 +961,115 @@ def test_note_markdown_download_and_patch_syncs_asset(
     empty = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
                                  provider_id="x", provider_name="P", model="m")
     assert api.get(f"/api/notes/{empty.id}/markdown").status_code >= 400   # 没正文就明确报错
+
+
+# ---------------- T-202：一次生成 = 详细纪要 + 简洁纪要（两份 md 资产） ----------------
+
+
+def test_notes_brief_failure_is_partial_then_retry_only_reruns_brief(
+    s3_env: dict[str, Any], llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """T-202：简洁版失败不让详细版陪葬（status=partial + 记原因）；补跑只调简洁版。"""
+
+    pid = s3_env["pid"]
+    seq = 0
+
+    def handler(req: Any) -> httpx.Response:
+        nonlocal seq
+        seq += 1
+        if seq == 1:                       # 详细版：一份正经 Markdown
+            return httpx.Response(200, json=_chat_body("# 详细纪要\n" + "议题与结论。" * 40))
+        return httpx.Response(200, json=_chat_body("抱歉，我无法生成纪要。"))
+
+    llm_transport(handler)
+    note_id, ctx = _notes_ctx(s3_env["settings"], pid)
+    out = asyncio.run(notes_runner.run(ctx))
+
+    note = repo_llm.get_note(note_id)
+    assert note is not None and note.status == "partial"
+    assert note.brief_error and "简洁纪要" in note.brief_error
+    assert "详细纪要" in (note.markdown or "")
+    assert not (note.markdown_brief or "").strip()
+    assert out["brief_ok"] is False and out["brief_error"]
+    brief_asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_brief_md(note.version)
+    assert not brief_asset.exists()
+
+    # 补跑：模型这次听话了 —— 只该再调一次简洁版，map / 详细版一次都不许重跑
+    llm_transport(lambda req: httpx.Response(
+        200, json=_chat_body("# 简洁纪要\n" + "一句话结论。" * 40)))
+    minutes_before = _count_purpose(pid, "notes_minutes")
+    map_before = _count_purpose(pid, "notes_map")
+    ids_before = len(json.loads(note.call_ids_json))
+    out2 = asyncio.run(notes_runner.run(ctx))
+
+    assert out2["kinds"] == ["brief"]
+    assert _count_purpose(pid, "notes_minutes") == minutes_before
+    assert _count_purpose(pid, "notes_map") == map_before
+    fixed = repo_llm.get_note(note_id)
+    assert fixed is not None and fixed.status == "ok" and fixed.brief_error == ""
+    assert "简洁纪要" in (fixed.markdown_brief or "")
+    assert "详细纪要" in (fixed.markdown or "")            # 详细版原样保留，没被清空
+    assert len(json.loads(fixed.call_ids_json)) == ids_before + 1   # 调用是追加不是覆盖
+    assert brief_asset.exists() and "简洁纪要" in brief_asset.read_text(encoding="utf-8")
+
+
+def test_note_brief_markdown_download_patch_and_docx(
+    api: TestClient, s3_env: dict[str, Any]
+) -> None:
+    """T-202：简洁版能单独下载 / 手工改（同步工程目录）/ 导出 docx；缺正文时明确报错。"""
+
+    pid = s3_env["pid"]
+    note = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                               provider_id="x", provider_name="P", model="m")
+    repo_llm.update_note(note.id, status="partial", content_json="{}",
+                         markdown="# 详细 一句话", brief_error="上次超时")
+
+    # 还没生成简洁版：下载 / 导出都得明确报错，而不是回一份空文件
+    assert api.get(f"/api/notes/{note.id}/markdown", params={"kind": "brief"}).status_code >= 400
+    assert api.get(f"/api/notes/{note.id}/export.docx", params={"kind": "brief"}).status_code >= 400
+    assert api.get(f"/api/notes/{note.id}/markdown", params={"kind": "nope"}).status_code >= 400
+
+    r = api.patch(f"/api/notes/{note.id}", json={"markdown_brief": "# 简洁 一句话"})
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["markdown_brief"] == "# 简洁 一句话" and data["has_brief"] is True
+    assert data["brief_error"] == ""                     # 用户补上正文 → 失败提示清掉
+    brief_asset = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_brief_md(note.version)
+    assert brief_asset.read_text(encoding="utf-8") == "# 简洁 一句话"
+
+    dl = api.get(f"/api/notes/{note.id}/markdown", params={"kind": "brief"})
+    assert dl.status_code == 200 and dl.text == "# 简洁 一句话"
+    assert "简洁纪要" in unquote(dl.headers["content-disposition"])
+
+    dx = api.get(f"/api/notes/{note.id}/export.docx", params={"kind": "brief"})
+    assert dx.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dx.content)) as z:
+        doc = z.read("word/document.xml").decode("utf-8")
+    assert "简洁" in doc
+
+
+def test_export_notes_docx_can_pick_brief_version(
+    api: TestClient, s3_env: dict[str, Any]
+) -> None:
+    """T-202：工程级导出也能选简洁版；最近一版没简洁正文时给一条人话错误。"""
+
+    pid = s3_env["pid"]
+    note = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                               provider_id="x", provider_name="P", model="m")
+    repo_llm.update_note(note.id, status="ok",
+                         content_json=json.dumps(GOOD_JSON, ensure_ascii=False),
+                         markdown=prompts.to_markdown(GOOD_JSON, "月会"),
+                         markdown_brief="# 月会 · 简洁纪要\n\n## 一、会议基本信息\n站会")
+
+    brief = api.get(f"/api/projects/{pid}/export/notes.docx", params={"kind": "brief"})
+    assert brief.status_code == 200 and "简洁" in unquote(brief.headers["content-disposition"])
+    with zipfile.ZipFile(io.BytesIO(brief.content)) as z:
+        doc = z.read("word/document.xml").decode("utf-8")
+    assert "会议基本信息" in doc
+
+    # 换一版只有详细正文的：导简洁版要明确报错，而不是悄悄给详细版
+    plain = repo_llm.create_note(project_id=pid, version=repo_llm.next_note_version(pid),
+                                 provider_id="x", provider_name="P", model="m")
+    repo_llm.update_note(plain.id, status="ok", content_json="{}", markdown="# 只有详细")
+    assert api.get(f"/api/projects/{pid}/export/notes.docx",
+                   params={"kind": "brief"}).status_code >= 400

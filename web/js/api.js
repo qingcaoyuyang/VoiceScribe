@@ -221,11 +221,21 @@ export const VS = {
   createNote: (pid, body = {}) => api.post(`/api/projects/${pid}/notes`, body),
   patchNote: (nid, body) => api.patch(`/api/notes/${nid}`, body),
   deleteNote: (nid) => api.del(`/api/notes/${nid}`),
-  /** 某一版纪要的 Markdown 资产（S9）：优先读工程目录里的 notes_v<N>.md。 */
-  noteMarkdown: (nid) => downloadFile(`/api/notes/${nid}/markdown`, "纪要.md"),
-  /** 纪要以 docx 导出（T-131）：只导最近一版 status=="ok" 的成稿。 */
-  exportNotesDocx: (pid) =>
-    downloadFile(`/api/projects/${pid}/export/notes.docx`, "纪要.docx"),
+  /** 补跑一版没跑完的纪要（T-202）：详细版在、简洁版缺时只补简洁版，不重跑 map。 */
+  retryNote: (nid) => api.post(`/api/notes/${nid}/retry`, {}),
+  /** 某一版纪要的 Markdown 资产（S9）：优先读工程目录里的 notes_v<N>.md。
+   *  kind = "detail"（详细纪要，默认）| "brief"（简洁纪要，T-202）。 */
+  noteMarkdown: (nid, kind = "detail") =>
+    downloadFile(`/api/notes/${nid}/markdown?kind=${kind}`,
+                 kind === "brief" ? "简洁纪要.md" : "纪要.md"),
+  /** 指定版本的纪要 docx（T-202）：kind 决定导出详细版还是简洁版。 */
+  noteDocx: (nid, kind = "detail") =>
+    downloadFile(`/api/notes/${nid}/export.docx?kind=${kind}`,
+                 kind === "brief" ? "简洁纪要.docx" : "纪要.docx"),
+  /** 纪要以 docx 导出（T-131）：只导最近一版成稿（status ok/partial）。 */
+  exportNotesDocx: (pid, kind = "detail") =>
+    downloadFile(`/api/projects/${pid}/export/notes.docx?kind=${kind}`,
+                 kind === "brief" ? "简洁纪要.docx" : "纪要.docx"),
 
   /** S3 跨工程全文检索（T-130）：命中带工程名与说话人，可直接跳回原工程。 */
   search: (q, limit = 100) =>

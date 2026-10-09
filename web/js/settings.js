@@ -63,8 +63,10 @@ const FIELDS = [
     hint: "逐字稿超过此字符数就走「分段要点 → 合并成稿」两轮调用；短稿一次成稿。默认 12000（≈2h 会议）。" },
   { key: "llm_calls_keep", label: "保留交互记录条数", type: "int", step: "50", min: 0,
     hint: "每个工程最多留多少条 AI 交互记录，超出按时间删最老的。默认 200；0 = 不留。记录很占磁盘，别调太大。" },
-  { key: "notes_prompt_template", label: "纪要系统提示词（留空 = 用内置默认）", type: "text", multiline: true,
-    hint: "整体替换内置提示词。三条防幻觉规则（引用必须可定位、负责人只能来自花名册、必须合法 JSON）在代码里强制执行，改模板也绕不过去。" },
+  { key: "notes_prompt_template", label: "详细纪要 Prompt（留空 = 用内置默认）", type: "text", multiline: true,
+    hint: "生成纪要时连同最新逐字稿一起发给大模型，要它返回一份完整 Markdown：摘要 / 议题 / 决议 / 行动项，并带 [序号] 可溯源引用。三条防幻觉规则（引用必须可定位、负责人只能来自花名册、行动项必须能被原文支撑）在代码里强制执行，改模板也绕不过去。" },
+  { key: "notes_brief_prompt_template", label: "简洁纪要 Prompt（留空 = 用内置默认）", type: "text", multiline: true,
+    hint: "同一份逐字稿、同一次生成里的第二份产物：只要会议基本信息 / 会议结论 / 核心内容 / 待办事项（最明确的几项），正文 300~600 字。留空用内置默认；留空不影响详细纪要。" },
   // ---- S8a 新增 ----
   { key: "auto_notes", label: "处理完成自动整理纪要", type: "bool",
     hint: "上传/导入/录制的音频跑完 8 阶段后，自动用默认 Provider 生成一份会议纪要（按你的 token 计费）。没配 Provider 则静默跳过。默认开；想省钱或只要逐字稿可关。" },

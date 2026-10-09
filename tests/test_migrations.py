@@ -29,6 +29,9 @@ def test_fresh_db_has_all_migrations(tmp_db: Path) -> None:
         ("llm_providers", "reasoning_effort"),
         ("notes", "version"),
         ("notes", "call_ids_json"),
+        # T-202：一版纪要两份产物（详细 notes_vN.md / 简洁 notes_vN_brief.md）+ 简洁版失败原因
+        ("notes", "markdown_brief"),
+        ("notes", "brief_error"),
         # S7-new：人物画像表（新表，新库直接建好；老库由 schema.sql 的 CREATE IF NOT EXISTS 补齐）
         ("speaker_profiles", "speaker_id"),
         ("speaker_profiles", "content_json"),

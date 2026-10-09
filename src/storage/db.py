@@ -79,6 +79,10 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     # 幂等：跑过一次后值已是新值，条件不成立 → 不会重复覆盖。
     ("M-15", "UPDATE settings SET value='0.65' WHERE key='auto_confirm_pct' AND value='0.6'"),
     ("M-16", "UPDATE settings SET value='3000' WHERE key='auto_name_min_ms' AND value='1500'"),
+    # T-202：一个纪要版本 = 两份产物（详细 + 简洁）。简洁版正文单独一列而不是新开一行，
+    # 因为用户要的是「每一版都跑出详细纪要和简洁纪要」—— 版本号共享，清单上仍是一行一版。
+    ("M-17", "ALTER TABLE notes ADD COLUMN markdown_brief TEXT"),
+    ("M-18", "ALTER TABLE notes ADD COLUMN brief_error TEXT NOT NULL DEFAULT ''"),
 )
 
 

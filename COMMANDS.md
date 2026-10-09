@@ -71,7 +71,7 @@
 
 | 命令 | 作用 |
 |---|---|
-| `uv run pytest tests -q` | 全量测试（358 条，离线，约 52s） |
+| `uv run pytest tests -q` | 全量测试（372 条，离线，约 52s） |
 | `uv run pytest tests/test_realtime.py -q` | 只跑某个文件 |
 | `uv run ruff check src tests scripts` | 静态检查 |
 | `uv run mypy src` | 类型检查（strict） |

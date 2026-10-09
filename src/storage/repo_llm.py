@@ -369,6 +369,8 @@ class NoteRow:
     template: str
     content_json: str
     markdown: str | None
+    markdown_brief: str | None        # T-202 简洁纪要（与 markdown 同属一个版本）
+    brief_error: str                  # 简洁版失败原因；'' = 正常
     llm_call_id: str | None
     version: int
     call_ids_json: str
@@ -448,8 +450,9 @@ def mark_call_failed(cid: str, error: str) -> None:
 def update_note(nid: str, **fields_in: Any) -> None:
     from src.storage import db
 
-    allowed = {"content_json", "markdown", "llm_call_id", "status", "provider_id",
-               "provider_name", "model", "template", "version", "call_ids_json"}
+    allowed = {"content_json", "markdown", "markdown_brief", "brief_error", "llm_call_id",
+               "status", "provider_id", "provider_name", "model", "template", "version",
+               "call_ids_json"}
     pairs = {k: v for k, v in fields_in.items() if k in allowed}
     if not pairs:
         return

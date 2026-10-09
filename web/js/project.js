@@ -1371,7 +1371,8 @@ function wireSearch() {
 
 // ---------------- 纪要（S3 T-129/T-131）----------------
 
-const NOTE_STATUS = { queued: "排队中", running: "生成中", ok: "成稿", failed: "失败" };
+const NOTE_STATUS = { queued: "排队中", running: "生成中", ok: "成稿",
+  partial: "部分成功（缺简洁版）", failed: "失败" };
 
 /** 引用角标 → 点一下跳回原句并播放（纪要必须能溯源，否则没法核对）。 */
 function citeChip(seq) {
@@ -1461,6 +1462,7 @@ function noteEditor(content) {
 const CALL_PURPOSE_LABEL = {
   connectivity_test: "连通测试", notes_map: "纪要·分段要点",
   notes_reduce: "纪要·合并成稿", notes_minutes: "纪要·一次成稿",
+  notes_brief: "纪要·简洁版成稿", notes_brief_reduce: "纪要·简洁版合并",
   profile_map: "画像·分段取素材", profile_reduce: "画像·合并成稿",
   profile_final: "画像·一次成稿",
 };
@@ -1514,13 +1516,15 @@ async function openNotesDialog() {
   const modelSel = el("select", { title: "这次生成用哪个模型；默认 = 设置里带「默认」标签的那个" });
   const body = el("div", {}, [
     el("p", { class: "small muted",
-      text: "点「生成纪要」＝ 把当前最新的逐字稿打包，连同纪要系统提示词一起发给大模型，让它直接返回 " +
-            "Markdown 正文。每次生成新增一个版本（最新的排在第一行），md 同时作为资产存进工程目录，" +
-            "随时能打开或下载；每一版的「交互过程」都能看到发给模型的和它回的原文。" }),
+      text: "点「生成纪要」＝ 把当前最新的逐字稿打包，各配一份提示词（详细纪要 Prompt / 简洁纪要 Prompt）" +
+            "发给大模型，一次生成产出两份 Markdown —— 详细纪要（摘要 / 议题 / 决议 / 行动项，带可溯源引用）" +
+            "与简洁纪要（只留会议基本信息、会议结论、核心内容与最明确的几项待办）。每次生成新增一个版本号" +
+            "（最新的排在第一行），两份 md 都作为资产存进工程目录，随时能打开或下载；" +
+            "每一版的「交互过程」都能看到发给模型的和它回的原文。" }),
     listHost, viewHost, status,
   ]);
   const btnNew = el("button", { class: "btn primary", text: "生成纪要" });
-  const btnExport = el("button", { class: "btn ghost", text: "导出 docx" });
+  const btnExport = el("button", { class: "btn ghost", text: "导出 docx…" });
   const d = dialog("会议纪要", body, {
     wide: true,
     footer: [el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }),
@@ -1574,8 +1578,13 @@ async function openNotesDialog() {
     }
   };
 
-  /** 查看某一版：md 就是正文（老版本可能只有结构化 content，仍然给结构化编辑器）。 */
-  const showNote = async (nid) => {
+  /**
+   * 查看某一版：详细 / 简洁两个页签，各自一份 Markdown 资产（T-202）。
+   * 详细版若是老的结构化 content → 给结构化编辑器（改的是 content，导出才一致）；
+   * 其余一律按 Markdown 渲染。简洁版只认 Markdown；缺这一份时给出失败原因 +
+   * 一键「补生成简洁版」—— 只花一次调用的钱，不重跑 map 段。
+   */
+  const showNote = async (nid, initialKind = "detail") => {
     viewHost.replaceChildren(el("div", { class: "small muted pulse", text: "读取中…" }));
     let n;
     try {
@@ -1586,44 +1595,79 @@ async function openNotesDialog() {
       toastError(err);
       return;
     }
+
+    let kind = initialKind === "brief" ? "brief" : "detail";
     let md = n.markdown || "";
+    let mdBrief = n.markdown_brief || "";
     const structured = !!(n.content && Object.keys(n.content).length > 0);
     const editor = structured ? noteEditor(n.content) : null;
     const ta = el("textarea", { rows: "18", style: { width: "100%" } });
-    ta.value = md;
-    let mdEditing = false;
+    let editing = false;
 
+    const tabDetail = el("button", { class: "btn xs", text: "详细纪要" });
+    const tabBrief = el("button", { class: "btn xs", text: "简洁纪要" });
     const btnSave = el("button", { class: "btn primary sm", text: "保存修改" });
     const btnEdit = el("button", { class: "btn xs ghost", text: "编辑 Markdown" });
     const btnMd = el("button", { class: "btn xs ghost", text: "下载 md" });
+    const btnDocx = el("button", { class: "btn xs ghost", text: "导出 docx" });
+    const btnRetry = el("button", { class: "btn xs", text: "补生成简洁版" });
     const btnDir = el("button", { class: "btn xs ghost", text: "打开工程目录",
-      title: "md 资产就在工程目录里（notes_vN.md）" });
+      title: "两份 md 资产就在工程目录里（notes_vN.md / notes_vN_brief.md）" });
+    const briefNote = el("div", { style: { marginBottom: "6px" } });
     const viewBox = el("div", { style: { maxHeight: "46vh", overflow: "auto",
       border: "1px solid var(--line)", borderRadius: "6px", padding: "8px 10px" } });
 
+    const bodyOf = () => (kind === "brief" ? mdBrief : md);
+    const briefMissing = () => !mdBrief.trim();
+
     const renderBody = () => {
-      if (structured) {
+      const isBrief = kind === "brief";
+      tabDetail.className = isBrief ? "btn xs ghost" : "btn xs primary";
+      tabBrief.className = isBrief ? "btn xs primary" : "btn xs ghost";
+      tabBrief.textContent = briefMissing() ? "简洁纪要（缺）" : "简洁纪要";
+
+      const useEditor = structured && !isBrief;
+      if (useEditor) {
         viewBox.replaceChildren(editor.node);
-        btnEdit.hidden = true;
-        btnSave.hidden = false;
-        return;
+      } else {
+        const text = bodyOf();
+        ta.value = text;
+        viewBox.replaceChildren(editing ? ta : (text ? mdToNode(text)
+          : el("div", { class: "small muted",
+              text: isBrief ? "（这一版还没有简洁纪要）" : "（这一版没有正文）" })));
       }
-      viewBox.replaceChildren(mdEditing ? ta : (md ? mdToNode(md)
-        : el("div", { class: "small muted", text: "（这一版没有正文）" })));
-      btnEdit.hidden = false;
-      btnEdit.textContent = mdEditing ? "退出编辑" : "编辑 Markdown";
-      btnSave.hidden = !mdEditing;
+      const missing = isBrief && briefMissing();
+      btnEdit.hidden = useEditor || missing;
+      btnEdit.textContent = editing ? "退出编辑" : "编辑 Markdown";
+      btnSave.hidden = !useEditor && !editing;
+      btnMd.hidden = missing;
+      btnDocx.hidden = missing;
+      btnRetry.hidden = !missing;
+      briefNote.replaceChildren();
+      if (missing) {
+        briefNote.appendChild(el("div", {
+          class: n.brief_error ? "small" : "small muted",
+          style: n.brief_error ? { color: "var(--bad)" } : null,
+          text: n.brief_error
+            ? "上次生成简洁纪要失败：" + n.brief_error + "（点「补生成简洁版」，只花一次调用的钱）"
+            : "这一版还没有简洁纪要（多为补跑前的老版本）。点「补生成简洁版」即可，不必重跑详细版。" }));
+      }
     };
 
-    btnEdit.addEventListener("click", () => { mdEditing = !mdEditing; renderBody(); });
+    tabDetail.addEventListener("click", () => { kind = "detail"; editing = false; renderBody(); });
+    tabBrief.addEventListener("click", () => { kind = "brief"; editing = false; renderBody(); });
+    btnEdit.addEventListener("click", () => { editing = !editing; renderBody(); });
     btnSave.addEventListener("click", async () => {
       btnSave.disabled = true;
       try {
-        await VS.patchNote(nid, structured ? { content: editor.collect() } : { markdown: ta.value });
+        if (kind === "brief") await VS.patchNote(nid, { markdown_brief: ta.value });
+        else if (structured) await VS.patchNote(nid, { content: editor.collect() });
+        else await VS.patchNote(nid, { markdown: ta.value });
         const n2 = await VS.note(nid);
+        n = n2;
         md = n2.markdown || "";
-        ta.value = md;
-        mdEditing = false;
+        mdBrief = n2.markdown_brief || "";
+        editing = false;
         renderBody();
         toast("已保存（工程目录里的 md 同步更新）", "ok");
       } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
@@ -1631,10 +1675,40 @@ async function openNotesDialog() {
     btnMd.addEventListener("click", async () => {
       btnMd.disabled = true;
       try {
-        const { blob, filename } = await VS.noteMarkdown(nid);
+        const { blob, filename } = await VS.noteMarkdown(nid, kind);
         saveBlob(blob, filename);
         toast("已下载 " + filename, "ok");
       } catch (err) { toastError(err); } finally { btnMd.disabled = false; }
+    });
+    btnDocx.addEventListener("click", async () => {
+      btnDocx.disabled = true;
+      try {
+        const { blob, filename } = await VS.noteDocx(nid, kind);
+        saveBlob(blob, filename);
+        toast("已导出 " + filename, "ok");
+      } catch (err) { toastError(err); } finally { btnDocx.disabled = false; }
+    });
+    btnRetry.addEventListener("click", async () => {
+      btnRetry.disabled = true;
+      status.replaceChildren(el("span", { class: "small muted pulse",
+        text: "正在补生成简洁纪要…（只调一次模型，不重跑详细版）" }));
+      try {
+        const r = await VS.retryNote(nid);
+        const snap = await waitTask(r.task_id, 900);
+        const t = snap && snap.task;
+        if (!t || t.status !== "succeeded") {
+          throw new Error(t && (t.error || t.stage_label) ||
+            "补生成超时，可到「设置 → AI 交互记录」看调用过程");
+        }
+        status.replaceChildren(el("span", { class: "small", text: "简洁纪要已补生成" }));
+        toast("简洁纪要已补生成", "ok");
+        await reload();
+        await showNote(nid, "brief");
+      } catch (err) {
+        status.replaceChildren(el("span", { class: "small", style: { color: "var(--bad)" },
+          text: String((err && err.message) || err) }));
+        toastError(err);
+      } finally { btnRetry.disabled = false; }
     });
     btnDir.addEventListener("click", async () => {
       try {
@@ -1649,10 +1723,14 @@ async function openNotesDialog() {
         el("strong", { class: "small",
           text: "v" + n.version + " · " + fmtDate(n.created_at) + " · " + (n.model || "-") }),
         el("span", { class: "tag", text: NOTE_STATUS[n.status] || n.status }),
-        n.has_md_file ? el("span", { class: "tag auto", text: "md 已存入工程目录" }) : null,
+        n.has_md_file ? el("span", { class: "tag auto", text: "详细 md 已存入工程目录" }) : null,
+        mdBrief.trim() ? el("span", { class: "tag auto", text: "简洁 md 已存入工程目录" }) : null,
         el("span", { class: "spacer", style: { flex: "1" } }),
-        btnEdit, btnMd, btnDir, btnSave,
+        btnEdit, btnMd, btnDocx, btnDir, btnSave,
       ].filter(Boolean)),
+      el("div", { class: "row", style: { marginBottom: "6px", gap: "4px", alignItems: "center" } },
+        [tabDetail, tabBrief]),
+      briefNote,
       viewBox);
     renderBody();
   };
@@ -1684,23 +1762,27 @@ async function openNotesDialog() {
     const t = el("table", { class: "list" });
     t.appendChild(el("thead", {}, [el("tr", {}, [
       el("th", { text: "版本" }), el("th", { text: "时间" }), el("th", { text: "模型" }),
-      el("th", { text: "状态" }), el("th", { text: "" }),
+      el("th", { text: "产物" }), el("th", { text: "状态" }), el("th", { text: "" }),
     ])]));
     const tb = el("tbody");
     for (const n of items) {
-      const btnDl = el("button", { class: "btn xs ghost", text: "下载 md" });
-      btnDl.addEventListener("click", async () => {
-        btnDl.disabled = true;
-        try {
-          const { blob, filename } = await VS.noteMarkdown(n.id);
-          saveBlob(blob, filename);
-          toast("已下载 " + filename, "ok");
-        } catch (err) { toastError(err); } finally { btnDl.disabled = false; }
-      });
+      const dlBtn = (kind, label) => {
+        const b = el("button", { class: "btn xs ghost", text: label });
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          try {
+            const { blob, filename } = await VS.noteMarkdown(n.id, kind);
+            saveBlob(blob, filename);
+            toast("已下载 " + filename, "ok");
+          } catch (err) { toastError(err); } finally { b.disabled = false; }
+        });
+        return b;
+      };
       const ops = [
         el("button", { class: "btn xs ghost", text: "查看", onclick: () => showNote(n.id) }),
-        btnDl,
+        dlBtn("detail", "下载详细 md"),
       ];
+      if (n.has_brief) ops.push(dlBtn("brief", "下载简洁 md"));
       if ((n.call_ids || []).length) {
         ops.push(el("button", { class: "btn xs ghost", text: "交互过程",
           title: "看这一版发给模型的和模型回的原文",
@@ -1711,6 +1793,12 @@ async function openNotesDialog() {
         el("td", { class: "small mono", text: "v" + n.version }),
         el("td", { class: "small", text: fmtDate(n.created_at) }),
         el("td", { class: "small mono", text: n.model || "-" }),
+        el("td", { class: "small", style: { whiteSpace: "nowrap" } }, [
+          el("span", { class: "tag" + (n.has_md_file ? " auto" : ""),
+            text: "详细 " + (n.has_md_file ? "✓" : "✗") }),
+          el("span", { class: "tag" + (n.has_brief ? " auto" : ""),
+            text: "简洁 " + (n.has_brief ? "✓" : (n.brief_error ? "✗" : "–")) }),
+        ]),
         el("td", { class: "small", style: n.status === "ok" ? null : { color: "var(--warn)" },
           text: NOTE_STATUS[n.status] || n.status }),
         el("td", { class: "row", style: { gap: "4px", flexWrap: "wrap" } }, ops),
@@ -1718,9 +1806,10 @@ async function openNotesDialog() {
     }
     t.appendChild(tb);
     listHost.replaceChildren(t, el("div", { class: "xs muted", style: { marginTop: "4px" },
-      text: "共 " + items.length + " 版 · 最新的在最上面（v 越大越新）· md 资产在工程目录里，" +
-            "点「打开工程目录」直接看" }));
-    const first = items.find((n) => n.status === "ok") || items[0];
+      text: "共 " + items.length + " 版 · 最新的在最上面（v 越大越新）· 每版两份 md（详细 / 简洁）" +
+            "都在工程目录里，点「打开工程目录」直接看" }));
+    // 「部分成功」也是能看的成稿（详细版在），别让默认视图跳过它去开更老的一版
+    const first = items.find((n) => n.status === "ok" || n.status === "partial") || items[0];
     if (first) await showNote(first.id);
   };
 
@@ -1751,13 +1840,25 @@ async function openNotesDialog() {
     } finally { btnNew.disabled = false; }
   });
 
-  btnExport.addEventListener("click", async () => {
+  // 一个「导出」按钮，点了再问导哪一版 —— 不再摆一排导出按钮让人猜。
+  const doExport = async (kind) => {
     btnExport.disabled = true;
     try {
-      const { blob, filename } = await VS.exportNotesDocx(PID);
+      const { blob, filename } = await VS.exportNotesDocx(PID, kind);
       saveBlob(blob, filename);
       toast("已导出 " + filename, "ok");
     } catch (err) { toastError(err); } finally { btnExport.disabled = false; }
+  };
+  btnExport.addEventListener("click", () => {
+    const dd = dialog("导出纪要 docx", el("p", { class: "small muted",
+      text: "导出最近一版成稿纪要（status = 成稿 / 部分成功）。详细纪要内容完整（摘要 / 议题 / 决议 / " +
+            "行动项，带可溯源引用）；简洁纪要只含会议基本信息、会议结论、核心内容与最明确的几项待办。" }),
+      { footer: [
+        el("button", { class: "btn ghost", text: "取消", onclick: () => dd.close() }),
+        el("button", { class: "btn", text: "简洁纪要", onclick: () => { dd.close(); doExport("brief"); } }),
+        el("button", { class: "btn primary", text: "详细纪要",
+          onclick: () => { dd.close(); doExport("detail"); } }),
+      ] });
   });
 
   await loadModelOptions();

@@ -98,6 +98,15 @@ class ProjectFiles:
 
         return self.dir / f"notes_v{int(version)}.md"
 
+    def notes_brief_md(self, version: int) -> Path:
+        """简洁纪要 Markdown 资产：notes_v<N>_brief.md（T-202）。
+
+        与 notes_md(version) 同一版本号的第二份产物，两份都在工程目录里，
+        用户双击就能打开、拷走，不必经过网页导出。
+        """
+
+        return self.dir / f"notes_v{int(version)}_brief.md"
+
     @property
     def export_path(self) -> Path:
         """导出包落地的**临时**文件：data/tmp/exports/<pid>-<ts>.vsproj。

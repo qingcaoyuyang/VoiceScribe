@@ -47,6 +47,7 @@ def _call_ids(n: repo_llm.NoteRow) -> list[str]:
 
 
 def _note_view(n: repo_llm.NoteRow, st: AppState, *, with_content: bool = True) -> dict[str, Any]:
+    pf = ProjectFiles(st.settings.projects_dir, n.project_id)
     d: dict[str, Any] = {
         "id": n.id,
         "project_id": n.project_id,
@@ -57,7 +58,11 @@ def _note_view(n: repo_llm.NoteRow, st: AppState, *, with_content: bool = True) 
         "version": n.version,
         "call_ids": _call_ids(n),
         # md 已落到工程目录里（用户能直接打开）—— 前端据此显示「打开文件」而不是「下载内容」
-        "has_md_file": ProjectFiles(st.settings.projects_dir, n.project_id).notes_md(n.version).exists(),
+        "has_md_file": pf.notes_md(n.version).exists(),
+        # T-202：一个版本两份产物（详细 notes_vN.md / 简洁 notes_vN_brief.md）
+        "has_brief_md_file": pf.notes_brief_md(n.version).exists(),
+        "brief_error": n.brief_error or "",
+        "has_brief": bool((n.markdown_brief or "").strip()),
         "status": n.status,
         "created_at": n.created_at,
         "updated_at": n.updated_at,
@@ -65,6 +70,7 @@ def _note_view(n: repo_llm.NoteRow, st: AppState, *, with_content: bool = True) 
     if with_content:
         d["content"] = _content_of(n)
         d["markdown"] = n.markdown or ""
+        d["markdown_brief"] = n.markdown_brief or ""
     return d
 
 
@@ -75,7 +81,8 @@ def _require_project(pid: str) -> repo_projects.ProjectRow:
     return proj
 
 
-def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None) -> None:
+def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None,
+                  kind: str = "detail") -> None:
     """把（可能是手工改过的）正文同步进工程目录的 notes_v<N>.md。
 
     落盘失败只告警：DB 里的全文才是权威副本，文件是「顺手能打开」的便利资产。
@@ -86,7 +93,8 @@ def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None) -> No
     try:
         pf = ProjectFiles(st.settings.projects_dir, n.project_id)
         pf.ensure()
-        pf.notes_md(n.version).write_text(markdown, encoding="utf-8")
+        path = pf.notes_brief_md(n.version) if kind == "brief" else pf.notes_md(n.version)
+        path.write_text(markdown, encoding="utf-8")
     except OSError as exc:
         log.warning("纪要 md 资产同步失败 note=%s：%s", n.id, exc)
 
@@ -137,29 +145,62 @@ async def get_note(request: Request, nid: str) -> dict[str, Any]:
     return ok(_note_view(n, vs(request)))
 
 
+def _kind_or_400(kind: str) -> str:
+    """纪要产物二选一（T-202）：detail = 详细纪要，brief = 简洁纪要。"""
+
+    k = (kind or "detail").strip().lower()
+    if k not in {"detail", "brief"}:
+        raise InvalidRequest(f"不支持的纪要类型：{kind}（只能是 detail 或 brief）")
+    return k
+
+
+@router.post("/api/notes/{nid}/retry")
+async def retry_note(request: Request, nid: str) -> dict[str, Any]:
+    """补跑一版没跑完的纪要（T-202）：详细版在、简洁版缺（或反过来）时只补缺的那份。
+
+    作业内部按「哪份产物是空的」决定跑什么（见 notes/runner），所以这里只负责入队 ——
+    界面上的「补生成简洁版」走的就是这条路，长会议不必为重跑 map 段再付一次钱。
+    """
+
+    st = vs(request)
+    n = repo_llm.get_note(nid)
+    if n is None:
+        raise InvalidRequest(f"纪要不存在：{nid}")
+    _require_project(n.project_id)
+    repo_llm.update_note(nid, status="queued")
+    tid = await st.orchestrator.enqueue(n.project_id, kind=TaskKind.NOTES.value, ref_id=nid)
+    log.info("纪要补跑入队 note=%s task=%s", nid, tid)
+    return ok({"note_id": nid, "task_id": tid, "version": n.version})
+
+
 @router.get("/api/notes/{nid}/markdown")
-async def download_note_markdown(request: Request, nid: str) -> Response:
+async def download_note_markdown(request: Request, nid: str, kind: str = "detail") -> Response:
     """下载某一版纪要的 Markdown 资产（S9）。
 
-    优先读工程目录里的 notes_v<N>.md（用户自己打开过、可能改过的那份）；
-    文件不在（老数据 / 被清理）就回落到 DB 里的全文 —— 永远不让用户拿不到东西。
+    优先读工程目录里的 notes_v<N>.md（详细版）/ notes_v<N>_brief.md（简洁版，T-202）——
+    用户自己打开过、可能改过的那份；文件不在（老数据 / 被清理）就回落到 DB 里的全文，
+    永远不让用户拿不到东西。
     """
 
     from src.api.routes_transcript import _download, _safe_filename
 
+    k = _kind_or_400(kind)
     n = repo_llm.get_note(nid)
     if n is None:
         raise InvalidRequest(f"纪要不存在：{nid}")
     pf = ProjectFiles(vs(request).settings.projects_dir, n.project_id)
-    path = pf.notes_md(n.version)
-    body = path.read_text(encoding="utf-8") if path.exists() else (n.markdown or "")
+    path = pf.notes_brief_md(n.version) if k == "brief" else pf.notes_md(n.version)
+    fallback = (n.markdown_brief or "") if k == "brief" else (n.markdown or "")
+    body = path.read_text(encoding="utf-8") if path.exists() else fallback
     if not body.strip():
-        raise InvalidRequest("这一版纪要还没有正文，先生成一次再下载")
+        raise InvalidRequest("这一版还没有「简洁纪要」正文，先生成一次再下载" if k == "brief"
+                             else "这一版纪要还没有正文，先生成一次再下载")
     proj = repo_projects.get_project(n.project_id)
     name = _safe_filename(proj.name if proj else n.project_id, n.project_id)
-    repo_audit.record("export", target=f"纪要-v{n.version}.md", project_id=n.project_id,
+    label = "简洁纪要" if k == "brief" else "纪要"
+    repo_audit.record("export", target=f"{label}-v{n.version}.md", project_id=n.project_id,
                       detail=f"note={nid}")
-    return _download(body.encode("utf-8"), f"{name}-纪要-v{n.version}.md",
+    return _download(body.encode("utf-8"), f"{name}-{label}-v{n.version}.md",
                      "text/markdown; charset=utf-8")
 
 
@@ -177,10 +218,15 @@ async def patch_note(request: Request, nid: str, body: NotePatchBody) -> dict[st
         fields["markdown"] = prompts.to_markdown(body.content, proj.name if proj else n.project_id)
     elif body.markdown is not None:
         fields["markdown"] = body.markdown
+    if body.markdown_brief is not None:
+        fields["markdown_brief"] = body.markdown_brief
+        if n.brief_error:
+            fields["brief_error"] = ""       # 用户亲手补上了正文 → 失败原因不再提示
     if fields:
         repo_llm.update_note(nid, **fields)
         # 手工改了正文也要把工程目录里的 md 资产同步过去，否则「打开文件」看到的是旧版
         _sync_md_file(vs(request), n, fields.get("markdown"))
+        _sync_md_file(vs(request), n, fields.get("markdown_brief"), kind="brief")
     updated = repo_llm.get_note(nid)
     assert updated is not None
     return ok(_note_view(updated, vs(request)))
@@ -193,28 +239,66 @@ async def delete_note(request: Request, nid: str) -> dict[str, Any]:
     return ok({"deleted": nid})
 
 
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _note_docx(note: repo_llm.NoteRow, project_name: str, kind: str) -> bytes:
+    """一版纪要 → docx 字节。kind=brief 走简洁版正文（T-202）。"""
+
+    from src.util.docxwriter import make_docx
+
+    if kind == "brief":
+        md = note.markdown_brief or ""
+        if not md.strip():
+            raise InvalidRequest("这一版还没有「简洁纪要」正文，先生成一次再导出")
+        # 简洁版正文自带 H1 与「第 N 版 · 简洁纪要」来源行（_asset_header 写的），
+        # 直接按它的结构渲染即可，不再另加标题 —— 与详细版的 md 路径同一口径。
+        return make_docx(md_to_blocks(md))
+    content = _content_of(note)
+    # S9：Markdown 路径的纪要不落结构化 content —— docx 直接按 md 的结构渲染，内容一句不丢
+    blocks = _note_blocks(project_name, content, note) if content else md_to_blocks(note.markdown or "")
+    if not blocks:
+        raise InvalidRequest("这一版还没有正文，先生成一次再导出")
+    return make_docx(blocks)
+
+
 @router.get("/api/projects/{pid}/export/notes.docx")
-async def export_notes_docx(request: Request, pid: str) -> Response:
-    """把最近一版成稿纪要导出 docx（T-131）。"""
+async def export_notes_docx(request: Request, pid: str, kind: str = "detail") -> Response:
+    """把最近一版成稿纪要导出 docx（T-131）。kind=brief 导出简洁版。"""
 
     proj = _require_project(pid)
-    notes = [n for n in repo_llm.list_notes(pid, limit=20) if n.status == "ok"]
+    # 「部分成功」也算成稿：详细版是真的、能用的，不能因为简洁版失败就不给导出
+    notes = [n for n in repo_llm.list_notes(pid, limit=20) if n.status in {"ok", "partial"}]
     if not notes:
         raise InvalidRequest("该工程还没有生成成功的纪要，先点『生成纪要』")
     from src.api.routes_transcript import _download, _safe_filename
-    from src.util.docxwriter import make_docx
 
-    note = notes[0]
-    content = _content_of(note)
-    # S9：Markdown 路径的纪要不落结构化 content —— docx 直接按 md 的结构渲染，内容一句不丢
-    blocks = _note_blocks(proj.name, content, note) if content else md_to_blocks(note.markdown or "")
-    body = make_docx(blocks)
-    log.info("导出纪要 docx project=%s note=%s", pid, notes[0].id)
-    repo_audit.record("export", target="纪要.docx", project_id=pid, detail=f"note={notes[0].id}")
-    return _download(
-        body, f"{_safe_filename(proj.name, pid)}-纪要.docx",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    )
+    k = _kind_or_400(kind)
+    body = _note_docx(notes[0], proj.name, k)
+    suffix = "简洁纪要" if k == "brief" else "纪要"
+    log.info("导出纪要 docx project=%s note=%s kind=%s", pid, notes[0].id, k)
+    repo_audit.record("export", target=f"{suffix}.docx", project_id=pid, detail=f"note={notes[0].id}")
+    return _download(body, f"{_safe_filename(proj.name, pid)}-{suffix}.docx", DOCX_MIME)
+
+
+@router.get("/api/notes/{nid}/export.docx")
+async def export_one_note_docx(request: Request, nid: str, kind: str = "detail") -> Response:
+    """把指定版本的纪要导出 docx（T-202）：界面上「详细版 / 简洁版」两个页签各自的导出。"""
+
+    from src.api.routes_transcript import _download, _safe_filename
+
+    k = _kind_or_400(kind)
+    n = repo_llm.get_note(nid)
+    if n is None:
+        raise InvalidRequest(f"纪要不存在：{nid}")
+    proj = repo_projects.get_project(n.project_id)
+    name = proj.name if proj else n.project_id
+    body = _note_docx(n, name, k)
+    suffix = "简洁纪要" if k == "brief" else "纪要"
+    repo_audit.record("export", target=f"{suffix}-v{n.version}.docx",
+                      project_id=n.project_id, detail=f"note={nid}")
+    return _download(body, f"{_safe_filename(name, n.project_id)}-{suffix}-v{n.version}.docx",
+                     DOCX_MIME)
 
 
 def _note_blocks(

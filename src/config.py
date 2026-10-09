@@ -55,6 +55,7 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "llm_calls_keep",
     "monthly_budget_yuan",
     "notes_prompt_template",
+    "notes_brief_prompt_template",
     "asr_channel",
     "auto_notes",
     "profile_auto_update",
@@ -133,7 +134,10 @@ class Settings:
     notes_chunk_chars: int = 12000       # 逐字稿超过此字符数 → 分段 map-reduce 再合并
     llm_calls_keep: int = 200            # 每工程保留的交互记录条数（超出按时间清理）
     monthly_budget_yuan: float = 0.0     # 月度预算（元），0 = 不限
-    notes_prompt_template: str = ""      # 空 = 用内置系统提示词；非空则整体替换（设置页可改）
+    # T-202：一次生成产出两版纪要（详细 + 简洁），各自一份提示词，互不影响。
+    # 空 = 用内置默认提示词；非空则整体替换。两个字段都在 TUNABLE_KEYS 白名单里（设置页可改）。
+    notes_prompt_template: str = ""           # 详细纪要 Prompt
+    notes_brief_prompt_template: str = ""     # 简洁纪要 Prompt（一页纸：基本信息/结论/核心内容/待办）
     # S8a R8-5：流水线跑到终态后自动排一个纪要作业（没配 Provider 就静默跳过）
     auto_notes: bool = True
 
@@ -199,6 +203,7 @@ class Settings:
             "llm_calls_keep": self.llm_calls_keep,
             "monthly_budget_yuan": self.monthly_budget_yuan,
             "notes_prompt_template": self.notes_prompt_template or "(内置默认)",
+            "notes_brief_prompt_template": self.notes_brief_prompt_template or "(内置默认)",
             "asr_channel": self.asr_channel,
             "auto_notes": self.auto_notes,
             "profile_auto_update": self.profile_auto_update,
@@ -287,6 +292,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         llm_calls_keep=_as_int(_env("VS_LLM_CALLS_KEEP", "200"), 200),
         monthly_budget_yuan=_as_float(_env("VS_MONTHLY_BUDGET_YUAN", "0"), 0.0),
         notes_prompt_template=_env("VS_NOTES_PROMPT_TEMPLATE", ""),
+        notes_brief_prompt_template=_env("VS_NOTES_BRIEF_PROMPT_TEMPLATE", ""),
         asr_channel=_env("VS_ASR_CHANNEL", "standard"),
         auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
         profile_auto_update=_as_bool(_env("VS_PROFILE_AUTO_UPDATE", "true"), True),

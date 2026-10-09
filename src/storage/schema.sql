@@ -215,6 +215,8 @@ CREATE TABLE IF NOT EXISTS notes (
   template     TEXT NOT NULL DEFAULT 'minutes',
   content_json TEXT NOT NULL,
   markdown     TEXT,
+  markdown_brief TEXT,                            -- T-202 简洁纪要正文（同一版本的第二份产物）
+  brief_error  TEXT NOT NULL DEFAULT '',          -- 简洁版失败时的原因（详细版仍然可用）
   llm_call_id  TEXT,
   version      INTEGER NOT NULL DEFAULT 1,        -- 同一工程第几版（S9）
   call_ids_json TEXT NOT NULL DEFAULT '[]',       -- 本次生成的全部调用 id（审计日志）

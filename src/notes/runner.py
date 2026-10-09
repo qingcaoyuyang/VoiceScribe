@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from src.constants import STAGE_NOTES
@@ -38,6 +39,30 @@ RETRY_INSTRUCTION = (
 # 模型偶尔会忘掉标题行，但一份 120 字以上的正经正文绝不是「我无法生成」这类拒答。
 # 门槛放在这里而不是 prompts 里，是因为它只服务于本作业的「收下还是重试」判断。
 PLAIN_PROSE_MIN_CHARS = 120
+
+
+@dataclass(frozen=True)
+class _MinutesKind:
+    """一版纪要里的一种产物（T-202）。
+
+    「一次生成 = 详细 + 简洁两版」是用户的明确要求：同一份最新逐字稿，配两套提示词，
+    分别让大模型成稿。所以差异只有三处 —— 用哪个提示词字段、调用的 purpose、
+    以及是否走简洁版的 reduce 话术。
+    """
+
+    key: str             # detail | brief
+    label: str           # 出现在报错文案与 md 资产抬头里
+    prompt_field: str    # Settings 上的提示词字段名
+    purpose: str         # 一次成稿的 llm_calls.purpose
+    reduce_purpose: str  # map-reduce 里 reduce 段的 purpose
+    brief: bool
+
+
+_DETAIL = _MinutesKind("detail", "详细纪要", "notes_prompt_template",
+                       "notes_minutes", "notes_reduce", False)
+_BRIEF = _MinutesKind("brief", "简洁纪要", "notes_brief_prompt_template",
+                      "notes_brief", "notes_brief_reduce", True)
+_KINDS: tuple[_MinutesKind, ...] = (_DETAIL, _BRIEF)
 
 
 def _roster(rows: list[Any]) -> tuple[dict[int, str], set[str]]:
@@ -78,23 +103,25 @@ def _md_or_json(
     return prompts.to_markdown(content, project_name), content, warns
 
 
-def _asset_header(md: str, project_name: str, provider: Any, version: int) -> str:
+def _asset_header(md: str, project_name: str, provider: Any, version: int,
+                  label: str = "会议纪要") -> str:
     """纪要 md 资产的抬头：工程名 + 版本 / 来源 / 时间。
 
     模型常常自己就给了 H1 → 尊重它，只在 H1 与正文之间插一行来源说明；
     没给就补一个标准 H1，保证「在工程目录里双击打开这份 md，一眼知道是哪场会、谁生成的」。
+    label 区分同一版本的两份产物（详细纪要 / 简洁纪要）。
     """
 
     import datetime
 
     when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     src = f"{getattr(provider, 'name', '') or '—'} / {getattr(provider, 'model', '') or '—'}"
-    meta = f"> 第 {version} 版 · 由 {src} 于 {when} 生成（VoiceScribe）"
+    meta = f"> 第 {version} 版 · {label} · 由 {src} 于 {when} 生成（VoiceScribe）"
     body = (md or "").strip()
     if body.startswith("# "):
         lines = body.splitlines()
         return "\n".join([lines[0], "", meta, *lines[1:]]).strip() + "\n"
-    return f"# {project_name} · 会议纪要\n\n{meta}\n\n{body}\n"
+    return f"# {project_name} · {label}\n\n{meta}\n\n{body}\n"
 
 
 async def run(ctx: TaskContext) -> dict[str, Any]:
@@ -115,95 +142,160 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     roster, name_whitelist = _roster(rows)
     valid_seqs = {int(r.seq) for r in rows}
     chars = sum(len(r.text) for r in rows)
+    project_name = _project_name(ctx.project_id)
+
+    # 补跑（T-202）：详细版已经成稿、只缺简洁版（上一次简洁版失败了）→ 只补简洁版。
+    # 为什么值得单独判：长会议的 map 段要跑好几轮、按 token 计费，为了补一页纸重跑一遍纯浪费。
+    kinds: list[_MinutesKind] = list(_KINDS)
+    if (note.markdown or "").strip() and not (note.markdown_brief or "").strip():
+        kinds = [_BRIEF]
+        log.info("纪要补跑：只生成简洁版 note=%s", note.id)
 
     def emit(ratio: float, detail: dict[str, Any]) -> None:
         with contextlib.suppress(Exception):   # 进度事件失败不能拖垮纪要作业
             ctx.bus.publish(make_event(ctx.project_id, ctx.task_id, STAGE_NOTES, ratio, detail))
 
     emit(0.05, {"stage": "prepare", "sentences": len(rows), "chars": chars,
-                "provider": provider.name})
+                "provider": provider.name, "kinds": [k.key for k in kinds]})
 
     calls: list[ChatResult] = []
     chunk_count = 0
+    partials: list[dict[str, Any]] | None = None
+    last_call_of: dict[str, str] = {}
 
-    async def generate(extra: str) -> tuple[str, dict[str, Any], list[str]]:
-        nonlocal chunk_count
-        template = ctx.settings.notes_prompt_template
+    async def _map_partials(base: float, span: float) -> list[dict[str, Any]]:
+        """分段要点（map）：两种产物**共用一次** —— 长稿不重复付 map 的钱。"""
+        nonlocal partials, chunk_count
+        if partials is not None:
+            return partials
+        parts = prompts.split_chunks(rows, ctx.settings.notes_chunk_chars)
+        chunk_count = len(parts)
+        acc: list[dict[str, Any]] = []
+        for i, part in enumerate(parts, 1):
+            emit(base + span * i / max(1, len(parts)),
+                 {"stage": "map", "part": i, "total": len(parts)})
+            res = await chat(
+                prompts.build_map_messages(part, roster, i, len(parts),
+                                           template=ctx.settings.notes_prompt_template),
+                settings=ctx.settings, provider=provider, project_id=ctx.project_id,
+                purpose="notes_map",
+            )
+            calls.append(res)
+            acc.append(prompts.parse_json(res.text))
+        partials = acc
+        return acc
+
+    async def _one_call(kind: _MinutesKind, base: float, span: float,
+                        extra: str) -> tuple[str, dict[str, Any], list[str]]:
+        template = getattr(ctx.settings, kind.prompt_field)
         res: ChatResult
         if chars > ctx.settings.notes_chunk_chars:
-            parts = prompts.split_chunks(rows, ctx.settings.notes_chunk_chars)
-            chunk_count = len(parts)
-            partials: list[dict[str, Any]] = []
-            for i, part in enumerate(parts, 1):
-                emit(0.1 + 0.6 * i / max(1, chunk_count),
-                     {"stage": "map", "part": i, "total": chunk_count})
-                res = await chat(
-                    prompts.build_map_messages(part, roster, i, chunk_count, template=template),
-                    settings=ctx.settings, provider=provider, project_id=ctx.project_id,
-                    purpose="notes_map",
-                )
-                calls.append(res)
-                partials.append(prompts.parse_json(res.text))
-            emit(0.8, {"stage": "reduce"})
+            pts = await _map_partials(base, span * 0.6)
+            emit(base + span * 0.8, {"stage": "reduce", "kind": kind.key})
             res = await chat(
-                prompts.build_md_reduce_messages(partials, roster, template=template),
+                prompts.build_md_reduce_messages(pts, roster, template=template,
+                                                 brief=kind.brief, project_name=project_name),
                 settings=ctx.settings, provider=provider, project_id=ctx.project_id,
-                purpose="notes_reduce",
+                purpose=kind.reduce_purpose,
             )
-            calls.append(res)
         else:
-            emit(0.3, {"stage": "call"})
+            emit(base + span * 0.3, {"stage": "call", "kind": kind.key})
             res = await chat(
-                prompts.build_md_messages(rows, roster, template=template, extra_instruction=extra),
+                prompts.build_md_messages(rows, roster, template=template,
+                                          extra_instruction=extra, brief=kind.brief,
+                                          project_name=project_name),
                 settings=ctx.settings, provider=provider, project_id=ctx.project_id,
-                purpose="notes_minutes",
+                purpose=kind.purpose,
             )
-            calls.append(res)
-        return _md_or_json(res.text, valid_seqs, name_whitelist, _project_name(ctx.project_id))
+        calls.append(res)
+        return _md_or_json(res.text, valid_seqs, name_whitelist, project_name)
 
-    try:
+    async def produce(kind: _MinutesKind, base: float, span: float) -> tuple[str, dict[str, Any], list[str]]:
+        """一种产物：输出没法用就带错重试 1 次（钱照记，用户能在交互记录里看到两次调用）。"""
         try:
-            md_text, content, warns = await generate("")
+            return await _one_call(kind, base, span, "")
         except LlmBadJson as exc:
-            # 规则 3：输出没法用就带错重试 1 次（钱照记，用户能在交互记录里看到两次调用）
-            emit(0.85, {"stage": "retry", "reason": str(exc)})
-            log.warning("纪要输出无法解析，带错重试一次 project=%s：%s", ctx.project_id, exc)
+            emit(base + span * 0.9, {"stage": "retry", "kind": kind.key, "reason": str(exc)})
+            log.warning("纪要输出无法解析，带错重试一次 project=%s kind=%s：%s",
+                        ctx.project_id, kind.key, exc)
             try:
-                md_text, content, warns = await generate(RETRY_INSTRUCTION)
+                return await _one_call(kind, base, span, RETRY_INSTRUCTION)
             except LlmBadJson as exc2:
-                repo_llm.update_note(note.id, status="failed")
                 raise LlmBadJson(
-                    f"模型连续两次都没吐出可用的纪要：{exc2}（完整输出见「AI 交互记录」）"
+                    f"「{kind.label}」连续两次都没吐出可用的纪要：{exc2}"
+                    f"（完整输出见「AI 交互记录」）"
                 ) from None
-    except Exception:
-        repo_llm.update_note(note.id, status="failed")
-        raise
 
-    markdown = _asset_header(md_text, _project_name(ctx.project_id), provider, note.version)
+    outs: dict[str, tuple[str, dict[str, Any], list[str]]] = {}
+    brief_error = ""
+    span = 0.9 / max(1, len(kinds))
+    for i, kind in enumerate(kinds):
+        base = 0.05 + span * i
+        try:
+            outs[kind.key] = await produce(kind, base, span)
+            if calls:
+                last_call_of[kind.key] = calls[-1].call_id
+        except Exception as exc:
+            if not kind.brief:
+                repo_llm.update_note(note.id, status="failed")
+                raise
+            # 详细版已经成稿、钱也花了 —— 不能因为简洁版失败把它一起丢掉：
+            # 记下原因、状态降为「部分成功」，界面上可一键补生成简洁版（只花一次调用的钱）。
+            brief_error = str(exc)[:500]
+            log.warning("简洁纪要生成失败（详细版保留）note=%s：%s", note.id, exc)
+            break
+
+    detail_md = outs["detail"][0] if "detail" in outs else (note.markdown or "")
+    content = outs.get("detail", ("", {}, []))[1]
+    warns = list(outs.get("detail", ("", {}, []))[2]) + list(outs.get("brief", ("", {}, []))[2])
+
+    if "detail" in outs:
+        markdown = _asset_header(detail_md, project_name, provider, note.version, "详细纪要")
+    else:
+        # 补跑路径：详细版原样沿用（它自己已带抬头，再套一层会出两个标题）
+        markdown = detail_md
+    brief_markdown = ""
+    if "brief" in outs and outs["brief"][0].strip():
+        brief_markdown = _asset_header(outs["brief"][0], project_name, provider,
+                                       note.version, "简洁纪要")
+
     # md 资产落盘（S9）：素材留在工程目录里，用户随时能打开、能拷走；DB 里的全文是权威副本
     try:
         ctx.files.ensure()
         ctx.files.notes_md(note.version).write_text(markdown, encoding="utf-8")
+        if brief_markdown:
+            ctx.files.notes_brief_md(note.version).write_text(brief_markdown, encoding="utf-8")
     except OSError as exc:
         log.warning("纪要 md 落盘失败（DB 里仍有全文）note=%s：%s", note.id, exc)
 
-    last = calls[-1] if calls else None
-    repo_llm.update_note(
-        note.id,
-        content_json=json.dumps(content, ensure_ascii=False),
-        markdown=markdown,
-        llm_call_id=last.call_id if last else None,
-        call_ids_json=json.dumps([c.call_id for c in calls if c.call_id], ensure_ascii=False),
-        version=note.version,
-        provider_id=provider.id,
-        provider_name=provider.name,
-        model=provider.model,
-        status="ok",
-    )
+    # 审计：补跑时把新调用**追加**到原有 call_ids 上，早先那几次调用不能被抹掉
+    prev_ids: list[str] = []
+    with contextlib.suppress(Exception):
+        raw_ids = json.loads(note.call_ids_json or "[]")
+        if isinstance(raw_ids, list):
+            prev_ids = [str(x) for x in raw_ids]
+    merged_ids = list(dict.fromkeys([*prev_ids, *(c.call_id for c in calls if c.call_id)]))[-200:]
+    main_call_id = last_call_of.get("detail") or (calls[-1].call_id if calls else None)
+    fields: dict[str, Any] = {
+        "markdown": markdown,
+        "markdown_brief": brief_markdown,
+        "brief_error": brief_error,
+        "llm_call_id": main_call_id,
+        "call_ids_json": json.dumps(merged_ids, ensure_ascii=False),
+        "version": note.version,
+        "provider_id": provider.id,
+        "provider_name": provider.name,
+        "model": provider.model,
+        "status": "partial" if brief_error else "ok",
+    }
+    if "detail" in outs:
+        # 详细版重跑才动 content_json；补跑简洁版时不动它（老的结构化纪要不能被清空）
+        fields["content_json"] = json.dumps(content, ensure_ascii=False)
+    repo_llm.update_note(note.id, **fields)
     cost = round(sum(c.cost_yuan for c in calls), 6)
     tokens = sum(int(c.usage.get("total_tokens") or 0) for c in calls)
-    log.info("纪要完成 project=%s note=%s 调用=%d chunk=%d 费用=¥%.6f",
-             ctx.project_id, note.id, len(calls), chunk_count, cost)
+    log.info("纪要完成 project=%s note=%s 产物=%s 调用=%d chunk=%d 费用=¥%.6f",
+             ctx.project_id, note.id, ",".join(k.key for k in kinds), len(calls), chunk_count, cost)
     emit(1.0, {"stage": "done"})
     return {
         "note_id": note.id,
@@ -214,9 +306,12 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         "chars": chars,
         "chunks": chunk_count,
         "calls": len(calls),
+        "kinds": [k.key for k in kinds],
+        "brief_ok": bool(brief_markdown),
+        "brief_error": brief_error,
         "total_tokens": tokens,
         "cost_yuan": cost,
-        "warnings": warns,
+        "warnings": warns + ([f"简洁纪要生成失败：{brief_error}"] if brief_error else []),
     }
 
 
