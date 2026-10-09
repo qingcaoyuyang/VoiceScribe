@@ -72,6 +72,9 @@ function decorate(u, speakerIndex) {
   }
   return {
     ...u,
+    // T-201 行编码：全工程 1-based 顺序号（= 逐字稿左侧的 #N）。用户口述「第 12 到第 40 句」
+    // 时按它取数；与筛选/搜索无关，所以「按编码区间改派」的结果永远可预期。
+    no: (Number(u.seq) || 0) + 1,
     color,
     name: name || "说话人 " + raw,
     flags,
@@ -251,12 +254,141 @@ function openBulkAssignDialog() {
   });
 }
 
+/** 行编码区间 → 该区间内的句子 id（1-based 闭区间，口径与逐字稿左侧 #N 一致）。
+ *  前端本地解析是为了**能先抓撤销快照**（撤销栈要先拿到 uid 列表才记得住旧值）；
+ *  后端收到的是 from_seq/to_seq，会自己再解析一次 —— 两边同一套 1-based 规则，
+ *  且 seq 是入库即定、永不变更的全工程顺序号，所以本地集与服务端集必然一致。 */
+function uidsInRange(from, to) {
+  const rows = (S.transcript && S.transcript.utterances) || [];
+  return rows
+    .filter((u) => {
+      const n = (Number(u.seq) || 0) + 1;
+      return n >= from && n <= to;
+    })
+    .map((u) => u.id);
+}
+
+/** 按编码区间批量改派（T-201）：与多选批量同一个后端内核，只是「选中集」由编码区间给出。
+ *  用户原话：「AB 两个人识别成同一个人……我可以指定从编码多少到多少，把这些都调成同一个人」。 */
+async function bulkReassignRange(from, to, action, speakerId, label) {
+  const uids = uidsInRange(from, to);
+  if (!uids.length) { toast("这个编码区间里没有句子", "error"); return; }
+  try {
+    const r = await S.undo.capture(label, uids, MATCH_FIELDS, () =>
+      VS.reassignRange(PID, { from_seq: from, to_seq: to, action, speaker_id: speakerId }));
+    toast(label + " #" + from + "–#" + to + "：改动 " + r.changed +
+      " 句、跳过 " + r.skipped + " 句", "ok");
+  } catch (err) { toastError(err); }
+}
+
+/** 「按编码区间改派」弹窗：填起止编码 + 选动作/目标人，并实时预览命中多少句、当前都是谁说的。
+ *  说话人认错常成片（AB 被切成同一个人），逐句勾选再批量改很痛苦 —— 这个入口让用户
+ *  直接用编码说话。勾选过的行会自动折算成区间默认值（勾几行 = 就是把这几行转成区间）。 */
+function openRangeDialog() {
+  const rows = (S.transcript && S.transcript.utterances) || [];
+  const total = rows.length;
+  if (!total) { toast("这个工程还没有逐字稿", "error"); return; }
+
+  const picked = new Set(S.list ? S.list.selectedIds() : []);
+  const pickedNos = rows.filter((u) => picked.has(u.id)).map((u) => (Number(u.seq) || 0) + 1);
+  const from0 = pickedNos.length ? Math.min(...pickedNos) : 1;
+  const to0 = pickedNos.length ? Math.max(...pickedNos) : total;
+
+  const fromIn = el("input", { type: "number", min: "1", max: String(total),
+    value: String(from0), style: { width: "90px" } });
+  const toIn = el("input", { type: "number", min: "1", max: String(total),
+    value: String(to0), style: { width: "90px" } });
+  const preview = el("div", { class: "small muted",
+    style: { marginTop: "8px", whiteSpace: "pre-line" } });
+
+  const actSel = el("select", { style: { width: "100%" } });
+  actSel.appendChild(el("option", { value: "assign", text: "改派给指定的人（把误认的句子换人）" }));
+  actSel.appendChild(el("option", { value: "confirm", text: "确认机器的认名（锁死为人工确认）" }));
+  actSel.appendChild(el("option", { value: "unassign", text: "撤销认名（回到「说话人N」，等重新指认）" }));
+
+  const lib = libSpeakers();
+  const spkSel = el("select", { style: { width: "100%" } });
+  for (const s of lib) spkSel.appendChild(el("option", { value: s.id, text: s.name }));
+  const spkWrap = el("div", { style: { marginTop: "8px" } }, [
+    el("div", { class: "small muted", style: { marginBottom: "4px" }, text: "改成谁：" }),
+    lib.length ? spkSel : el("div", { class: "small",
+      text: "声纹库还是空的：先在本页右侧给某人建档；或用「撤销认名」把区间里的句子放回空白。" }),
+  ]);
+
+  function currentRange() {
+    const clamp = (v) => Math.max(1, Math.min(total, parseInt(v, 10) || 1));
+    const a = clamp(fromIn.value);
+    const b = clamp(toIn.value);
+    return { f: Math.min(a, b), t: Math.max(a, b) };
+  }
+
+  function refresh() {
+    const { f, t } = currentRange();
+    const hit = rows.filter((u) => { const n = (Number(u.seq) || 0) + 1; return n >= f && n <= t; });
+    const names = {};
+    for (const [id, v] of Object.entries(S.transcript.speaker_index || {})) names[id] = v.name;
+    const byOwner = new Map();
+    for (const u of hit) {
+      const key = u.speaker_id ? (names[u.speaker_id] || u.speaker_id) : ("说话人 " + u.speaker_raw);
+      byOwner.set(key, (byOwner.get(key) || 0) + 1);
+    }
+    const ordered = [...byOwner.entries()].sort((a, b) => b[1] - a[1]);
+    const parts = ordered.slice(0, 6).map(([k, v]) => k + " ×" + v).join("、");
+    const more = ordered.length > 6 ? " 等 " + ordered.length + " 人" : "";
+    preview.textContent = "将处理 #" + f + "–#" + t + "：共 " + hit.length + " 句" +
+      "\n当前归属：" + (parts ? parts + more : "（这个区间里没有句子）");
+  }
+
+  function syncAction() { spkWrap.classList.toggle("hidden", actSel.value !== "assign"); }
+
+  fromIn.addEventListener("input", refresh);
+  toIn.addEventListener("input", refresh);
+  actSel.addEventListener("change", syncAction);
+
+  const btn = el("button", { class: "btn primary", text: "执行" });
+  btn.addEventListener("click", async () => {
+    const { f, t } = currentRange();
+    const action = actSel.value;
+    if (action === "assign" && !lib.length) { toast("声纹库为空：先给某人建档", "error"); return; }
+    if (action === "assign" && !spkSel.value) { toast("先选一个人", "error"); return; }
+    const label = action === "assign" ? "按编码区间改派"
+      : (action === "confirm" ? "按编码区间确认" : "按编码区间撤销认名");
+    d.close();
+    await bulkReassignRange(f, t, action, action === "assign" ? spkSel.value : undefined, label);
+  });
+
+  const body = el("div");
+  body.appendChild(el("div", { class: "small muted",
+    text: "每行左侧的 #N 就是编码（全工程顺序号，从 1 到 " + total + "，与筛选/搜索无关）。" }));
+  body.appendChild(el("div", { class: "row", style: { marginTop: "10px", gap: "8px" } }, [
+    el("span", { class: "small", text: "从 #" }), fromIn,
+    el("span", { class: "small", text: "到 #" }), toIn,
+  ]));
+  body.appendChild(el("div", { style: { marginTop: "10px" } }, [
+    el("div", { class: "small muted", style: { marginBottom: "4px" }, text: "要做什么：" }),
+    actSel,
+  ]));
+  body.appendChild(spkWrap);
+  body.appendChild(preview);
+
+  const d = dialog("按编码区间批量改派", body, {
+    footer: [
+      el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
+      btn,
+    ],
+  });
+  syncAction();
+  refresh();
+}
+
 function wireBulk() {
   byId("btn-sel-all").addEventListener("click", () => S.list && S.list.selectAllVisible());
   byId("btn-sel-none").addEventListener("click", () => S.list && S.list.clearSelection());
   byId("btn-bulk-confirm").addEventListener("click",
     () => bulkReassign("confirm", undefined, "批量确认认名"));
   byId("btn-bulk-assign").addEventListener("click", () => openBulkAssignDialog());
+  // T-201：按编码区间批量改派（与是否勾选无关，任何时候都能用）
+  byId("btn-range-assign").addEventListener("click", () => openRangeDialog());
 }
 
 /** T-105：Cmd+F 定位搜索框、Cmd+S 提示自动保存（本工具每步都实时落库）。 */

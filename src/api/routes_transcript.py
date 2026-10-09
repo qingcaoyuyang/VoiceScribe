@@ -12,7 +12,15 @@ from urllib.parse import quote
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from src.api.schemas import ReplaceTextBody, UttBatchBody, UttPatchBody, UttRestoreBody, ok, vs
+from src.api.schemas import (
+    ReplaceTextBody,
+    UttBatchBody,
+    UttPatchBody,
+    UttRangeBody,
+    UttRestoreBody,
+    ok,
+    vs,
+)
 from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
@@ -222,28 +230,31 @@ async def patch_utterance(
     return ok(_utt_view(repo_utterances.get(uid) or u))
 
 
-@router.post("/api/projects/{pid}/utterances/reassign")
-async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict[str, Any]:
-    """多选批量改派 / 确认 / 撤销认名（S1 T-104）。
+def _resolve_reassign_target(action: str, speaker_id: str | None) -> str | None:
+    """校验并解析批量改派的目标人（只有 assign 需要；confirm/unassign 返回 None）。"""
 
-    与单句改派（patch_utterance）同语义：manual + corrected=1 + 撤销该句自动入库的样本。
-    区别只在「循环作用于选中项」，且老中心按说话人**去重后重算一次**，不是每句重算一次。
-    批量只作用选中句 —— 用户点名的那 N 句，不动同组其他句子。
+    if action != "assign":
+        return None
+    if not speaker_id:
+        raise InvalidRequest("批量改派必须指定 speaker_id")
+    sp = repo_speakers.get_speaker(speaker_id)
+    if sp is None or sp.archived:
+        raise SpeakerNotFound(f"声纹档案不存在或已归档：{speaker_id}")
+    return sp.id
+
+
+def _reassign_uids(
+    pid: str, uids: list[str], action: str, target_id: str | None
+) -> dict[str, Any]:
+    """批量改派的公共内核：多选 与 按编码区间 两条入口共用同一套语义（T-201 抽取）。
+
+    语义（与单句改派 patch_utterance 一致）：写 manual + corrected=1 + 撤销该句自动入库的样本。
+    批量只作用点名的那 N 句，不动同组其他句子；老中心按说话人**去重后重算一次**，
+    不是每句重算一次（几十句连改也只重建一次中心）。
+    调用方负责先校验工程存在与目标人合法（_resolve_reassign_target）。
     """
 
-    if repo_projects.get_project(pid) is None:
-        raise ProjectNotFound(f"工程不存在：{pid}")
-
-    target_id: str | None = None
-    if body.action == "assign":
-        if not body.speaker_id:
-            raise InvalidRequest("批量改派必须指定 speaker_id")
-        sp = repo_speakers.get_speaker(body.speaker_id)
-        if sp is None or sp.archived:
-            raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
-        target_id = sp.id
-
-    uids = list(dict.fromkeys(body.uids))  # 去重保序：同一句被点两次也只写一次
+    uids = list(dict.fromkeys(uids))  # 去重保序：同一句被点两次也只写一次
     stale_centers: set[str] = set()
     changed = skipped = 0
     for uid in uids:
@@ -252,14 +263,14 @@ async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict
             skipped += 1
             continue
         old_sid = u.speaker_id
-        if body.action == "assign":
+        if action == "assign":
             if old_sid == target_id and u.corrected:
                 skipped += 1
                 continue
             repo_utterances.update_utt(
                 uid, speaker_id=target_id, match_state=MatchState.MANUAL.value, corrected=True
             )
-        elif body.action == "confirm":
+        elif action == "confirm":
             if old_sid is None:
                 skipped += 1  # 没人可确认：这句现在是「说话人N」
                 continue
@@ -281,22 +292,86 @@ async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict
     if target_id:
         repo_speakers.touch_seen(target_id, pid)
     _refresh_status(pid)
-    log.info(
-        "批量改派 project=%s action=%s 选中=%d 改动=%d 跳过=%d 重算中心=%d",
-        pid, body.action, len(uids), changed, skipped, len(stale_centers),
-    )
-    repo_audit.record(
-        "utterance_reassign", target=f"批量 {body.action}", project_id=pid,
-        detail=f"选中 {len(uids)} · 改动 {changed} · 跳过 {skipped}",
-    )
-    return ok({
-        "action": body.action,
+    return {
+        "action": action,
         "selected": len(uids),
         "changed": changed,
         "skipped": skipped,
         "centers_rebuilt": len(stale_centers),
         "match_states": repo_utterances.match_state_counts(pid),
-    })
+    }
+
+
+@router.post("/api/projects/{pid}/utterances/reassign")
+async def batch_reassign(request: Request, pid: str, body: UttBatchBody) -> dict[str, Any]:
+    """多选批量改派 / 确认 / 撤销认名（S1 T-104）。
+
+    与单句改派（patch_utterance）同语义：manual + corrected=1 + 撤销该句自动入库的样本。
+    区别只在「循环作用于选中项」，且老中心按说话人**去重后重算一次**，不是每句重算一次。
+    批量只作用选中句 —— 用户点名的那 N 句，不动同组其他句子。
+    内核见 _reassign_uids（与「按编码区间改派」共用）。
+    """
+
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+
+    target_id = _resolve_reassign_target(body.action, body.speaker_id)
+    out = _reassign_uids(pid, body.uids, body.action, target_id)
+    log.info(
+        "批量改派 project=%s action=%s 选中=%d 改动=%d 跳过=%d 重算中心=%d",
+        pid, body.action, out["selected"], out["changed"], out["skipped"],
+        out["centers_rebuilt"],
+    )
+    repo_audit.record(
+        "utterance_reassign", target=f"批量 {body.action}", project_id=pid,
+        detail=f"选中 {out['selected']} · 改动 {out['changed']} · 跳过 {out['skipped']}",
+    )
+    return ok(out)
+
+
+@router.post("/api/projects/{pid}/utterances/reassign-range")
+async def reassign_range(request: Request, pid: str, body: UttRangeBody) -> dict[str, Any]:
+    """按**行编码区间**批量改派（T-201）。
+
+    用户原话：「AB 两个人识别成同一个人，我要分头去修改……每一行的讲话需要有一个编码，
+    然后我可以指定从编码多少到多少，把这些都调成同一个人」—— 取代 Shift 逐行连选。
+
+    ⚠️ 编码口径：1-based、闭区间，与界面逐字稿左侧的 #N 完全一致。序号是**全工程**顺序号
+       （utterances.seq），不是「第几个可见行」—— 与筛选/搜索无关，用户看到 #12 永远是 #12。
+    取不到任何句子（区间越界 / 反向）→ 400，并把范围与工程总句数一并告知，便于自查。
+    """
+
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    if body.from_seq > body.to_seq:
+        raise InvalidRequest(
+            f"起始编码不能大于结束编码（收到 {body.from_seq} → {body.to_seq}）"
+        )
+
+    target_id = _resolve_reassign_target(body.action, body.speaker_id)
+    uids = repo_utterances.uids_in_seq_range(pid, body.from_seq, body.to_seq)
+    if not uids:
+        total = len(repo_utterances.all_by_project(pid))
+        raise InvalidRequest(
+            f"编码 {body.from_seq}~{body.to_seq} 之间没有句子（本工程共 {total} 句，"
+            f"有效编码 1~{total}）"
+        )
+
+    out = _reassign_uids(pid, uids, body.action, target_id)
+    out["from_seq"] = body.from_seq
+    out["to_seq"] = body.to_seq
+    log.info(
+        "区间改派 project=%s 编码=%d~%d action=%s 命中=%d 改动=%d 跳过=%d 重算中心=%d",
+        pid, body.from_seq, body.to_seq, body.action,
+        out["selected"], out["changed"], out["skipped"], out["centers_rebuilt"],
+    )
+    repo_audit.record(
+        "utterance_reassign", target=f"区间 {body.action} #{body.from_seq}-#{body.to_seq}",
+        project_id=pid,
+        detail=f"编码 {body.from_seq}~{body.to_seq} · 命中 {out['selected']} 句 · "
+               f"改动 {out['changed']} · 跳过 {out['skipped']}",
+    )
+    return ok(out)
 
 
 @router.post("/api/projects/{pid}/utterances/restore")

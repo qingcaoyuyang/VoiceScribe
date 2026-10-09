@@ -104,6 +104,11 @@ export const VS = {
   replaceText: (pid, body) => api.post(`/api/projects/${pid}/utterances/replace-text`, body),
   /** 多选批量改派/确认/撤销（S1 T-104）：action = assign | confirm | unassign。 */
   batchReassign: (pid, body) => api.post(`/api/projects/${pid}/utterances/reassign`, body),
+  /** 按行编码区间批量改派（T-201）：from_seq/to_seq 为 1-based 闭区间。
+   *  编码口径与逐字稿左侧的 #N 一致（全工程顺序号，与筛选/搜索无关）。
+   *  body = { from_seq, to_seq, action: assign|confirm|unassign, speaker_id? } */
+  reassignRange: (pid, body) =>
+    api.post(`/api/projects/${pid}/utterances/reassign-range`, body),
   /** 撤销/重做的唯一写库入口（S1 T-103）：只写请求体里出现过的列。 */
   restoreUtterances: (pid, items) => api.post(`/api/projects/${pid}/utterances/restore`, { items }),
   /** 拿**这一句**建声纹（S9）：action = "new"（新建人员，name 必填）| "confirm"（补进既有人员）。

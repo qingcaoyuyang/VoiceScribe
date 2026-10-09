@@ -66,6 +66,11 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         cand = [c.to_json() for c in res.candidates]
 
         # 长片段：写本组结论
+        # ⚠️ T-200：skip_corrected=True —— 机器只改「机器判的」句子，绝不覆盖用户手动
+        #    改判过的句子（corrected=1）。旧实现漏了这个参数：工程一旦重跑整条流水线
+        #    （重试/续跑都会重跑第⑦阶段），用户逐句校准的结果会被机器口径整组覆盖，
+        #    表现就是「一重跑，莫名其妙的人又回来了」。rematch_project 早就传了这个参数
+        #    （那里写着「双保险」），阶段⑦与它必须同口径。
         repo_utterances.bulk_update_match(
             ctx.project_id,
             raw,
@@ -73,6 +78,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
             match_state=res.state,
             confidence=res.confidence,
             candidates=cand,
+            skip_corrected=True,
         )
         # 短片段：继承本组结论但状态记为 short_follow（UI 显示「跟随同组」而非「新人」）
         # ⚠️ 组内一条长片段都没有时不覆盖 —— 否则整组会被抹成 short_follow，
@@ -89,6 +95,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 confidence=res.confidence,
                 candidates=cand,
                 only_short=True,
+                skip_corrected=True,
             )
 
         if res.state == MatchState.AUTO and res.speaker_id:
@@ -124,7 +131,10 @@ def _auto_enroll(ctx: TaskContext, speaker_id: str, group: list[Any]) -> None:
     ⚠️ 只有 AUTO 才自动入库；candidate 必须等用户确认（认错会污染中心，TC-050）。
     """
 
-    usable = [r for r in group if bool(r.enrollable) and r.embedding]
+    # ⚠️ T-200：corrected=1 的句子是用户亲手改判过的（或者被判定过归属于别人），
+    #    它们的嵌入绝不能当成「机器这一档结论」的样本人库 —— 否则用户刚纠正的
+    #    句子会在下一次重跑时把错误写入中心，越纠正越错。
+    usable = [r for r in group if bool(r.enrollable) and r.embedding and not r.corrected]
     if not usable:
         return
     usable.sort(

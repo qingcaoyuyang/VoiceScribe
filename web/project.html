@@ -73,6 +73,10 @@
           <div class="row" style="margin-bottom:10px;">
             <input type="text" id="q" placeholder="搜索逐字稿内容…" style="flex:1;min-width:200px;" />
             <span class="small muted" id="q-info"></span>
+            <!-- T-201：按行编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
+                 逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。 -->
+            <button class="btn sm" id="btn-range-assign"
+              title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人"># 按编码区间改派</button>
           </div>
           <!-- 多选批量条（T-104）：只在真正勾了句子时出现，没选中就不占地方 -->
           <div class="row hidden" id="bulk-bar" style="margin-bottom:10px;gap:6px;">

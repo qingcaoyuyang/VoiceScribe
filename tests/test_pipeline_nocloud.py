@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from src.constants import Stage
+from src.constants import EMBED_DIM, Stage
 from src.storage import db, repo_projects, repo_speakers, repo_utterances
 
 
@@ -274,3 +274,88 @@ def test_resume_hydrates_audio_meta(golden_db: dict[str, Any]) -> None:
                 path.unlink(missing_ok=True)
             else:
                 path.write_bytes(bak)
+
+
+def _flat_speaker(name: str, model_version: str) -> str:
+    """建一个「均匀方向」的声纹档案：与任何真实嵌入的余弦都远低于阈值 → 组员判 NEW。
+
+    中心必须 L2 归一化（active_centers 的契约）+ model_version 与设置一致，
+    否则 match_one 的 _check_versions 会抛 ModelVersionMismatch。
+    """
+
+    from src.util.ids import new_id
+
+    sid = new_id()
+    center = np.ones(EMBED_DIM, dtype=np.float32) / np.sqrt(EMBED_DIM)
+    repo_speakers.create_speaker(
+        sid=sid, name=name, center=center, color="#3B82F6", model_version=model_version,
+    )
+    return sid
+
+
+def test_match_rerun_never_clobbers_manual_correction(
+    pristine_golden: dict[str, Any]
+) -> None:
+    """T-200 回归：重跑第⑦阶段（MATCH）不得覆盖用户手动改判（corrected=1）的句子。
+
+    现场背景（用户原话「经常把莫名其妙的人帮我先安排上去」「一重跑，认错的人又回来了」）：
+    工程重试/续跑会重跑第⑦阶段。⑦ 是「按说话人组整组写回」，旧实现漏传 skip_corrected，
+    于是用户逐句校准的句子被机器口径整组抹平。这里从第⑦阶段重跑（**不经 PARSE**，
+    utterances 与 corrected 标记都保留），同时守着两个方向：
+      * corrected=1 的句子 —— 机器绝不碰（用户的劳动成果必须留住）；
+      * corrected=0 的句子 —— 仍被机器按本组结论重写（证明 ⑦ 确实跑过，不是整个阶段空转）。
+    """
+
+    import asyncio
+
+    from src.pipeline.events import EventBus
+    from src.pipeline.orchestrator import TaskOrchestrator
+    from src.state import AppState
+
+    cfg = pristine_golden
+    pid = cfg["pid"]
+    sid = _flat_speaker("被误认的人", cfg["settings"].model_version)
+
+    rows = repo_utterances.all_by_project(pid)
+    groups: dict[int, list[Any]] = {}
+    for r in rows:
+        groups.setdefault(int(r.speaker_raw), []).append(r)
+    raw, group = next(
+        (k, v) for k, v in sorted(groups.items())
+        if sum(1 for r in v if bool(r.enrollable) and r.embedding) >= 2
+    )
+    assert all(int(r.speaker_raw) == raw for r in group)
+    longs = [r for r in group if bool(r.enrollable) and r.embedding]
+    protected, victim = longs[0], longs[1]
+
+    # 用户手动改判 protected（corrected=1）；victim 是同组一条「机器判的」句子，
+    # 先同样挂上 sid 但 corrected=0 —— 重跑后它必须被打回机器结论。
+    repo_utterances.update_utt(
+        protected.id, speaker_id=sid, match_state="manual", corrected=True
+    )
+    repo_utterances.update_utt(
+        victim.id, speaker_id=sid, match_state="manual", corrected=False
+    )
+
+    async def _run() -> None:
+        state = AppState(settings=cfg["settings"])
+        orch = TaskOrchestrator(cfg["settings"], EventBus(), state)
+        tid = await orch.enqueue(pid, from_stage=int(Stage.MATCH), no_cloud=True)
+        await orch.run_one(tid)
+        task = repo_projects.get_task(tid)
+        assert task is not None and task.status == "succeeded"
+
+    asyncio.run(_run())
+    db.close_thread_connection()
+    db.init_db(cfg["settings"].db_path)
+
+    after = {r.id: r for r in repo_utterances.all_by_project(pid)}
+    kept = after[protected.id]
+    assert kept.speaker_id == sid, "用户手动改判的句子被 ⑦ MATCH 整组覆盖了（T-200 根因复现）"
+    assert kept.match_state == "manual" and bool(kept.corrected) is True
+
+    redone = after[victim.id]
+    assert not (redone.speaker_id == sid and redone.match_state == "manual"), (
+        "同组未校准的句子应被机器重写 —— 否则说明第⑦阶段根本没跑，用例失去意义"
+    )
+    assert redone.speaker_id is None and redone.match_state == "new"

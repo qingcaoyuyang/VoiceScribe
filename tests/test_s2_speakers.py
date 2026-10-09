@@ -172,9 +172,10 @@ def test_scene_preset_applies() -> None:
     """TC-123：会议/培训/日常三套预设各自生效。"""
     s = _settings()
     meeting = apply_scene(s, 'meeting')
-    assert (meeting.threshold_high, meeting.threshold_low, meeting.auto_confirm_pct) == (0.80, 0.62, 0.65)
+    # T-201：三套预设的 auto_confirm_pct 各 +0.05（收紧自动认名，少替用户猜）
+    assert (meeting.threshold_high, meeting.threshold_low, meeting.auto_confirm_pct) == (0.80, 0.62, 0.70)
     training = apply_scene(s, 'training')
-    assert training.threshold_high == 0.78 and training.auto_confirm_pct == 0.55
+    assert training.threshold_high == 0.78 and training.auto_confirm_pct == 0.60
 
 
 def test_scene_unknown_keeps_defaults() -> None:

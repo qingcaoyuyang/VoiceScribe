@@ -98,7 +98,10 @@ class Settings:
     threshold_low: float = 0.62
     # 自动认名的「相对概率」下限（2026-09 优化点4）：即使相似度够高，
     # Top-1 相对概率（含库外基线）低于此值也转待确认，交给用户听判。
-    auto_confirm_pct: float = 0.60
+    # ⚠️ T-201：0.60 → 0.65。用户实测反馈「老是先把莫名其妙的人安排上」——
+    #    抬这一档 = 自动认名更难达标，宁可逐字稿里留「说话人N」的空位等用户指认，
+    #    也不替用户猜。min_pct_show(0.30) < 0.65 仍成立，「待确认」区间不空。
+    auto_confirm_pct: float = 0.65
     merge_hint_cos: float = 0.85
     min_seg_sec: float = 1.5
     emb_update_w: float = 0.2
@@ -119,7 +122,11 @@ class Settings:
     recheck_margin: float = 0.10         # 逐句「他组中心 - 本组中心」≥ 此值 → 疑似错分
     split_cos: float = 0.45              # 组内二聚类后，两子中心余弦 < 此值 → 疑似两人
     split_min_sec: float = 60.0          # 拆分建议的第二道闸：两侧各自总时长下限
-    auto_name_min_ms: int = 1500         # 组内可建库总时长低于此值 → 不自动认名（T-113）
+    # ⚠️ T-201：1500 → 3000。T-113 短句治理的阈值。整组可建库总时长不足 3 秒
+    #    （典型：某人只说了「是」「好的」，云端把他切成独立 speaker 编号），中心噪声大
+    #    却偶尔撞上库里某人 —— 这类「莫名其妙被安上名字」正是本参数唯一要拦的对象。
+    #    1.5 秒的样本太短，不足以证明「就是这个人」，抬到 3 秒更稳妥。
+    auto_name_min_ms: int = 3000
     min_pct_show: float = 0.30           # 相对概率低于此值不展示人名，只显示「说话人N」(T-114)
 
     # S3 纪要与大模型（《05》§4）
@@ -254,7 +261,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         cloud_timeout_factor=_as_float(_env("VS_CLOUD_TIMEOUT_FACTOR", "3"), 3.0),
         threshold_high=_as_float(_env("VS_THRESHOLD_HIGH", "0.80"), 0.80),
         threshold_low=_as_float(_env("VS_THRESHOLD_LOW", "0.62"), 0.62),
-        auto_confirm_pct=_as_float(_env("VS_AUTO_CONFIRM_PCT", "0.60"), 0.60),
+        auto_confirm_pct=_as_float(_env("VS_AUTO_CONFIRM_PCT", "0.65"), 0.65),
         merge_hint_cos=_as_float(_env("VS_MERGE_HINT_COS", "0.85"), 0.85),
         min_seg_sec=_as_float(_env("VS_MIN_SEG_SEC", "1.5"), 1.5),
         emb_update_w=_as_float(_env("VS_EMB_UPDATE_W", "0.2"), 0.2),
@@ -274,7 +281,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         recheck_margin=_as_float(_env("VS_RECHECK_MARGIN", "0.10"), 0.10),
         split_cos=_as_float(_env("VS_SPLIT_COS", "0.45"), 0.45),
         split_min_sec=_as_float(_env("VS_SPLIT_MIN_SEC", "60"), 60.0),
-        auto_name_min_ms=_as_int(_env("VS_AUTO_NAME_MIN_MS", "1500"), 1500),
+        auto_name_min_ms=_as_int(_env("VS_AUTO_NAME_MIN_MS", "3000"), 3000),
         min_pct_show=_as_float(_env("VS_MIN_PCT_SHOW", "0.30"), 0.30),
         notes_chunk_chars=_as_int(_env("VS_NOTES_CHUNK_CHARS", "12000"), 12000),
         llm_calls_keep=_as_int(_env("VS_LLM_CALLS_KEEP", "200"), 200),
@@ -396,10 +403,13 @@ def apply_db_overrides(s: Settings, rows: dict[str, str]) -> Settings:
 # 只覆盖与「认名松紧」有关的三个键，其余（topk/softmax_t/emb_update_w）不分场景。
 # 依据：会议是远场多人、句短噪声大，误认代价最高 → 最保守（相对概率要 65% 才自动认）；
 # 培训是主讲人声音稳定、可建库片段多，样本充分 → 可稍积极；日常取默认值（= 不标场景）。
+# ⚠️ T-201：auto_confirm_pct 三套预设各 +0.05（0.65/0.55/0.60 → 0.70/0.60/0.65）。
+# 用户反馈误认偏多；相对概率这一档是「库里像的人多不多」的闸门，抬它只会让更多句子
+# 落到「待确认」队列（用户可听判），不会让应该自动认名的句子漏认。
 SCENE_PRESETS: Final[dict[str, dict[str, Any]]] = {
-    "meeting": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.65},
-    "training": {"threshold_high": 0.78, "threshold_low": 0.60, "auto_confirm_pct": 0.55},
-    "daily": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.60},
+    "meeting": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.70},
+    "training": {"threshold_high": 0.78, "threshold_low": 0.60, "auto_confirm_pct": 0.60},
+    "daily": {"threshold_high": 0.80, "threshold_low": 0.62, "auto_confirm_pct": 0.65},
 }
 
 

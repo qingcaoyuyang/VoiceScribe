@@ -246,6 +246,10 @@ button.chip { font-family: inherit; }
 .utt.active { background: rgba(59, 130, 246, 0.14); }
 .utt-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
 .utt-time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; min-width: 46px; }
+/* T-201 行编码徽标：等宽数字 + 淡底，弱于正文但与时间戳同排可扫读 */
+.utt-no { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 11.5px;
+  background: rgba(148, 163, 184, 0.14); border-radius: 4px; padding: 0 4px;
+  min-width: 30px; text-align: center; }
 .utt-who { font-weight: 600; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
 .utt-pct { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .utt-text { color: #d6dbe4; word-break: break-word; }

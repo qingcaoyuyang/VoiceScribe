@@ -456,6 +456,28 @@ def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttR
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw), n))]
 
 
+def uids_in_seq_range(project_id: str, from_seq: int, to_seq: int) -> list[str]:
+    """按**界面编码**（1-based，闭区间）取句子 id，按 seq 升序（每个 id 只出现一次）。
+
+    说话人认错往往成片（AB 两人被切成同一个人，几十句连在一起），逐句勾选再批量改
+    很痛苦（用户原话）。这个函数就是「按编码区间改派」的取数口。
+
+    ⚠️ 1-based ↔ 0-based 的换算**只在这里发生一次**：界面与 API 都按人读习惯说「第 N 句」，
+    库里 seq 是 0-based。调用方（路由、前端）都传 1-based，谁都不用自己 -1。
+    范围外的编码自然取不到（SQL 过滤），越界不报错、返回空列表由调用方给提示。
+    """
+
+    from src.storage import db
+
+    lo = max(0, int(from_seq) - 1)
+    hi = int(to_seq) - 1
+    rows = db.query(
+        "SELECT id FROM utterances WHERE project_id=? AND seq>=? AND seq<=? ORDER BY seq ASC",
+        (project_id, lo, hi),
+    )
+    return [str(r["id"]) for r in rows]
+
+
 def clear_recheck_flags(project_id: str) -> int:
     """清空本工程的全部复核标记（重跑复核前调用，保证幂等）。"""
 

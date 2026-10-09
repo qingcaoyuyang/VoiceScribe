@@ -72,6 +72,13 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ),
     # S7-new2：画像的版本轨迹（八维分数 + 语料量）。雷达图的「上一版虚线」与分数变化都读它。
     ("M-14", "ALTER TABLE speaker_profiles ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]'"),
+    # T-201：误认治理 —— 收紧「自动认名」的两道闸门。
+    # 为什么必须改 settings 表而不是只改代码默认值：settings 表覆盖 .env（优先级最高），
+    # 用户库里这两行是历史批量落库写的「旧默认值」，只改 config.py 的默认值对已存在的库
+    # 完全无效（H5 的代价）。这里**只在值仍等于旧默认值时**升级，用户手动调过的值不动。
+    # 幂等：跑过一次后值已是新值，条件不成立 → 不会重复覆盖。
+    ("M-15", "UPDATE settings SET value='0.65' WHERE key='auto_confirm_pct' AND value='0.6'"),
+    ("M-16", "UPDATE settings SET value='3000' WHERE key='auto_name_min_ms' AND value='1500'"),
 )
 
 

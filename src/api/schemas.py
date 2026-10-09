@@ -86,6 +86,26 @@ class UttBatchBody(BaseModel):
     speaker_id: str | None = None
 
 
+class UttRangeBody(BaseModel):
+    """POST /api/projects/{id}/utterances/reassign-range：按「行编码区间」批量改派。
+
+    用户原话：「每一行的讲话需要有一个编码，然后我可以指定从编码多少到多少，把这些
+    都调成同一个人」—— 取代按住 Shift 逐行连选那种「勾的过程很痛苦」的操作。
+
+    ⚠️ 编码口径：界面显示 1-based（第 1 句、第 2 句……，就是逐字稿左侧那个 #N），
+    而库里 utterances.seq 是 0-based，二者差 1。**接口与界面统一 1-based**，
+    换算只发生在 repo 层一处（uids_in_seq_range），避免调用方各写各的错位。
+
+    区间是**闭区间** [from_seq, to_seq]，与用户读「第 12 到第 40 句」的直觉一致。
+    action 语义与多选批量改派完全一致（assign / confirm / unassign）。
+    """
+
+    from_seq: int = Field(ge=1)
+    to_seq: int = Field(ge=1)
+    action: str = Field(pattern="^(assign|confirm|unassign)$")
+    speaker_id: str | None = None
+
+
 class RestoreItem(BaseModel):
     """一条「回到旧值」的还原指令（T-103 撤销/重做的数据单元）。
 

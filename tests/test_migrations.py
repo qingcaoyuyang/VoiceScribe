@@ -52,3 +52,48 @@ def test_migration_backfills_dropped_column(tmp_db: Path) -> None:
     cols = {r["name"] for r in db.query("PRAGMA table_info(projects)")}
     assert "scene" in cols
     assert db.scalar("SELECT COUNT(*) FROM migrations WHERE id='M-01'") == 1
+
+
+def _put_setting(key: str, value: str) -> None:
+    from src.storage import db
+
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES(?,?,0)", (key, value)
+    )
+
+
+def test_migration_tightens_legacy_auto_name_defaults(tmp_db: Path) -> None:
+    """T-201：老库里显式落着**旧默认阈值** → 迁移把它们升级到新默认值。
+
+    为什么必须有这条迁移：settings 表优先级高于 .env/代码默认值（H5 的代价），线上库
+    早在历史上就把 auto_confirm_pct=0.6、auto_name_min_ms=1500 显式写进去了 —— 只改
+    config.py 的默认值对老库完全无效，用户升级后依然会「莫名其妙被安上名字」。
+    """
+
+    from src.storage import db
+
+    _put_setting("auto_confirm_pct", "0.6")
+    _put_setting("auto_name_min_ms", "1500")
+    db.execute("DELETE FROM migrations WHERE id IN ('M-15','M-16')")
+
+    db.close_thread_connection()
+    db.init_db(tmp_db)  # 重跑迁移（幂等：第二次不报错）
+
+    assert db.scalar("SELECT value FROM settings WHERE key='auto_confirm_pct'") == "0.65"
+    assert db.scalar("SELECT value FROM settings WHERE key='auto_name_min_ms'") == "3000"
+
+
+def test_migration_keeps_user_tuned_thresholds(tmp_db: Path) -> None:
+    """T-201：用户手动调过的值（非旧默认值）不被迁移「顺手纠正」。"""
+
+    from src.storage import db
+
+    _put_setting("auto_confirm_pct", "0.42")
+    _put_setting("auto_name_min_ms", "999")
+    db.execute("DELETE FROM migrations WHERE id IN ('M-15','M-16')")
+
+    db.close_thread_connection()
+    db.init_db(tmp_db)
+
+    assert db.scalar("SELECT value FROM settings WHERE key='auto_confirm_pct'") == "0.42"
+    assert db.scalar("SELECT value FROM settings WHERE key='auto_name_min_ms'") == "999"

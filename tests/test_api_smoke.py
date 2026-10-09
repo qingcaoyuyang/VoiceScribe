@@ -1651,7 +1651,8 @@ def test_speaker_matches_rank_all_members_of_library(client: TestClient, pid: st
     scores = [it["score"] for it in d["items"]]
     assert scores == sorted(scores, reverse=True), "必须降序：高的在上，低的也留着"
     assert d["enrollable_ms"] > 0
-    assert d["thresholds"] == {"high": 0.80, "low": 0.62, "auto_confirm_pct": 0.60}
+    # T-201：默认 auto_confirm_pct 0.60 → 0.65（自动认名更难达标，更多句子落到待确认）
+    assert d["thresholds"] == {"high": 0.80, "low": 0.62, "auto_confirm_pct": 0.65}
     for it in d["items"]:
         assert it["speaker_id"] and it["name"] and it["color"], it
         assert 0.0 <= it["pct"] <= 1.0, it
@@ -1659,7 +1660,8 @@ def test_speaker_matches_rank_all_members_of_library(client: TestClient, pid: st
     # 建议只能落在榜首；没有建议时必须给一句人话理由（前端原样显示这句话）
     if d["suggestion"] is not None:
         assert d["suggestion"]["speaker_id"] == d["items"][0]["speaker_id"]
-        assert d["suggestion"]["score"] >= 0.80 and d["suggestion"]["pct"] >= 0.60
+        assert d["suggestion"]["score"] >= d["thresholds"]["high"]
+        assert d["suggestion"]["pct"] >= d["thresholds"]["auto_confirm_pct"]
     else:
         assert d["reason"]
 

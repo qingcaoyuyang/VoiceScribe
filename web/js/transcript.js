@@ -133,6 +133,15 @@ export function createTranscript(o) {
       syncPicks();
     });
     head.appendChild(pick);
+    // T-201 行编码：用户原话「每一行的讲话需要有一个编码」，好让他能口述「第 12 到第 40 句
+    // 都改成某人」。编码 = 全工程顺序号（1-based），不随筛选/搜索变化，按它取数永远可预期。
+    if (u.no) {
+      head.appendChild(el("span", {
+        class: "utt-no",
+        text: "#" + u.no,
+        title: "第 " + u.no + " 句（全工程顺序号）· 可用「按编码区间改派」批量改",
+      }));
+    }
     head.appendChild(el("span", { class: "utt-time", text: fmtClock(u.start_ms) }));
     const who = el("span", { class: "utt-who" });
     who.appendChild(el("i", { class: "swatch", style: { background: u.color || "#3b82f6" } }));

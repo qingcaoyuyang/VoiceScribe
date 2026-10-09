@@ -203,3 +203,142 @@ def test_restore_skips_foreign_and_unknown_uids(
         json={"items": [{"uid": "nope-nope", "text": "x"}, {"uid": uid, "text": old + "校"}]},
     ))
     assert d["changed"] == 1 and d["skipped"] == 1
+
+
+def _by_seq(client: TestClient, pid: str) -> dict[int, dict[str, Any]]:
+    """逐字稿按 seq 建索引（seq 是 0-based 的库内顺序号，界面 #N = seq+1）。"""
+
+    tr = _data(client.get(f"/api/projects/{pid}/transcript"))
+    return {u["seq"]: u for u in tr["utterances"]}
+
+
+def _live(client: TestClient, pid: str) -> dict[str, dict[str, Any]]:
+    """按 id 取当前最新一行（改派后重拉，避免拿旧快照断言）。"""
+
+    tr = _data(client.get(f"/api/projects/{pid}/transcript"))
+    return {u["id"]: u for u in tr["utterances"]}
+
+
+def test_reassign_range_is_1_based_closed_interval(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """T-201：按编码区间改派 —— 界面 #1 命中 seq=0（1-based 换算只在后端一处发生）。
+
+    用户原话：「每一行的讲话需要有一个编码，然后我可以指定从编码多少到多少，把这些都
+    调成同一个人」。这里钉住「编码 1~3 = 库里前 3 句」这个口径：差 1 是最容易写错的地方。
+    """
+
+    pid = str(golden_copy["pid"])
+    sid = _speaker("区间甲")
+    seqs = _by_seq(client, pid)
+    assert {0, 1, 2, 3} <= set(seqs)
+
+    d = _data(client.post(
+        f"/api/projects/{pid}/utterances/reassign-range",
+        json={"from_seq": 1, "to_seq": 3, "action": "assign", "speaker_id": sid},
+    ))
+    assert d["selected"] == 3 and d["changed"] == 3 and d["skipped"] == 0
+    assert d["from_seq"] == 1 and d["to_seq"] == 3  # 回显口径，前端可如实展示
+
+    live = _live(client, pid)
+    for s in (0, 1, 2):
+        u = live[seqs[s]["id"]]
+        assert u["speaker_id"] == sid
+        assert u["match_state"] == "manual" and u["corrected"] is True
+    # 闭区间右端：#4（seq=3）不在 1~3 内，不能被顺手带走
+    assert live[seqs[3]["id"]]["speaker_id"] != sid
+
+
+def test_reassign_range_subset_and_unassign(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """T-201：区间是真子集（只动区间内的句子）；unassign 把区间放回「说话人N」。
+
+    口径提醒：请求里的 from_seq/to_seq 是**界面编码**（1-based）。所以「#5~#8」= seq 4~7 ——
+    下面用 code - 1 显式换算，免得把接口自己的 1-based 又当成 0-based 再错一次。
+    """
+
+    pid = str(golden_copy["pid"])
+    sid = _speaker("区间乙")
+    seqs = _by_seq(client, pid)
+    assert {4, 5, 6, 7} <= set(seqs)
+
+    d0 = _data(client.post(
+        f"/api/projects/{pid}/utterances/reassign-range",
+        json={"from_seq": 5, "to_seq": 8, "action": "assign", "speaker_id": sid},
+    ))
+    assert d0["selected"] == 4 and d0["changed"] == 4
+
+    d1 = _data(client.post(
+        f"/api/projects/{pid}/utterances/reassign-range",
+        json={"from_seq": 6, "to_seq": 7, "action": "unassign"},
+    ))
+    assert d1["selected"] == 2 and d1["changed"] == 2
+
+    live = _live(client, pid)
+    for code in (5, 8):  # 区间两端仍在，证明子区间没有越界到大区间
+        assert live[seqs[code - 1]["id"]]["speaker_id"] == sid
+    for code in (6, 7):  # 「#6~#7」被撤销，回到空白
+        u = live[seqs[code - 1]["id"]]
+        assert u["speaker_id"] is None and u["match_state"] == "new"
+        assert u["corrected"] is True
+
+
+def test_reassign_range_guards(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """关卡：反向区间 / 越界区间 / 缺 speaker_id / 声纹不存在 / 工程不存在 / 编码 < 1。"""
+
+    pid = str(golden_copy["pid"])
+    base = f"/api/projects/{pid}/utterances/reassign-range"
+    total = len(_data(client.get(f"/api/projects/{pid}/transcript"))["utterances"])
+
+    # 反向：起点大于终点 → 400（提示里给出实际收到的两端）
+    r = client.post(base, json={"from_seq": 9, "to_seq": 3, "action": "unassign"})
+    assert r.status_code == 400
+    assert "9" in _err(r)["message"] and "3" in _err(r)["message"]
+
+    # 越界：全在工程序号之外 → 400，且把「本工程共 N 句」告诉用户，便于自查
+    r = client.post(base, json={"from_seq": total + 1, "to_seq": total + 9,
+                                "action": "unassign"})
+    assert r.status_code == 400
+    assert str(total) in _err(r)["message"]
+
+    # 编码下界是 1（库内 seq 从 0 起，但界面不暴露 #0）
+    r = client.post(base, json={"from_seq": 0, "to_seq": 1, "action": "unassign"})
+    assert r.status_code == 400 and _err(r)["error_code"] == "INVALID_REQUEST"
+
+    # assign 必须给 speaker_id；给的档案不存在 → SPEAKER_NOT_FOUND
+    assert client.post(base, json={"from_seq": 1, "to_seq": 2,
+                                   "action": "assign"}).status_code == 400
+    r = client.post(base, json={"from_seq": 1, "to_seq": 2, "action": "assign",
+                                "speaker_id": "nope"})
+    assert r.status_code == 404 and _err(r)["error_code"] == "SPEAKER_NOT_FOUND"
+
+    # 工程不存在
+    r = client.post("/api/projects/nope/utterances/reassign-range",
+                    json={"from_seq": 1, "to_seq": 2, "action": "confirm"})
+    assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_reassign_range_is_undoable(
+    client: TestClient, golden_copy: dict[str, Any]
+) -> None:
+    """T-201 + T-103：区间改派走的是同一套改派语义 —— 因此可用 restore 精确回退。"""
+
+    pid = str(golden_copy["pid"])
+    sid = _speaker("区间丙")
+    uids = _seed_uids(client, pid, 2)
+    before = _snapshot(client, pid, uids)
+
+    _data(client.post(
+        f"/api/projects/{pid}/utterances/reassign-range",
+        json={"from_seq": 1, "to_seq": 2, "action": "assign", "speaker_id": sid},
+    ))
+    after = _snapshot(client, pid, uids)
+    assert all(r["speaker_id"] == sid for r in after)
+
+    _data(client.post(
+        f"/api/projects/{pid}/utterances/restore",
+        json={"items": [{"uid": u, **{k: v for k, v in b.items() if k != "uid"}}
+                        for u, b in zip(uids, before, strict=True)]},
+    ))
+    assert _snapshot(client, pid, uids) == before
