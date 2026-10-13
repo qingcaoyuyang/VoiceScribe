@@ -24,6 +24,10 @@ GOLDEN_ASR = Path(__file__).resolve().parents[1] / "data/e2e-sample/asr_result_r
 
 @pytest.fixture(scope="module")
 def payload() -> dict[str, Any]:
+    # 干净克隆（data/ 被 gitignore）下这些大样本不存在：跳过而不是 error。
+    # 与 test_voice_regression.py / conftest.py 的 golden fixture 口径一致。
+    if not GOLDEN_ASR.exists():
+        pytest.skip(f"缺少黄金样本 {GOLDEN_ASR}")
     return json.loads(GOLDEN_ASR.read_text(encoding="utf-8"))
 
 

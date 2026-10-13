@@ -40,6 +40,17 @@ def _query_with_cos_to(center: np.ndarray, target: float, seed: int = 99) -> np.
     return (q / np.linalg.norm(q)).astype(np.float32)
 
 
+def _best_by_match(center_matrix: np.ndarray, q: np.ndarray) -> float:
+    """按 match_one 的实现口径算 best（float32 `mat @ q` 后取最大值）。
+
+    BLAS 实现差异会让「正好等于阈值」的构造值在别的平台跨线，
+    因此涉及边界的用例一律以这个真实点积为期望依据。
+    """
+
+    mat = np.asarray(center_matrix, dtype=np.float32)
+    return float(np.max(mat @ np.asarray(q, dtype=np.float32).reshape(-1)))
+
+
 def test_tc047_auto_at_or_above_high() -> None:
     """best >= threshold_high(0.80) → AUTO，candidates 只留 1 个，confidence=round(best,4)。"""
 
@@ -49,10 +60,15 @@ def test_tc047_auto_at_or_above_high() -> None:
     speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
     q = _query_with_cos_to(c0, 0.8000001)  # 略高于阈值，避开浮点边界抖动
     res = match_one(q, centers, speakers, s)
-    assert res.state == MatchState.AUTO
+    # 目标余弦与阈值只差 1e-7：macOS/Accelerate 与 Linux/OpenBLAS 的 float32
+    # 归约顺序不同，点积可能落在阈值两侧。被测契约是「实现算出的 best」，
+    # 所以期望档位按同一个点积算，而不是拿构造用的目标值当期望（CI 曾因此变红）。
+    actual = _best_by_match(centers, q)
+    expected = MatchState.AUTO if actual >= s.threshold_high else MatchState.CANDIDATE
+    assert res.state == expected, f"best={actual!r}"
     assert res.speaker_id == "sp0"
     assert len(res.candidates) == 1
-    assert res.confidence is not None and res.confidence >= s.threshold_high
+    assert res.confidence == round(actual, 4)
 
 
 def test_tc047_candidate_between_low_and_high() -> None:
@@ -62,11 +78,13 @@ def test_tc047_candidate_between_low_and_high() -> None:
     c0 = _unit(0)
     centers = np.stack([c0, _unit(1), _unit(2)])
     speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
-    # 0.7999（低于 high）与 0.62（等于 low）都应落 CANDIDATE
+    # 0.7999 / 0.70 稳落 CANDIDATE；0.62 正好压在 low 上，按实际算出的 best 判档
     for target in (0.7999, 0.70, 0.62):
         q = _query_with_cos_to(c0, target)
         res = match_one(q, centers, speakers, s)
-        assert res.state == MatchState.CANDIDATE, f"target={target}"
+        actual = _best_by_match(centers, q)
+        expected = MatchState.CANDIDATE if actual >= s.threshold_low else MatchState.NEW
+        assert res.state == expected, f"target={target} best={actual!r}"
         assert res.speaker_id == "sp0"
         # T-114：只展示 pct ≥ min_pct_show(0.30) 的候选 —— 低分不给误导性人名
         assert res.candidates, "Top-1 分数远高于库外基线，应可见"
