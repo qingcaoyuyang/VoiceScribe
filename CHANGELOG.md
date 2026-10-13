@@ -4,6 +4,23 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.3.6] - 2026-10-13
+
+新增 AGENTS.md 把「每次改代码都发版」写成长期约定（含门禁、重启、交付口径），并用测试钉住不被删
+
+### 本次改动
+
+```
+ 4 files changed, 17 insertions(+), 3 deletions(-)
+新增文件 1 个
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.3.6`（与本次 Release 对应）
+
+
 ## [0.3.5] - 2026-10-13
 
 文档口径与版本号门禁收尾：README/COMMANDS 说明改为四处同步（含 uv.lock）

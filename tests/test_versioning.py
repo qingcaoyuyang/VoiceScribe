@@ -109,3 +109,17 @@ def test_changelog_exists_and_is_newest_first() -> None:
     parsed = [tuple(int(x) for x in v.split(".")) for v in versions]
     assert parsed == sorted(parsed, reverse=True), f"CHANGELOG 版本不是最新在最上：{versions}"
     assert _read_version() in versions, "当前版本号在 CHANGELOG 里没有对应条目"
+
+
+def test_agents_md_keeps_release_discipline() -> None:
+    """AGENTS.md 是「每次改代码都发版」这条硬约定的载体，不能被悄悄删掉。
+
+    用户诉求是长期约定而不是一次性动作：以后（包括别的会话、别的人）在本仓库干活时，
+    都要能从仓库里读到「改完要 ./release.sh」。
+    """
+
+    agents = REPO_ROOT / "AGENTS.md"
+    assert agents.is_file(), "缺少 AGENTS.md（发版纪律与协作约定的载体）"
+    body = agents.read_text(encoding="utf-8")
+    for needle in ("./release.sh", "src/__init__.py", "右上角"):
+        assert needle in body, f"AGENTS.md 少了关键约定：{needle}"
