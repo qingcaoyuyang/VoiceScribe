@@ -122,7 +122,11 @@ export function createTranscript(o) {
     if (hi < 0) return -1;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      const bottom = tops[mid] + (heights.get(view[mid].id) || 0);
+      // T-208：未量过的行高度按 0 算会让二分查找的「底边」塌成 tops[mid]，
+      // 首帧（切筛选后 heights 还是空的）indexAt(0) 会误判成 1 —— 第一行永远
+      // 不挂载、也永远量不到高度，列表就永久少一行（用户看到「标 3 条只显示 2 条」）。
+      // 未测量时回落到估算高度，保证 bottom > tops[mid] 的单调性。
+      const bottom = tops[mid] + (heights.get(view[mid].id) || estHeight(view[mid]));
       if (bottom <= px) lo = mid + 1;
       else hi = mid;
     }

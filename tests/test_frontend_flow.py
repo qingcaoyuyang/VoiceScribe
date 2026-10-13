@@ -74,6 +74,23 @@ def test_no_external_urls_in_frontend() -> None:
     assert bad == [], f"前端出现外部引用：{bad}"
 
 
+def test_vlist_indexat_never_zero_height() -> None:
+    """T-208：虚拟列表二分查找不能用「未测量=0」的高度。
+
+    回归场景：切到「待确认」这类小结果集时 heights 还是空的，若 indexAt 把
+    未测量行高度当 0，首帧 indexAt(0) 会误判成 1 —— 第一行永远不挂载、永远
+    量不到高度，列表永久少一行（用户看到「标 3 条只显示 2 条」）。
+    """
+
+    text = (WEB / "js" / "transcript.js").read_text(encoding="utf-8")
+    assert "heights.get(view[mid].id) || estHeight(view[mid])" in text, (
+        "indexAt 必须对未测量行回落到估算高度，否则首帧会漏渲染第一行"
+    )
+    assert "heights.get(view[mid].id) || 0" not in text, (
+        "indexAt 不允许把未测量高度当 0（会破坏 tops 单调性）"
+    )
+
+
 def test_cost_display_is_opt_in() -> None:
     """T-190：金额默认收起。开关只在 api.js 定义一次，各页面按它渲染，预警不受影响。"""
 
