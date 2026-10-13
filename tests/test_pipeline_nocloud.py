@@ -56,7 +56,8 @@ def test_project_status_and_match_states(golden_db: dict[str, Any]) -> None:
     assert proj is not None
     assert proj.status == "completed_need_review"
     counts = repo_utterances.match_state_counts(pid)
-    assert counts == {"auto": 0, "candidate": 0, "new": 240, "manual": 0, "short_follow": 112}
+    assert counts == {"auto": 0, "candidate": 0, "new": 240, "manual": 0,
+                      "short_follow": 112, "no_need": 0}
     task = repo_projects.latest_task(pid)
     assert task is not None and task.status == "succeeded"
     assert float(task.progress) == 1.0

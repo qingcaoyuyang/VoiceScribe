@@ -295,6 +295,9 @@ def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
     unnamed_n 是 S9 补的：长片段认名后，组内短句（short_follow）会被有意留空
     speaker_id，于是「组里大多数人已认名、却有一批句子挂着」的组，只看 named_n
     会显得完全处理完毕 —— 用户发现不了「说话人2」这类漏网的组。
+
+    T-202：no_need（无需识别）不算「未认名」—— 那是用户已经做完的终局判定
+    （旁听者不建档），再提示「组内有 N 句未认名」就是催用户做他已经决定不做的事。
     """
 
     from src.storage import db
@@ -304,7 +307,8 @@ def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
                   COUNT(*) AS n,
                   COALESCE(SUM(end_ms-start_ms),0) AS dur_ms,
                   SUM(CASE WHEN speaker_id IS NOT NULL THEN 1 ELSE 0 END) AS named_n,
-                  SUM(CASE WHEN speaker_id IS NULL THEN 1 ELSE 0 END) AS unnamed_n,
+                  SUM(CASE WHEN speaker_id IS NULL AND match_state<>'no_need'
+                      THEN 1 ELSE 0 END) AS unnamed_n,
                   MIN(start_ms) AS first_ms, MAX(end_ms) AS last_ms
            FROM utterances WHERE project_id=?
            GROUP BY speaker_raw ORDER BY speaker_raw ASC""",

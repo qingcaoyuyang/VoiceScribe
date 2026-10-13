@@ -329,6 +329,8 @@ async def resolve_speaker(
         return ok(_do_new(pid, raw, target, body, st.settings.model_version))
     if body.action == "unassign":
         return ok(_do_unassign(pid, raw, target))
+    if body.action == "no_need":
+        return ok(_do_no_need(pid, raw, target, single is not None))
     raise InvalidRequest(f"未知 action：{body.action}")
 
 
@@ -461,6 +463,42 @@ def _do_unassign(
     _refresh_status(pid)
     log.info("撤销认名 project=%s raw=%d revoked=%d", pid, raw, revoked)
     return {"action": "unassign", "speaker_raw": raw, "revoked_samples": revoked}
+
+
+def _do_no_need(
+    pid: str, raw: int, target: list[repo_utterances.UttRow], is_single: bool
+) -> dict[str, Any]:
+    """T-202：标「无需识别」—— 旁听者只说了一两句，用户不需要知道他是谁。
+
+    与 unassign 的区别：unassign 回到 new（仍算待确认，等着建档）；no_need 是
+    **终局判定**：corrected=1（机器重认不再碰）+ 不在 pending 口径里（工程能定稿）+
+    绝不建档、绝不动声纹库。若这句曾指向某人，同 unassign 口径撤销样本并重算中心。
+    """
+
+    old_sids = {u.speaker_id for u in target if u.speaker_id}
+    revoked = changed = 0
+    for u in target:
+        if u.match_state == MatchState.NO_NEED.value and u.speaker_id is None:
+            continue  # 幂等：已经是无需识别
+        repo_utterances.update_utt(
+            u.id, speaker_id=None, match_state=MatchState.NO_NEED.value,
+            corrected=True, candidates=[],
+        )
+        revoked += repo_speakers.revoke_by_utterance(u.id)
+        changed += 1
+    for osid in old_sids:
+        _rebuild_center(osid)
+    repo_audit.record(
+        "speaker_no_need", target=f"说话人{raw}", project_id=pid,
+        detail=("单句" if is_single else "整组") +
+               f"标无需识别 · {changed} 句 · 剔除样本 {revoked}",
+    )
+    _refresh_status(pid)
+    log.info("无需识别 project=%s raw=%d 句=%d revoked=%d", pid, raw, changed, revoked)
+    return {
+        "action": "no_need", "speaker_raw": raw, "applied": changed,
+        "revoked_samples": revoked,
+    }
 
 
 def _slice_embed(st: Any, path: Any, start_ms: int, end_ms: int) -> Any:

@@ -95,13 +95,16 @@ TRANSCRIBE_PROGRESS_CAP: Final[float] = 0.95
 
 
 class MatchState(StrEnum):
-    """逐句认名状态（三档 + 手动改派 + 短片段跟随）。"""
+    """逐句认名状态（三档 + 手动改派 + 短片段跟随 + 无需识别）。"""
 
     AUTO = "auto"                    # >= T_high，自动认名
     CANDIDATE = "candidate"          # T_low ~ T_high，待用户确认
     NEW = "new"                      # < T_low，新说话人
     MANUAL = "manual"                # 用户手动指定
     SHORT_FOLLOW = "short_follow"    # <1.5s，跟随同 speaker 结论（M4）
+    # T-202：旁听者只说了一两句，用户不需要知道他是谁、也不建档 ——
+    # 标记后这句不再是「待确认」，工程能正常走到定稿（pending 口径只算 candidate+new）。
+    NO_NEED = "no_need"              # 用户判定「无需识别」（不建档、不算待确认）
 
 
 class ProjectStatus(StrEnum):

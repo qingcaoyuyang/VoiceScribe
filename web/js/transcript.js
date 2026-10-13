@@ -28,6 +28,37 @@ function textUnits(s) {
 }
 
 /**
+ * T-203 标点回贴：ASR 的词级结果（words）里没有标点，而整句 text 里有 ——
+ * 词级渲染每个词一个 span 时标点就丢了，用户看到「阅读态缺标点、双击编辑又都在」，
+ * 而且改过一句（后端清空 words）后全篇标点突然「长出来」，前后不一致。
+ * 这里把 text 按词序列切开，让每个 span 显示「该词 + 紧随其后的标点」，
+ * 阅读态与编辑态完全一致，卡拉OK高亮仍按词逐个点亮（dataset.s/e 不变）。
+ * @returns {string[]|null} 每个词对应的展示片段；对齐失败返回 null（调用方回退整句文本）。
+ */
+function alignPunct(text, words) {
+  const t = String(text || "");
+  if (!t || !words.length) return null;
+  // 逐词在 text 里顺序定位（indexOf 从上一个词的末尾继续，容忍重复字/词）
+  const starts = [];
+  let cur = 0;
+  for (const w of words) {
+    const s = String((w && w.w) || "");
+    if (!s) return null;
+    const idx = t.indexOf(s, cur);
+    if (idx < 0) return null;   // 文本被改过但词还在：宁可不猜，回退整句
+    starts.push(idx);
+    cur = idx + s.length;
+  }
+  const segs = [];
+  for (let k = 0; k < starts.length; k += 1) {
+    const from = k === 0 ? 0 : starts[k];                       // 首个 span 带上句首标点
+    const to = k + 1 < starts.length ? starts[k + 1] : t.length; // 词间/句尾标点归前一个词
+    segs.push(t.slice(from, to));
+  }
+  return segs;
+}
+
+/**
  * @param {object} o
  * @param {HTMLElement} o.scroller  #scroller
  * @param {HTMLElement} o.vpad      #vpad（高度由本模块撑开）
@@ -35,6 +66,7 @@ function textUnits(s) {
  * @param {(u:object)=>Promise<void>} [o.onCommitText] 行内编辑提交（T-105）；不提供则禁用双击编辑
  * @param {(u:object)=>void} [o.onRowEdit]  提供时行内出现 ✎ 校准按钮（优化点1）
  * @param {(n:number)=>void} [o.onSelectionChange] 多选数量变化（T-104）
+ * @param {(u:object, ms:number)=>void} [o.onWordClick] 点某个词 → 从该词时刻播放（T-204）
  */
 export function createTranscript(o) {
   const scroller = o.scroller;
@@ -167,21 +199,32 @@ export function createTranscript(o) {
     const textNode = el("div", { class: "utt-text" });
     let wordNodes = [];
     const words = Array.isArray(u.words) ? u.words : [];
-    if (words.length && words.length <= MAX_KARAOKE_WORDS) {
+    // T-203：词级渲染时把 text 里的标点回贴到词 span（阅读态不再缺标点）
+    const segs = words.length && words.length <= MAX_KARAOKE_WORDS
+      ? alignPunct(u.text, words) : null;
+    if (segs) {
       // 词级：每个词一个 span，中文词之间不加空格（按原样拼接）
-      for (const w of words) {
-        const span = el("span", { class: "w", text: w.w });
+      for (let k = 0; k < words.length; k += 1) {
+        const w = words[k];
+        const span = el("span", { class: "w", text: segs[k] });
         span.dataset.s = String(w.s);
         span.dataset.e = String(w.e);
+        if (o.onWordClick) {
+          // T-204：长句不必从头听 —— 点哪个词就从哪个词播（stopPropagation 避免又触发行点击）
+          span.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            o.onWordClick(u, Number(w.s));
+          });
+          span.style.cursor = "pointer";
+          span.title = "从这个词开始播放";
+        }
         textNode.appendChild(span);
         wordNodes.push(span);
       }
-    } else if (words.length) {
-      // 长句降级：只保留整句高亮，避免 DOM 过多（性能门禁）
+    } else {
+      // 无词级时间戳 / 长句降级（性能门禁）/ 标点对齐失败 → 整句文本（标点齐全，整句高亮）
       textNode.textContent = u.text;
       wordNodes = [];
-    } else {
-      textNode.textContent = u.text;
     }
 
     const node = el("div", {

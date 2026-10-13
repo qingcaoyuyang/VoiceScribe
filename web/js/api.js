@@ -365,6 +365,7 @@ export const STATE_LABEL = {
   new: "新说话人",
   manual: "手动指定",
   short_follow: "跟随同组",
+  no_need: "无需识别",
 };
 
 export const STAGE_LABELS = {

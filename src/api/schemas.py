@@ -35,10 +35,12 @@ class ResolveBody(BaseModel):
       confirm  → 确认候选（speaker_id 必填），组内批量应用 + 增量写回中心
       new      → 新建人员建档（name 必填），center = 组内加权中心
       unassign → 撤销认名（组回到 new，误判样本 revoked）
+      no_need  → 整组标「无需识别」（T-202）：旁听者只说了一两句，不建档、
+                 不算待确认 —— 用户不必为不认识的路人建声纹档，工程能正常定稿。
     apply_all=False 时只改 utterance_id 指定的单句（改派 → manual + corrected）。
     """
 
-    action: str = Field(pattern="^(confirm|new|unassign)$")
+    action: str = Field(pattern="^(confirm|new|unassign|no_need)$")
     speaker_id: str | None = None
     utterance_id: str | None = None
     apply_all: bool = True
@@ -79,10 +81,11 @@ class UttBatchBody(BaseModel):
       assign   → speaker_id 必填，选中句改为该人（manual + corrected）
       confirm  → 保留机器给的 speaker_id，只是锁死为人工确认（manual + corrected）
       unassign → 清空 speaker_id，回到「说话人N」（new + corrected）
+      no_need  → 标记「无需识别」（旁听者只说了一两句，不建档、不算待确认）
     """
 
     uids: list[str] = Field(min_length=1)
-    action: str = Field(pattern="^(assign|confirm|unassign)$")
+    action: str = Field(pattern="^(assign|confirm|unassign|no_need)$")
     speaker_id: str | None = None
 
 
@@ -97,12 +100,12 @@ class UttRangeBody(BaseModel):
     换算只发生在 repo 层一处（uids_in_seq_range），避免调用方各写各的错位。
 
     区间是**闭区间** [from_seq, to_seq]，与用户读「第 12 到第 40 句」的直觉一致。
-    action 语义与多选批量改派完全一致（assign / confirm / unassign）。
+    action 语义与多选批量改派完全一致（assign / confirm / unassign / no_need）。
     """
 
     from_seq: int = Field(ge=1)
     to_seq: int = Field(ge=1)
-    action: str = Field(pattern="^(assign|confirm|unassign)$")
+    action: str = Field(pattern="^(assign|confirm|unassign|no_need)$")
     speaker_id: str | None = None
 
 

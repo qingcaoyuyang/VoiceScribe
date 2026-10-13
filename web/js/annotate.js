@@ -86,7 +86,7 @@ export async function openSpeakerDialog(o) {
   //   <30% → 不预选，宁可让你听完代表片段再决定（确认某人 / 建档新人）。
   const MIN_PRESELECT_PCT = 30;
   const topPct = cands.length ? (Number(cands[0].pct) || 0) * 100 : 0;
-  let mode = null;          // null=未选择；confirm | new | unassign
+  let mode = null;          // null=未选择；confirm | new | unassign | no_need
   let choice = "";
   if (card.speaker_id) { mode = "confirm"; choice = card.speaker_id; }
   else if (cands.length && topPct >= MIN_PRESELECT_PCT) {
@@ -270,6 +270,21 @@ export async function openSpeakerDialog(o) {
     el("span", { text: "撤销认名（改回「新说话人」，并剔除已污染的声纹样本）" }),
   ]));
 
+  // ---- 无需识别（T-202）----
+  // 旁听者/路人只说了一两句：不建档、不算待确认 —— 与 unassign 的区别是这是
+  // **终局判定**（corrected=1，机器重认不再碰），工程因此能正常定稿。
+  // 不写声纹库 → 不需要知情同意。
+  const nnRadio = el("input", { type: "radio", name: radioName, value: "__no_need__" });
+  nnRadio.addEventListener("change", () => { mode = "no_need"; });
+  body.appendChild(el("label", { class: "listen-row" }, [
+    nnRadio,
+    el("div", { class: "grow" }, [
+      el("div", { text: "无需识别（旁听者/路人：不建档、不算待确认，工程可直接定稿）" }),
+      el("div", { class: "small muted",
+        text: "适合只说了一两句、你不关心是谁的人 —— 若之前误认给了某人，会一并撤销其声纹样本。" }),
+    ]),
+  ]));
+
   // ---- 应用范围 ----
   const applyBox = el("input", { type: "checkbox", style: { marginRight: "6px" } });
   applyBox.checked = true;
@@ -308,6 +323,8 @@ export async function openSpeakerDialog(o) {
       payload.color = chosenColor;
     } else if (mode === "unassign") {
       payload.action = "unassign";
+    } else if (mode === "no_need") {
+      payload.action = "no_need";
     } else {
       if (mode !== "confirm" || !choice) {
         toast("请先选择处理方式：确认是某个人，或在下方填姓名建档", "error");
@@ -328,6 +345,7 @@ export async function openSpeakerDialog(o) {
       // S1 T-103：调用方包了撤销栈就交给它执行（它会连带刷新）；没有则退回首版直连。
       const res = o.run ? await o.run(payload) : await VS.resolveSpeaker(pid, raw, payload);
       if (payload.action === "unassign") toast("已撤销认名，剔除样本 " + (res.revoked_samples || 0) + " 条", "ok");
+      else if (payload.action === "no_need") toast("已标为无需识别（" + (res.applied || 0) + " 句）", "ok");
       else if (!payload.apply_all) toast("已改这一句（手动指定）", "ok");
       else toast("已应用到 " + (res.applied || card.utterance_count) + " 段", "ok");
       d.close();
@@ -352,6 +370,9 @@ export async function openUttDialog(o) {
   const seg = createSegmentPlayer(pid);
   const lib = (o.speakerIndex || []).filter((s) => !s.archived);
   let chosen = utt.speaker_id || "";
+  // T-207：单句弹窗也要能标「无需识别」。此前只有整组弹窗/批量条/区间改派有入口，
+  // 而用户处理旁听者最常走的就是逐句 ✎ —— 入口不齐会让人以为功能不存在。
+  let noNeed = false;
 
   const body = el("div");
   body.appendChild(el("div", { class: "listen-row" }, [
@@ -379,7 +400,7 @@ export async function openUttDialog(o) {
   for (const s of lib) {
     const radio = el("input", { type: "radio", name: "vs-utt-" + utt.id, value: s.id });
     if (s.id === chosen) radio.checked = true;
-    radio.addEventListener("change", () => { chosen = s.id; });
+    radio.addEventListener("change", () => { chosen = s.id; noNeed = false; });
     const playBtn = el("button", { class: "btn xs ghost", type: "button", text: "▶",
       title: "试听「" + s.name + "」的历史样本" });
     playBtn.addEventListener("click", async (ev) => {
@@ -517,6 +538,20 @@ export async function openUttDialog(o) {
     openEnrollForm("confirm");
   });
 
+  // ---- 无需识别（T-207，与整组弹窗 T-202 同语义）----
+  const nnRadio = el("input", { type: "radio", name: "vs-utt-" + utt.id, value: "__no_need__" });
+  nnRadio.addEventListener("change", () => { noNeed = true; chosen = ""; });
+  body.appendChild(el("div", { style: { marginTop: "12px", borderTop: "1px solid var(--line)", paddingTop: "10px" } }, [
+    el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
+      nnRadio,
+      el("div", { class: "grow" }, [
+        el("div", { text: "无需识别（旁听者/路人：不建档、不算待确认）" }),
+        el("div", { class: "small muted",
+          text: "适合只说了一两句、你不关心是谁的人 —— 标完这一句即定稿；若之前误认给了某人，会一并撤销其声纹样本。" }),
+      ]),
+    ]),
+  ]));
+
   const btnSave = el("button", { class: "btn primary", text: "改判这一句" });
   const d = dialog("单句改判 / 建档", body, {
     footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
@@ -532,6 +567,18 @@ export async function openUttDialog(o) {
   });
 
   btnSave.addEventListener("click", async () => {
+    if (noNeed) {
+      btnSave.disabled = true;
+      try {
+        if (o.runNoNeed) await o.runNoNeed();
+        else await VS.resolveSpeaker(pid, utt.speaker_raw,
+          { action: "no_need", apply_all: false, utterance_id: utt.id });
+        toast("已标为无需识别（这一句）", "ok");
+        d.close();
+        if (o.onSaved) await o.onSaved();
+      } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
+      return;
+    }
     if (!chosen) { toast("请选择一个人", "error"); return; }
     btnSave.disabled = true;
     try {

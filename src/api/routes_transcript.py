@@ -275,6 +275,17 @@ def _reassign_uids(
                 skipped += 1  # 没人可确认：这句现在是「说话人N」
                 continue
             repo_utterances.update_utt(uid, match_state=MatchState.MANUAL.value, corrected=True)
+        elif action == "no_need":
+            # T-202：旁听者只说了一两句 → 标「无需识别」：清空归属（若有）+ no_need + corrected。
+            # corrected=1 让「重新认名」等机器路径不再碰它；no_need 不在 pending 口径里，
+            # 工程因此能正常走到定稿 —— 用户不必为不认识的路人建声纹档。
+            if u.match_state == MatchState.NO_NEED.value and old_sid is None:
+                skipped += 1  # 已经是无需识别：幂等跳过
+                continue
+            repo_utterances.update_utt(
+                uid, speaker_id=None, match_state=MatchState.NO_NEED.value, corrected=True,
+                candidates=[],
+            )
         else:  # unassign
             if old_sid is None and u.corrected:
                 skipped += 1

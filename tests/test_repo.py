@@ -128,12 +128,12 @@ def test_update_utt_unknown_column_raises(tmp_db: Path) -> None:
         repo_utterances.update_utt(u.id, no_such_col=1)
 
 
-def test_match_state_counts_all_five_init_zero(tmp_db: Path) -> None:
-    """空工程也返回全部 5 个状态键（前端不必判 KeyError）。"""
+def test_match_state_counts_all_six_init_zero(tmp_db: Path) -> None:
+    """空工程也返回全部 6 个状态键（前端不必判 KeyError）。"""
 
     pid = _proj(tmp_db)
     counts = repo_utterances.match_state_counts(pid)
-    assert set(counts) == {"auto", "candidate", "new", "manual", "short_follow"}
+    assert set(counts) == {"auto", "candidate", "new", "manual", "short_follow", "no_need"}
     assert all(v == 0 for v in counts.values())
 
 

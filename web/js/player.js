@@ -102,9 +102,12 @@ export async function createPlayer(o) {
   let regionClickCb = null;
   if (regionsPlugin) {
     regionsPlugin.on("region-clicked", (region, e) => {
-      if (e && e.stopPropagation) e.stopPropagation();
       const meta = regionMap.get(region.id);
-      if (meta && regionClickCb) regionClickCb(meta);
+      // T-204：不再 stopPropagation —— 点击要穿透到 wavesurfer 本体，让它按点击
+      // 的**精确位置** seek（用户原话：「无法点击波形图从某一句的中间开始播放」）。
+      // 之前一拦，整个波形上点哪都跳回色块开头，长句只能从头听。
+      // regionClickCb 现在只做「辅助定位」（滚动/高亮对应句子），不再改播放位置。
+      if (meta && regionClickCb) regionClickCb(meta, e);
     });
   }
 

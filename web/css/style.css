@@ -141,6 +141,7 @@ label.field input, label.field select, label.field textarea { width: 100%; }
 .tag.new { color: #c4b5fd; border-color: rgba(139, 92, 246, 0.4); background: rgba(139, 92, 246, 0.12); }
 .tag.manual { color: #93c5fd; border-color: rgba(59, 130, 246, 0.4); background: rgba(59, 130, 246, 0.12); }
 .tag.short_follow { color: var(--muted); }
+.tag.no_need { color: var(--muted); border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.10); text-decoration: line-through; text-decoration-color: rgba(148,163,184,0.6); }
 .tag.failed, .tag.bad { color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.12); }
 .tag.processing { color: #7dd3fc; border-color: rgba(59, 130, 246, 0.4); background: rgba(59, 130, 246, 0.12); }
 .tag.finalized { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.12); }

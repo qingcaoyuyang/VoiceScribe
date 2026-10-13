@@ -132,6 +132,11 @@ function renderRows() {
       scroller: byId("scroller"),
       vpad: byId("vpad"),
       onRowClick: (u) => onRowClick(u),
+      // T-204：点句中某个词 → 从该词开始播（长句不必从头听；行点击仍是「整句从头播」）
+      onWordClick: (u, ms) => {
+        if (!S.player) return;
+        S.player.seekMs(ms, { play: true });
+      },
       // T-105：双击 = 行内直接改文字（最快路径，见 transcript.js）；Esc 放弃、Tab 下一句。
       onCommitText: (u, text) =>
         S.undo.capture("改文字", [u.id], ["text"], () => VS.patchUtterance(PID, u.id, { text })),
@@ -163,9 +168,14 @@ function applyFilterTo() {
   S.list.setFilter((u) => {
     if (f.kind === "raw") return u.speaker_raw === f.value;
     if (f.kind === "state") return u.match_state === f.value;
+    // T-205：「待确认」= candidate + new（与头部标签、后端 pending_count 同口径）
+    if (f.kind === "pending") return u.match_state === "candidate" || u.match_state === "new";
     // S9：只看某一组里「没认给任何人」的句子（short_follow / 未认名）。
     // 这是用户发现「组里有 30 句还挂着『说话人 2』」之后的最近去处。
-    if (f.kind === "unlabeled") return u.speaker_raw === f.value && !u.speaker_id;
+    // T-202：no_need 是用户的终局判定，不再算「未认名」等着处理（与后端 unnamed_n 同口径）
+    if (f.kind === "unlabeled") {
+      return u.speaker_raw === f.value && !u.speaker_id && u.match_state !== "no_need";
+    }
     return true;
   });
   S.list.setQuery(S.query);
@@ -174,6 +184,14 @@ function applyFilterTo() {
   byId("q-info").textContent = q
     ? "命中 " + st.visible + " 句（含「" + q + "」）"
     : (f.kind === "all" ? "" : "已筛选 " + st.visible + " / " + st.total + " 句");
+  // T-206：页脚「当前显示 N 句」此前只在整表加载时写一次，切筛选后不联动，
+  // 用户看到「待确认筛选下仍显示 191 句」会以为筛选没生效。这里随筛选同步刷新。
+  const tr2 = S.transcript;
+  if (tr2 && tr2.stats) {
+    byId("t-foot").textContent =
+      "共 " + tr2.stats.utterance_count + " 句 · " + tr2.stats.word_count + " 词 · " +
+      tr2.stats.char_count + " 字 · 当前显示 " + st.visible + " 句";
+  }
 }
 
 // ---------------- 撤销 / 重做 + 多选批量（S1 T-103 / T-104）----------------
@@ -209,6 +227,11 @@ function uttDialogOpts(u, label) {
     pid: PID, utt: u, speakerIndex: libSpeakers(),
     run: (body) => S.undo.capture(label, [u.id], MATCH_FIELDS,
       () => VS.patchUtterance(PID, u.id, body)),
+    // T-207：单句「无需识别」走 resolve 接口（apply_all=false + utterance_id），
+    // 同样包进撤销栈 —— 标错了 Cmd+Z 能回来。
+    runNoNeed: () => S.undo.capture(label + "·无需识别", [u.id], MATCH_FIELDS,
+      () => VS.resolveSpeaker(PID, u.speaker_raw,
+        { action: "no_need", apply_all: false, utterance_id: u.id })),
   };
 }
 
@@ -305,6 +328,8 @@ function openRangeDialog() {
   actSel.appendChild(el("option", { value: "assign", text: "改派给指定的人（把误认的句子换人）" }));
   actSel.appendChild(el("option", { value: "confirm", text: "确认机器的认名（锁死为人工确认）" }));
   actSel.appendChild(el("option", { value: "unassign", text: "撤销认名（回到「说话人N」，等重新指认）" }));
+  actSel.appendChild(el("option", { value: "no_need",
+    text: "标无需识别（旁听者/路人，不建档、不算待确认）" }));
 
   const lib = libSpeakers();
   const spkSel = el("select", { style: { width: "100%" } });
@@ -352,7 +377,8 @@ function openRangeDialog() {
     if (action === "assign" && !lib.length) { toast("声纹库为空：先给某人建档", "error"); return; }
     if (action === "assign" && !spkSel.value) { toast("先选一个人", "error"); return; }
     const label = action === "assign" ? "按编码区间改派"
-      : (action === "confirm" ? "按编码区间确认" : "按编码区间撤销认名");
+      : (action === "confirm" ? "按编码区间确认"
+        : (action === "no_need" ? "按编码区间标无需识别" : "按编码区间撤销认名"));
     d.close();
     await bulkReassignRange(f, t, action, action === "assign" ? spkSel.value : undefined, label);
   });
@@ -386,6 +412,9 @@ function wireBulk() {
   byId("btn-sel-none").addEventListener("click", () => S.list && S.list.clearSelection());
   byId("btn-bulk-confirm").addEventListener("click",
     () => bulkReassign("confirm", undefined, "批量确认认名"));
+  // T-202：勾选的句子里混着旁听者 → 一键标「无需识别」（不建档、不算待确认）
+  byId("btn-bulk-noneed").addEventListener("click",
+    () => bulkReassign("no_need", undefined, "批量标无需识别"));
   byId("btn-bulk-assign").addEventListener("click", () => openBulkAssignDialog());
   // T-201：按编码区间批量改派（与是否勾选无关，任何时候都能用）
   byId("btn-range-assign").addEventListener("click", () => openRangeDialog());
@@ -487,7 +516,13 @@ function renderHeader() {
   byId("p-status").replaceChildren(...[
     el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
     btnHelp,
-    pending ? el("span", { class: "tag candidate", text: pending + " 段待确认" }) : null,
+    // T-205：待确认不再是「只许看」—— 点它直接筛出这些句子，用户一眼看到要处理哪几句
+    pending ? el("span", {
+      class: "tag candidate", text: pending + " 段待确认",
+      style: { cursor: "pointer" },
+      title: "点击筛出这 " + pending + " 句待确认的发言",
+      onclick: () => setFilter({ kind: "pending", value: null }),
+    }) : null,
     // T-190：金额默认收起，跟着设置页的开关走（超预算预警不受影响，见下）
     costVisible() && p.cost_yuan ? el("span", { class: "tag", text: "云端费用 ¥" + Number(p.cost_yuan).toFixed(3) }) : null,
     // T-143 预算告警：只提示、不拦（正跑着的转写已经花过钱了，拦下来等于白花）
@@ -524,6 +559,14 @@ function renderFilters() {
   chips.push(chip("全部", S.filter.kind === "all", () => setFilter({ kind: "all", value: null }),
     S.transcript ? S.transcript.stats.utterance_count : 0));
 
+  // T-205：「待确认」聚合筛选 —— 头部那个「x 段待确认」标签点进来就是它。
+  // 口径与后端 pending_count 一致：candidate + new（no_need / short_follow 不算待办）。
+  const pendN = (counts.candidate || 0) + (counts.new || 0);
+  if (pendN) {
+    chips.push(chipTag("待确认", "candidate", S.filter.kind === "pending",
+      () => setFilter({ kind: "pending", value: null }), pendN));
+  }
+
   // 按说话人（raw 分组，和右侧卡片一一对应）
   for (const c of cards) {
     const on = S.filter.kind === "raw" && S.filter.value === c.speaker_raw;
@@ -537,7 +580,7 @@ function renderFilters() {
     chips.push(chip("仅未认名句", true, () => setFilter({ kind: "raw", value: S.filter.value })));
     if (c) chips.push(el("span", { class: "xs muted", text: (c.name || "说话人 " + c.speaker_raw) }));
   }
-  for (const key of ["candidate", "new", "manual", "auto", "short_follow"]) {
+  for (const key of ["candidate", "new", "manual", "auto", "short_follow", "no_need"]) {
     const n = counts[key] || 0;
     if (!n) continue;
     const on = S.filter.kind === "state" && S.filter.value === key;
@@ -678,6 +721,21 @@ function speakerCard(c) {
     pid: PID, card: c, onApply: assignByMatch,
   }));
   acts.appendChild(btnMatch);
+  // T-202：旁听者只说了一两句 → 整组标「无需识别」。用户原话：「偶尔的一句话可能是
+  // 某位在场的听众而已，我也不知道他的名字，无需保存声纹」—— 不建档、不算待确认，
+  // 工程因此能正常定稿。可 Cmd+Z 撤销（撤销栈会还原认名三列）。
+  if (!c.speaker_id && (c.match_state === "candidate" || c.match_state === "new")) {
+    const btnNoNeed = el("button", { class: "btn sm ghost", text: "无需识别",
+      title: "旁听者/路人：不建声纹档、不算待确认，整组标记后工程可正常定稿（可 Cmd+Z 撤销）" });
+    btnNoNeed.addEventListener("click", async () => {
+      try {
+        await S.undo.capture("标无需识别", groupUids(c.speaker_raw), MATCH_FIELDS,
+          () => VS.resolveSpeaker(PID, c.speaker_raw, { action: "no_need", apply_all: true }));
+        toast("已把「说话人 " + c.speaker_raw + "」标为无需识别", "ok");
+      } catch (err) { toastError(err); }
+    });
+    acts.appendChild(btnNoNeed);
+  }
   // 画像入口（S7-new2）：认过名的人才有画像可看。画像住在声纹库里（跨工程累积的，
   // 不属于单个工程），所以开新标签过去并自动弹开 —— 不打断正在核对逐字稿的上下文。
   if (c.speaker_id) {
@@ -1027,14 +1085,19 @@ async function initPlayer() {
   });
   // 音 → 稿：跟随 + 卡拉OK
   S.player.onTime((sec) => { if (S.list) S.list.onTime(sec); });
-  // 色块点击 → 跳到该说话人下一段
+  // T-204 色块点击：wavesurfer 原生会 seek 到点击的精确位置（player.js 已不再拦截），
+  // 这里只做配套动作 —— 把逐字稿滚到「点中的那一刻正在说的句子」。
+  // 必须放到下一个 tick：原生 seek 在事件冒泡到 wrapper 时才发生，晚于本回调。
   S.player.onRegionClick((meta) => {
     if (!S.list) return;
-    const view = S.list.view;
-    const t = S.player.getTime() * 1000;
-    const next = view.find((u) => u.speaker_raw === meta.speakerRaw && u.start_ms > t + 200) ||
-      view.find((u) => u.speaker_raw === meta.speakerRaw);
-    if (next) { S.player.seekMs(next.start_ms); S.list.scrollToUtt(next.id); }
+    setTimeout(() => {
+      if (!S.player || !S.list) return;
+      const t = S.player.getTime() * 1000;
+      const view = S.list.view;
+      const hit = view.find((u) => u.start_ms <= t && t < u.end_ms + 400) ||
+        view.find((u) => u.speaker_raw === meta.speakerRaw);
+      if (hit) S.list.scrollToUtt(hit.id);
+    }, 0);
   });
   renderRegions();
 

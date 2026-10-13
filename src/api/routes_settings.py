@@ -175,9 +175,10 @@ STATUS_HELP: list[dict[str, str]] = [
     {"key": "completed_named", "label": "已完成",
      "condition": "处理完成，所有说话人组都自动认上了名（或库里本来就没人需要认）。"},
     {"key": "completed_need_review", "label": "待确认",
-     "condition": "处理完成，但有说话人组是「待确认」或「新说话人」——需要你听判认名或建档。"},
+     "condition": "处理完成，但有说话人组是「待确认」或「新说话人」——需要你听判认名、建档，"
+                  "或对旁听者标「无需识别」（标了就不算待确认）。"},
     {"key": "finalized", "label": "已定稿",
-     "condition": "所有待确认的组都认名/建档完毕，工程里没有「待确认」「新说话人」了。"},
+     "condition": "所有待确认的组都处理完毕（认名/建档/标无需识别），工程里没有「待确认」「新说话人」了。"},
     {"key": "failed", "label": "失败",
      "condition": "某个阶段出错（网络/凭据/音频问题），工程页会显示失败原因，可点「重试」续跑。"},
     {"key": "archived", "label": "已归档",
