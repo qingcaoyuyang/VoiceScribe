@@ -12,6 +12,7 @@
 | 停服务 | `./stop.sh` |
 | 看现在什么状态 | `./status.sh` |
 | 改完代码重启 | `./stop.sh && ./preview.sh` |
+| **改完代码发一个版本到 GitHub** | `./release.sh "这次改了什么"` |
 
 `preview.sh` 与 `start.sh` 起出来的服务完全一样，唯一区别是**怎么起**：
 
@@ -80,6 +81,30 @@
 | `uv run python -m src.cli selftest` | 环境自检（ffmpeg / 模型 / 凭据 / 依赖） |
 
 提交前门禁五件套 = 上面 4 条 + 前端语法检查。
+
+## 发版到 GitHub
+
+仓库是 **[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)**（私有）。
+**每次改完代码都发一个版本**，一条命令走完全流程（门禁 → 版本号 → 更新说明 → 提交 → tag → 推送 → Release）：
+
+| 我想…… | 命令 |
+|---|---|
+| 发一个小版本（0.3.0 → 0.3.1） | `./release.sh "修了 xxx，优化了 yyy"` |
+| 发一个中版本（0.3.x → 0.4.0） | `./release.sh minor "新增了 zzz"` |
+| 只改文档、不想升版本号 | `./release.sh "只改文档" --no-bump` |
+| 紧急发版（跳过全量测试） | `VS_SKIP_TESTS=1 ./release.sh "说明"` |
+| 只看当前版本号 | `.venv/bin/python scripts/version.py get` |
+
+发版脚本做的事，与**界面右上角**的关系是这条链：`release.sh` 改写 `src/__init__.py` 的
+`__version__` → `/api/health` 返回它 → 右上角渲染成「运行中 v0.3.1 · 397059b」。
+所以**看到的版本号和 GitHub 上那一版永远对得上**，不需要手工同步任何第二处。
+发布后用 `./stop.sh && ./preview.sh` 重启，右上角就是新版本号。
+
+版本更新说明进两个地方：仓库里的 **[CHANGELOG.md](CHANGELOG.md)**，以及 GitHub 的
+[Releases 页](https://github.com/qingcaoyuyang/VoiceScribe/releases)（每次发版自动建）。
+
+> 版本号只认 `src/__init__.py` 一处（`pyproject.toml` 由脚本一并同步）。手改版本号会被
+> `tests/test_versioning.py` 拦住 —— 「界面显示一版、代码是另一版」正是这道门禁要防的事。
 
 ## 命令行干活（不开网页）
 

@@ -219,7 +219,7 @@ async function loadOverview() {
       dl.appendChild(el("dt", { text: k }));
       dl.appendChild(el("dd", { class: "mono", text: String(v) }));
     };
-    add("版本", "v" + (h.version || "-"));
+    add("版本", "v" + (h.version || "-") + (h.git_rev ? " · " + h.git_rev : ""));
     add("服务", (h.status === "ok" ? "运行中" : "降级") + " · 端口 " + (h.port ?? "-"));
     add("数据目录", h.data_dir || "-");
     add("工程", d.projects_count + " 个 · " + fmtSize(d.projects_bytes));

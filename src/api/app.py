@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,31 @@ def _ffmpeg_version() -> str | None:
         return toks[2] if len(toks) > 2 else (head or None)
     except Exception:
         return None
+
+
+@lru_cache(maxsize=1)
+def _git_rev() -> str | None:
+    """当前代码的提交短 sha —— 界面右上角「v0.3.0 · 397059b」里的后半截。
+
+    存在的意义只有一个：让人一眼看出**正在跑的这个进程**对应 GitHub 上的哪一版，
+    而不用去猜「我刚才 push 的是不是这一份」。取不到就返回 None（没装 git、不是仓库、
+    源码被打包拷走…），界面自动退化成只显示版本号，不因此让健康检查失败。
+
+    缓存一次即可：进程活着期间代码不会变（本项目无热重载，改后端必须重启）。
+    """
+
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parents[2]),
+             "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rev = (out.stdout or "").strip()
+    return rev or None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -205,6 +231,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "ok" if healthy else "degraded",
             "version": VS_VERSION,
+            # 界面右上角显示「v0.3.0 · 397059b」，让「看到的版本」和 GitHub 上那一版一一对应。
+            "git_rev": _git_rev(),
             "db": bool(tables_ok),
             "model": bool(model_ok),
             "model_version": cur_settings.model_version,

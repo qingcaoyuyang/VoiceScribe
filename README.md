@@ -4,6 +4,9 @@
 > （sherpa-onnx + CAM++，Mac CPU 本地推理）→ 浏览器里逐字稿与音频双向跟随播放。
 > 单进程、单端口（8787）、SQLite 存储，`./preview.sh` 一键起并开预览、`./stop.sh` 停，不留任何后台服务。
 
+仓库：[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)（私有）· 当前版本 **v0.3.0**
+（界面右上角显示的版本号与 GitHub 上那一版始终一致）。
+
 ## 快速开始
 
 ```bash
@@ -92,6 +95,19 @@ uv run pytest tests -q              # 全量测试（286 条，离线，~45s）
 uv run ruff check src tests scripts # 静态检查
 uv run mypy src                     # 类型检查（strict）
 ```
+
+## 发版
+
+**每次对代码做了编辑，都发一个版本到 GitHub**（版本号 = 界面右上角显示的那个）：
+
+```bash
+./release.sh "这次改了什么"        # 一条命令：门禁 → 版本号 → 更新说明 → 提交 → tag → 推送 → Release
+./release.sh minor "新增了什么"    # 版本号 0.3.x → 0.4.0（默认是 +patch）
+```
+
+它同时更新三处且保证一致：`src/__init__.py`（唯一事实源，界面右上角读它）、`pyproject.toml`、
+[CHANGELOG.md](CHANGELOG.md)。线上版本说明见 [Releases](https://github.com/qingcaoyuyang/VoiceScribe/releases)。
+细节与排障见 [COMMANDS.md](COMMANDS.md) 的「发版到 GitHub」一节。
 
 ## Docker 运行（可选）
 

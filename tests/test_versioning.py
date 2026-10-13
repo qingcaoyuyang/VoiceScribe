@@ -1,0 +1,89 @@
+"""版本号一致性门禁（R-1 发版纪律）。
+
+用户诉求原话：「同步更新系统右上方的版本号，要与代码版本号对应起来」。
+
+界面上那个版本号不是另写一份，而是 /api/health 把 src/__init__.py 的 __version__ 直接吐给
+前端（web/js/api.js 渲染成「运行中 vX.Y.Z · <短sha>」）。所以「界面 = 代码」这件事只在一种
+情况下会坏：有人只改了 pyproject.toml 或只改了 __init__.py。这里把那条路钉死。
+
+另有两条与发版流程本身有关：release.sh 必须可执行（用户会照着敲），且它引用的仓库名必须
+与 README / COMMANDS 里给用户的地址一致 —— 文档漂移比没有文档更糟。
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _read_version() -> str:
+    sys.path.insert(0, str(REPO_ROOT))
+    from src import __version__
+
+    return str(__version__)
+
+
+def test_version_is_semver() -> None:
+    """版本号必须是 x.y.z —— tag 名（vX.Y.Z）、Release 标题都建立在它之上。"""
+
+    v = _read_version()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", v), f"版本号不是 x.y.z：{v!r}"
+
+
+def test_init_and_pyproject_agree() -> None:
+    """两处版本号必须一致（跑 scripts/version.py check 的同一件事）。"""
+
+    r = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "version.py"), "check"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, f"版本号漂移：{r.stdout}{r.stderr}"
+
+
+def test_health_version_matches_source() -> None:
+    """界面右上角读的就是 /api/health.version —— 它必须等于 src 里的 __version__。
+
+    这条是「界面版本号与代码版本号对应」的直接断言，不依赖人去点开页面看。
+    """
+
+    from src.api.app import VS_VERSION
+
+    assert _read_version() == VS_VERSION
+
+
+def test_frontend_shows_version_and_git_rev() -> None:
+    """前端确实把 version 与 git_rev 都渲染出来（少了 sha 就对不上 GitHub 上那一版）。"""
+
+    api_js = (REPO_ROOT / "web" / "js" / "api.js").read_text(encoding="utf-8")
+    assert "h.version" in api_js, "顶栏版本号渲染被改掉了？"
+    assert "h.git_rev" in api_js, "顶栏没有显示提交短 sha，无法与 GitHub 上那一版对齐"
+
+
+def test_release_script_is_runnable_and_wired() -> None:
+    """release.sh：可执行 + 校验脚本齐全 + 仓库地址与文档口径一致。"""
+
+    rel = REPO_ROOT / "release.sh"
+    assert rel.is_file(), "缺少 release.sh（用户要「每次编辑都发一个版本」的落点）"
+    assert rel.stat().st_mode & 0o111, "release.sh 没有可执行权限"
+    body = rel.read_text(encoding="utf-8")
+    for needle in ("scripts/version.py", "check_no_secrets.py", "mypy", "ruff", "pytest",
+                   "gh release create", "CHANGELOG.md"):
+        assert needle in body, f"release.sh 少了一步：{needle}"
+    first = body.splitlines()[0]
+    assert first.startswith("#!") and "bash" in first, f"release.sh shebang 异常：{first!r}"
+
+
+def test_changelog_exists_and_is_newest_first() -> None:
+    """CHANGELOG.md 是本项目的版本说明台账 —— 最新版本必须在文件最上方。"""
+
+    ch = REPO_ROOT / "CHANGELOG.md"
+    assert ch.is_file(), "缺少 CHANGELOG.md（版本更新说明的存档处）"
+    body = ch.read_text(encoding="utf-8")
+    versions = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", body, re.MULTILINE)
+    assert versions, "CHANGELOG.md 里没有任何版本条目"
+    # 语义化：文本中出现顺序必须与版本号降序一致（最新在最上）
+    parsed = [tuple(int(x) for x in v.split(".")) for v in versions]
+    assert parsed == sorted(parsed, reverse=True), f"CHANGELOG 版本不是最新在最上：{versions}"
+    assert _read_version() in versions, "当前版本号在 CHANGELOG 里没有对应条目"

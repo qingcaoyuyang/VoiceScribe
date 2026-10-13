@@ -445,7 +445,8 @@ export async function initChrome(opts = {}) {
       const h = res.ok ? await res.json() : null;
       // /api/health 直接返回裸对象（非 ok 信封），这是刻意的：容器探针不依赖业务层
       if (h && h.status === "ok") {
-        paint("ok", `运行中 v${h.version}`);
+        // 版本号 + 提交短 sha：让页面上显示的这一版能和 GitHub 上的那一版对得上。
+        paint("ok", `运行中 v${h.version}${h.git_rev ? " · " + h.git_rev : ""}`);
         return h;
       }
       paint("bad", h ? "降级" : "服务异常");

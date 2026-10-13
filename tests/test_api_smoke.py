@@ -160,6 +160,10 @@ def test_health_all_green(client: TestClient) -> None:
     assert d["port"] == 8787, "H7/N6：只占 8787 一个端口"
     for k in ("version", "model_version", "python", "sherpa_onnx", "numpy", "sqlite", "platform"):
         assert d[k], f"健康检查缺 {k}"
+    # R-1：界面右上角靠这个字段显示「v0.3.0 · 397059b」，缺了它就只能退化成只显示版本号。
+    # 值本身允许为 None（源码被打包拷走 / 没装 git 时要能优雅退化），但字段必须在。
+    assert "git_rev" in d, "健康检查缺 git_rev（界面右上角无法对齐 GitHub 上的那一版）"
+    assert d["git_rev"] is None or isinstance(d["git_rev"], str)
     assert isinstance(d["credentials_configured"], bool)
     assert d["queue"]["queue_size"] == 0
     # H6：健康检查绝不回凭据明文
