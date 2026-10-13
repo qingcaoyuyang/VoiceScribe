@@ -4,6 +4,22 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.3.3] - 2026-10-13
+
+CI 修复：阈值正好压线的用例拆成独立边界用例，档位与实现算出的 float32 点积自洽（消除 macOS/Linux BLAS 差异导致的假红）
+
+### 本次改动
+
+```
+ 3 files changed, 32 insertions(+), 8 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.3.3`（与本次 Release 对应）
+
+
 ## [0.3.2] - 2026-10-13
 
 CI 修复：阈值边界用例改用真实点积判档（跨平台浮点一致）；干净克隆下缺少 data/e2e-sample 的用例改为 skip 而非 error

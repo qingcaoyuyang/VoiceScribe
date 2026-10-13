@@ -72,23 +72,47 @@ def test_tc047_auto_at_or_above_high() -> None:
 
 
 def test_tc047_candidate_between_low_and_high() -> None:
-    """threshold_low(0.62) <= best < high(0.80) → CANDIDATE，带 Top-K。"""
+    """threshold_low(0.62) < best < high(0.80) → CANDIDATE，带 Top-K。"""
 
     s = Settings()
     c0 = _unit(0)
     centers = np.stack([c0, _unit(1), _unit(2)])
     speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
-    # 0.7999 / 0.70 稳落 CANDIDATE；0.62 正好压在 low 上，按实际算出的 best 判档
-    for target in (0.7999, 0.70, 0.62):
+    # 取远离阈值的两个点，边界值另见 test_tc047_at_low_boundary
+    for target in (0.7999, 0.70):
         q = _query_with_cos_to(c0, target)
         res = match_one(q, centers, speakers, s)
-        actual = _best_by_match(centers, q)
-        expected = MatchState.CANDIDATE if actual >= s.threshold_low else MatchState.NEW
-        assert res.state == expected, f"target={target} best={actual!r}"
+        assert res.state == MatchState.CANDIDATE, f"target={target}"
         assert res.speaker_id == "sp0"
         # T-114：只展示 pct ≥ min_pct_show(0.30) 的候选 —— 低分不给误导性人名
         assert res.candidates, "Top-1 分数远高于库外基线，应可见"
         assert all(c.pct >= s.min_pct_show for c in res.candidates)
+
+
+def test_tc047_at_low_boundary() -> None:
+    """正好压在 low(0.62) 上：实现口径是 `best >= low → CANDIDATE`。
+
+    best 是 float32 点积，末位随 BLAS 归约顺序浮动（macOS/Accelerate vs
+    Linux/OpenBLAS），所以这里只钉死「档位与实现算出的 best 自洽」，
+    不把恰好跨线的构造值当成回归（CI 曾因此变红）。
+    """
+
+    s = Settings()
+    c0 = _unit(0)
+    centers = np.stack([c0, _unit(1), _unit(2)])
+    speakers = [_Speaker("sp0", "甲"), _Speaker("sp1", "乙"), _Speaker("sp2", "丙")]
+    q = _query_with_cos_to(c0, 0.62)
+    actual = _best_by_match(centers, q)
+    res = match_one(q, centers, speakers, s)
+    assert res.confidence == round(actual, 4)
+    if actual >= s.threshold_low:
+        assert res.state == MatchState.CANDIDATE
+        assert res.speaker_id == "sp0"
+        assert res.candidates
+    else:
+        # 差一两个 ULP 掉到线下：宁可显示「说话人N」也不自动关联人名
+        assert res.state == MatchState.NEW
+        assert res.speaker_id is None
 
 
 def test_tc047_new_below_low() -> None:
