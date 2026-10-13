@@ -3,6 +3,22 @@
 本项目每一次代码改动都会发一个版本：版本号写在 `src/__init__.py`（单一事实源），
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
+
+## [0.3.1] - 2026-10-13
+
+建立发版纪律：新增 ./release.sh 一条命令发版（门禁 → 版本号 → 更新说明 → tag → GitHub Release）；界面右上角版本号与 GitHub 上那一版一一对应，并带提交短 sha
+
+### 本次改动
+
+```
+ 4 files changed, 40 insertions(+), 7 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.3.1`（与本次 Release 对应）
+
 ## [0.3.0] - 2026-10-13
 
 **首次发布到 GitHub，并建立「每次改动都发版」的纪律。**

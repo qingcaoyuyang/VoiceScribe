@@ -93,6 +93,7 @@
 | 发一个中版本（0.3.x → 0.4.0） | `./release.sh minor "新增了 zzz"` |
 | 只改文档、不想升版本号 | `./release.sh "只改文档" --no-bump` |
 | 紧急发版（跳过全量测试） | `VS_SKIP_TESTS=1 ./release.sh "说明"` |
+| 预演一次（跑门禁 + 打印将写入的说明，不改任何文件） | `./release.sh "说明" --dry-run` |
 | 只看当前版本号 | `.venv/bin/python scripts/version.py get` |
 
 发版脚本做的事，与**界面右上角**的关系是这条链：`release.sh` 改写 `src/__init__.py` 的

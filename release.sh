@@ -9,6 +9,7 @@
 #   ./release.sh major "不兼容的改动"                 # 0.x → 1.0.0
 #   ./release.sh "只改了文档" --no-bump              # 不升版本号（确实没有代码行为变化时才用）
 #   VS_SKIP_TESTS=1 ./release.sh "…"                 # 跳过长测试（紧急发版用，门禁其余照跑）
+#   ./release.sh "…" --dry-run                       # 预演：跑门禁 + 打印将要写的内容，不改任何文件
 #
 # 与界面右上角的关系（这是本脚本存在的核心理由）：
 #   它改的是 src/__init__.py 的 __version__，而 /api/health 返回的 version 正是这个值，
@@ -23,10 +24,12 @@ BRANCH="master"
 BUMP="patch"
 NOTE=""
 DO_BUMP=1
+DRY=0
 for arg in "$@"; do
   case "$arg" in
     patch|minor|major) BUMP="$arg" ;;
     --no-bump) DO_BUMP=0 ;;
+    --dry-run) DRY=1 ;;
     --) ;;
     -*) echo "✗ 未知参数：${arg}（用法见脚本头部注释）" >&2; exit 2 ;;
     *) NOTE="$arg" ;;
@@ -107,22 +110,51 @@ fi
 TODAY="$(date +%Y-%m-%d)"
 STAMP="$(date +%Y-%m-%d\ %H:%M)"
 NOTES_FILE="$(mktemp -t voicescribe-release-notes)"
-{
+# 改动清单直接从工作树统计（不用暂存区）：预演时也不能留下任何暂存副作用。
+CHANGED_STAT="$(git diff --stat | tail -1)"
+UNTRACKED="$(git ls-files --others --exclude-standard | wc -l | tr -d " ")"
+{ 
   echo "## [$NEW] - $TODAY"
   echo ""
   echo "$NOTE"
   echo ""
+  if [[ -n "$CHANGED_STAT" || "$UNTRACKED" != "0" ]]; then
+    echo "### 本次改动"
+    echo ""
+    echo '```'
+    [[ -n "$CHANGED_STAT" ]] && echo "$CHANGED_STAT"
+    [[ "$UNTRACKED" != "0" ]] && echo "新增文件 $UNTRACKED 个"
+    echo '```'
+    echo ""
+  fi
   if [[ -n "$PREV_TAG" ]]; then
-    echo "### 提交"
-    echo ""
-    git log --no-merges --pretty="- %s (%h)" "$PREV_TAG..HEAD" || true
-    echo ""
+    COMMITS="$(git log --no-merges --pretty="- %s (%h)" "${PREV_TAG}..HEAD" || true)"
+    if [[ -n "$COMMITS" ]]; then
+      echo "### 提交"
+      echo ""
+      echo "$COMMITS"
+      echo ""
+    fi
   fi
   echo "### 校验"
   echo ""
   echo "- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿"
-  echo "- 界面版本：右上角显示 \`v$NEW\`（与本次 Release 对应）"
+  echo "- 界面版本：右上角显示 \`v${NEW}\`（与本次 Release 对应）"
 } > "$NOTES_FILE"
+
+if [[ "$DRY" == "1" ]]; then
+  echo ""
+  echo "… --dry-run：以上为预演，未提交、未打 tag、未推送。将要发布的说明如下："
+  echo "───────────────────────────────────────────────────────────"
+  cat "$NOTES_FILE"
+  echo "───────────────────────────────────────────────────────────"
+  if [[ "$DO_BUMP" == "1" ]]; then
+    $PY scripts/version.py set "$CUR" >/dev/null   # 预演不留副作用：版本号改回原值
+    echo "（版本号仍为 ${CUR}）"
+  fi
+  rm -f "$NOTES_FILE"
+  exit 0
+fi
 
 # CHANGELOG：最新在最上；文件不存在先写标题头。
 if [[ ! -f CHANGELOG.md ]]; then
