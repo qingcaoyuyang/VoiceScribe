@@ -105,8 +105,9 @@ uv run mypy src                     # 类型检查（strict）
 ./release.sh minor "新增了什么"    # 版本号 0.3.x → 0.4.0（默认是 +patch）
 ```
 
-它同时更新三处且保证一致：`src/__init__.py`（唯一事实源，界面右上角读它）、`pyproject.toml`、
-[CHANGELOG.md](CHANGELOG.md)。线上版本说明见 [Releases](https://github.com/qingcaoyuyang/VoiceScribe/releases)。
+它同时更新四处且保证一致：`src/__init__.py`（唯一事实源，界面右上角读它）、`pyproject.toml`、
+`uv.lock`、[CHANGELOG.md](CHANGELOG.md)。线上版本说明见
+[Releases](https://github.com/qingcaoyuyang/VoiceScribe/releases)。
 细节与排障见 [COMMANDS.md](COMMANDS.md) 的「发版到 GitHub」一节。
 
 ## Docker 运行（可选）

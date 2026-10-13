@@ -4,6 +4,22 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.3.5] - 2026-10-13
+
+文档口径与版本号门禁收尾：README/COMMANDS 说明改为四处同步（含 uv.lock）
+
+### 本次改动
+
+```
+ 5 files changed, 11 insertions(+), 9 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.3.5`（与本次 Release 对应）
+
+
 ## [0.3.4] - 2026-10-13
 
 版本号门禁补上 uv.lock（此前锁文件里还留着 0.1.0，与界面/Release 对不上）

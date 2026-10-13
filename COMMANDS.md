@@ -95,17 +95,18 @@
 | 紧急发版（跳过全量测试） | `VS_SKIP_TESTS=1 ./release.sh "说明"` |
 | 预演一次（跑门禁 + 打印将写入的说明，不改任何文件） | `./release.sh "说明" --dry-run` |
 | 只看当前版本号 | `.venv/bin/python scripts/version.py get` |
+| 校验版本号三处一致（含 uv.lock） | `.venv/bin/python scripts/version.py check` |
 
 发版脚本做的事，与**界面右上角**的关系是这条链：`release.sh` 改写 `src/__init__.py` 的
-`__version__` → `/api/health` 返回它 → 右上角渲染成「运行中 v0.3.1 · 397059b」。
-所以**看到的版本号和 GitHub 上那一版永远对得上**，不需要手工同步任何第二处。
+`__version__` → `/api/health` 返回它 → 右上角渲染成「运行中 vX.Y.Z · <短sha>」。
+所以**看到的版本号和 GitHub 上那一版永远对得上**，不需要手工同步任何一处。
 发布后用 `./stop.sh && ./preview.sh` 重启，右上角就是新版本号。
 
 版本更新说明进两个地方：仓库里的 **[CHANGELOG.md](CHANGELOG.md)**，以及 GitHub 的
 [Releases 页](https://github.com/qingcaoyuyang/VoiceScribe/releases)（每次发版自动建）。
 
-> 版本号只认 `src/__init__.py` 一处（`pyproject.toml` 由脚本一并同步）。手改版本号会被
-> `tests/test_versioning.py` 拦住 —— 「界面显示一版、代码是另一版」正是这道门禁要防的事。
+> 版本号只认 `src/__init__.py` 一处（`pyproject.toml` 与 `uv.lock` 由脚本一并同步）。手改版本号
+> 会被 `tests/test_versioning.py` 拦住 —— 「界面显示一版、代码是另一版」正是这道门禁要防的事。
 
 ## 命令行干活（不开网页）
 
