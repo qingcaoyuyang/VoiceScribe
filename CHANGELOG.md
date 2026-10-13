@@ -4,6 +4,22 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.3.4] - 2026-10-13
+
+版本号门禁补上 uv.lock（此前锁文件里还留着 0.1.0，与界面/Release 对不上）
+
+### 本次改动
+
+```
+ 5 files changed, 66 insertions(+), 5 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.3.4`（与本次 Release 对应）
+
+
 ## [0.3.3] - 2026-10-13
 
 CI 修复：阈值正好压线的用例拆成独立边界用例，档位与实现算出的 float32 点积自洽（消除 macOS/Linux BLAS 差异导致的假红）

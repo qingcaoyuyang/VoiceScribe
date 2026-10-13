@@ -35,11 +35,33 @@ def test_version_is_semver() -> None:
 
 
 def test_init_and_pyproject_agree() -> None:
-    """两处版本号必须一致（跑 scripts/version.py check 的同一件事）。"""
+    """三处版本号必须一致（跑 scripts/version.py check 的同一件事）。
+
+    src/__init__.py（事实源）、pyproject.toml（打包元数据）、uv.lock（uv 锁文件）——
+    漏掉 uv.lock 时用户会在克隆里看到一个陈旧的 0.1.0，这种痕不该留。
+    """
 
     r = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "version.py"), "check"],
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, f"版本号漂移：{r.stdout}{r.stderr}"
+
+
+def test_uv_lock_records_current_version() -> None:
+    """uv.lock 里 voicescribe 包的 version 必须等于当前版本号。
+
+    这条单独写，是因为它最容易在「改完没跑 uv sync」时悄悄过期（v0.3.3 前就写着 0.1.0）。
+    """
+
+    lock = REPO_ROOT / "uv.lock"
+    if not lock.exists():
+        return
+    body = lock.read_text(encoding="utf-8")
+    m = re.search(r'\[\[package\]\]\nname = "voicescribe"\nversion = "([^"]+)"', body)
+    assert m, "uv.lock 里找不到 voicescribe 包条目"
+    assert m.group(1) == _read_version(), (
+        f"uv.lock 里本项目版本={m.group(1)}，代码版本={_read_version()}；"
+        f"跑 python scripts/version.py set {_read_version()} 对齐"
+    )
 
 
 def test_health_version_matches_source() -> None:
