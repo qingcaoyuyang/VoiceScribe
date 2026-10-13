@@ -109,6 +109,17 @@ class UttRangeBody(BaseModel):
     speaker_id: str | None = None
 
 
+class MergeProjectsBody(BaseModel):
+    """POST /api/projects/merge：把多个工程按给定顺序拼成一个新工程（T-212）。
+
+    project_ids 的顺序就是合并顺序（音频首尾相接、逐字稿依序平移），
+    第一个工程的名字成为新工程的名字。上下限与 src/merge.py 校验一致，
+    这里先用 Pydantic 挡一道，让明显错误的请求不进业务层。
+    """
+
+    project_ids: list[str] = Field(min_length=2, max_length=20)
+
+
 class RestoreItem(BaseModel):
     """一条「回到旧值」的还原指令（T-103 撤销/重做的数据单元）。
 

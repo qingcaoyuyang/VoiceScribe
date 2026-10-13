@@ -27,6 +27,7 @@ ACTIONS: dict[str, str] = {
     "speaker_purge": "抹除人员",
     "profile_generate": "生成画像",
     "profile_correct": "纠正画像",
+    "project_merge": "合并工程",
     "export": "导出",
 }
 

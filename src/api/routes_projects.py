@@ -17,7 +17,8 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-from src.api.schemas import EmptyProjectBody, ok, vs
+from src import merge
+from src.api.schemas import EmptyProjectBody, MergeProjectsBody, ok, vs
 from src.constants import MAX_UPLOAD_BYTES
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
@@ -244,6 +245,29 @@ async def import_audio(
     tid = await st.orchestrator.enqueue(pid)
     log.info("空工程导入音频 project=%s ext=%s size=%d task=%s", pid, ext, written, tid)
     return ok({"project": _project_view(_proj(pid)), "task_id": tid})
+
+
+# ---------------- 工程合并（T-212）----------------
+
+@router.post("/api/projects/merge")
+async def merge_projects(request: Request, body: MergeProjectsBody) -> dict[str, Any]:
+    """按顺序合并多个工程为一个新工程（同步执行，成功即返回完整详情视图）。
+
+    合并是纯本地操作（ffmpeg 拼接 + DB 搬运），零云端调用、零费用（H9）。
+    失败即整体回滚，源工程不受影响 —— 详见 src/merge.py 模块注释。
+    """
+
+    st = vs(request)
+    out = await merge.merge_projects(st.settings, body.project_ids)
+    log.info(
+        "工程合并 new=%s sources=%s 句数=%d",
+        out["project_id"], ",".join(body.project_ids), out["utterance_count"],
+    )
+    return ok({
+        "project": _project_view(_proj(out["project_id"]), with_stats=True),
+        "merged_count": len(out["merged_from"]),
+        "utterance_count": out["utterance_count"],
+    })
 
 
 # ---------------- 列表 / 详情 / 删除 ----------------

@@ -16,9 +16,9 @@ import { el, fmtClock } from "./api.js";
 const OVERSCAN = 300;        // 视口上下各多渲染的像素
 const ROW_BASE_H = 44;       // 单行基础高度（head + padding）
 const LINE_H = 21;           // 每行文本高度
-const FLAGS_H = 22;          // 有标记时的高度
 const MAX_KARAOKE_WORDS = 200;
 const USER_SCROLL_LOCK_MS = 3000;   // 用户手动滚动后的跟随静默期
+const DBLCLICK_MS = 230;     // 单击/双击判别窗口（T-211）：等这么久没第二击才算「单击」
 
 /** 估算一行文本占几个显示行：CJK 记 1 个字宽，ASCII 记 0.55。 */
 function textUnits(s) {
@@ -100,8 +100,8 @@ export function createTranscript(o) {
     const cached = heights.get(u.id);
     if (cached) return cached;
     const lines = Math.max(1, Math.ceil(textUnits(u.text) / charsPerLine));
-    const flags = u.hasFlags ? FLAGS_H : 0;
-    return ROW_BASE_H + lines * LINE_H + flags;
+    // T-210：标记（不可建库/已改判…）已并入 head 行，不再单独占一行高度
+    return ROW_BASE_H + lines * LINE_H;
   }
 
   function relayout() {
@@ -153,6 +153,15 @@ export function createTranscript(o) {
 
   function buildRow(u) {
     const head = el("div", { class: "utt-head" });
+    // T-211 单击/双击判别：双击的第一击会先冒出一个 click。
+    // 不判别的话「双击改文字」会顺带把这句从头播一遍（用户原话：双击就是双击）。
+    // 代价是单击播放延迟 DBLCLICK_MS 才响应 —— 换取「双击绝不触播放」。
+    let clickTimer = 0;
+    const scheduleClick = (fn) => {
+      if (clickTimer) clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => { clickTimer = 0; fn(); }, DBLCLICK_MS);
+    };
+    const cancelClick = () => { if (clickTimer) { clearTimeout(clickTimer); clickTimer = 0; } };
     // 多选（T-104）：勾选不能触发「点了就播」，所以自己管状态 + 阻止冒泡。
     const pick = el("input", { type: "checkbox", class: "utt-pick",
       title: "选中这一句（按住 Shift 可连选一段）" });
@@ -186,6 +195,10 @@ export function createTranscript(o) {
     if (u.stateTag) head.appendChild(el("span", { class: "tag " + u.match_state, text: u.stateTag }));
     if (u.pctText) head.appendChild(el("span", { class: "utt-pct", text: u.pctText }));
     if (u.durationText) head.appendChild(el("span", { class: "utt-pct", text: u.durationText }));
+    // T-210：标记（不可建库/已改判/疑似错分…）排在姓名同一行，不再单独占一行省空间
+    if (u.flags && u.flags.length) {
+      for (const flag of u.flags) head.appendChild(el("span", { class: "tag " + (flag.cls || ""), text: flag.text }));
+    }
     if (o.onRowEdit) {
       // ✎ 校准入口（优化点1）：STT 会认错字，短句（"是""好的"）也容易被判成别人，
       // 这里只改这一句的文字 / 说话人，不影响同组其他句子。
@@ -238,16 +251,17 @@ export function createTranscript(o) {
     });
     node.appendChild(head);
     node.appendChild(textNode);
-    if (u.flags && u.flags.length) {
-      const f = el("div", { class: "utt-flags" });
-      for (const flag of u.flags) f.appendChild(el("span", { class: "tag " + (flag.cls || ""), text: flag.text }));
-      node.appendChild(f);
-    }
     node.addEventListener("click", (ev) => {
-      if (o.onRowClick) o.onRowClick(u, ev);
+      // T-211：先挂起 DBLCLICK_MS —— 双击的第二击到来时会 cancelClick，播放不会被触发；
+      // T-209：这里不再调 scrollToUtt（行点击只管播放，列表停在用户当前的滚动位置）
+      if (o.onRowClick) scheduleClick(() => o.onRowClick(u, ev));
     });
     // T-105：双击直接进行内编辑（改文字是最高频动作，不该再弹窗里点一次）
-    node.addEventListener("dblclick", () => openEditor(u));
+    node.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      cancelClick();      // T-211：吞掉第一击挂起的「整句从头播」
+      openEditor(u);
+    });
     return { node, wordNodes, pick, textNode };
   }
 
@@ -428,7 +442,7 @@ export function createTranscript(o) {
 
   /**
    * 设置全量行。每行需含：id,start_ms,end_ms,text,words,speaker_raw,
-   * color,name,match_state,stateTag,pctText,flags,hasFlags,durationText
+   * color,name,match_state,stateTag,pctText,flags,durationText
    */
   function setRows(next) {
     rows = next || [];
@@ -465,11 +479,6 @@ export function createTranscript(o) {
 
   function setFilter(fn) { filterFn = fn || null; applyFilter(); }
   function setQuery(s) { query = s || ""; applyFilter(); }
-
-  function markFlags() {
-    // hasFlags 影响估算高度，筛选/标注变化后需要重算
-    for (const u of rows) u.hasFlags = !!(u.flags && u.flags.length);
-  }
 
   /** 播放时刻回调（秒）：高亮 + 跟随 + 卡拉OK。由 player.onTime 驱动。 */
   function onTime(sec) {
@@ -547,8 +556,6 @@ export function createTranscript(o) {
     relayout();
     render();
   }
-
-  markFlags();
 
   return {
     setRows,

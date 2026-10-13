@@ -85,6 +85,8 @@ export const VS = {
   patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
   importProject: (form) => api.postForm("/api/projects/import", form),
+  /** 工程合并（T-212）：project_ids 的顺序即合并顺序，第一个工程名成为新工程名。 */
+  mergeProjects: (projectIds) => api.post("/api/projects/merge", { project_ids: projectIds }),
   exportProject: (pid) => downloadFile(`/api/projects/${pid}/export`, "project.vsproj", "POST"),
   /** 导出全篇逐字稿（优化点2）：fmt = "txt" | "pdf"，文件名由后端按工程名下发。 */
   exportTranscript: (pid, fmt) =>

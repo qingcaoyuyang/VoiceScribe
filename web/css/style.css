@@ -245,7 +245,7 @@ button.chip { font-family: inherit; }
 }
 .utt:hover { background: rgba(255, 255, 255, 0.03); }
 .utt.active { background: rgba(59, 130, 246, 0.14); }
-.utt-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.utt-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; flex-wrap: wrap; }
 .utt-time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; min-width: 46px; }
 /* T-201 行编码徽标：等宽数字 + 淡底，弱于正文但与时间戳同排可扫读 */
 .utt-no { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 11.5px;
@@ -256,7 +256,6 @@ button.chip { font-family: inherit; }
 .utt-text { color: #d6dbe4; word-break: break-word; }
 .utt-text .w { transition: color 0.08s, background 0.08s; border-radius: 3px; }
 .utt-text .w.lit { color: #fff; background: rgba(59, 130, 246, 0.42); }
-.utt-flags { display: flex; gap: 5px; margin-top: 4px; flex-wrap: wrap; }
 .utt.hidden-by-filter { display: none; }
 /* ✎ 单句校准入口（优化点1）：悬停整行时才浮现，避免 1760 行满屏铅笔 */
 .utt-edit {
@@ -401,3 +400,25 @@ button.chip { font-family: inherit; }
 .kv > dt { color: var(--muted); }
 .kv > dd { margin: 0; word-break: break-all; }
 .hidden { display: none !important; }
+
+/* ---------- 合并工程弹窗（T-212）：左选右排双栏 ---------- */
+.merge-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.merge-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.merge-pool, .merge-order {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 46vh; overflow-y: auto; padding: 2px;
+}
+.merge-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  border: 1px solid var(--line, #e3e3e8); border-radius: 8px;
+  background: var(--panel, #fff); cursor: pointer; min-width: 0;
+}
+.merge-row .name {
+  flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: 13px;
+}
+.merge-row .small { flex: 0 0 auto; }
+.merge-row.on { border-color: var(--accent, #4a6cf7); background: rgba(74, 108, 247, 0.06); }
+.merge-order .merge-row { cursor: default; }
+.merge-order .btn.xs { flex: 0 0 auto; padding: 2px 7px; }
+.merge-order .btn.xs:disabled { opacity: 0.35; cursor: not-allowed; }

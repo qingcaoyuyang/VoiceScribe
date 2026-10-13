@@ -142,6 +142,116 @@ function confirmDelete(p) {
   });
 }
 
+// ---------------- 合并工程（T-212）----------------
+
+/** 弹窗选 N 个工程并排序 → 后端拼音频/平移逐字稿/保留认名 → 直接进新工程页。 */
+async function openMergeDialog() {
+  let items;
+  try {
+    // 不用 S.items —— 它受当前状态筛选影响，合并要能看到全库
+    const data = await VS.listProjects({ limit: 200 });
+    items = (data.items || []).filter(
+      (p) => p.source_kind !== "empty" && p.duration_ms && p.status !== "processing" && p.status !== "created",
+    );
+  } catch (err) { toastError(err); return; }
+  if (items.length < 2) {
+    toast("可合并的工程不足 2 个（空工程与处理中的工程不参与合并）", "info", 5000);
+    return;
+  }
+
+  const picked = [];   // 选中工程 id，数组顺序 = 合并顺序
+  const poolHost = el("div", { class: "merge-pool" });
+  const orderHost = el("div", { class: "merge-order" });
+  const btnGo = el("button", { class: "btn primary", text: "开始合并" });
+  btnGo.disabled = true;
+
+  function renderPool() {
+    poolHost.replaceChildren(...items.map((p) => {
+      const on = picked.includes(p.id);
+      const row = el("div", { class: "merge-row" + (on ? " on" : ""), title: p.name }, [
+        el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
+        el("span", { class: "name", text: p.name }),
+        el("span", { class: "small muted", text: fmtDur(p.duration_ms) }),
+        el("span", { class: "small muted", text: fmtDate(p.created_at) }),
+      ]);
+      row.addEventListener("click", () => {
+        if (on) picked.splice(picked.indexOf(p.id), 1);
+        else if (picked.length >= 20) toast("一次最多合并 20 个工程", "info");
+        else picked.push(p.id);
+        renderPool();
+        renderOrder();
+      });
+      return row;
+    }));
+  }
+
+  function renderOrder() {
+    btnGo.disabled = picked.length < 2;
+    if (!picked.length) {
+      orderHost.replaceChildren(el("div", {
+        class: "small muted",
+        text: "点左侧工程加入（至少 2 个）。清单顺序即合并顺序：音频首尾相接，逐字稿依序平移，已确认的认名一并带走。",
+      }));
+      return;
+    }
+    const rows = picked.map((pid, i) => {
+      const p = items.find((x) => x.id === pid);
+      return el("div", { class: "merge-row on" }, [
+        el("span", { class: "small", text: "#" + (i + 1) }),
+        el("span", { class: "name", title: p ? p.name : pid, text: p ? p.name : pid }),
+        el("button", {
+          class: "btn xs ghost", text: "↑", title: "上移", disabled: i === 0,
+          onclick: (e) => { e.stopPropagation(); swap(i, i - 1); },
+        }),
+        el("button", {
+          class: "btn xs ghost", text: "↓", title: "下移", disabled: i === picked.length - 1,
+          onclick: (e) => { e.stopPropagation(); swap(i, i + 1); },
+        }),
+        el("button", {
+          class: "btn xs ghost", text: "✕", title: "移出",
+          onclick: (e) => { e.stopPropagation(); picked.splice(i, 1); renderPool(); renderOrder(); },
+        }),
+      ]);
+    });
+    const first = items.find((x) => x.id === picked[0]);
+    if (first) rows.push(el("div", { class: "small muted", text: "新工程名称：" + first.name + "（取第一个工程的名字）" }));
+    orderHost.replaceChildren(...rows);
+  }
+
+  function swap(i, j) {
+    if (j < 0 || j >= picked.length) return;
+    const t = picked[i];
+    picked[i] = picked[j];
+    picked[j] = t;
+    renderOrder();
+  }
+
+  const body = el("div", { class: "merge-body" }, [
+    el("div", { class: "merge-col" }, [el("div", { class: "small muted", text: "可选工程" }), poolHost]),
+    el("div", { class: "merge-col" }, [el("div", { class: "small muted", text: "合并顺序" }), orderHost]),
+  ]);
+  const d = dialog("合并工程", body, {
+    wide: true,
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnGo],
+  });
+  btnGo.addEventListener("click", async () => {
+    btnGo.disabled = true;
+    btnGo.textContent = "合并中…（拼接音频需要一点时间）";
+    try {
+      const res = await VS.mergeProjects(picked);
+      d.close();
+      toast("已合并 " + res.merged_count + " 个工程 · 共 " + res.utterance_count + " 句", "ok");
+      location.href = "/project.html?id=" + encodeURIComponent(res.project.id);
+    } catch (err) {
+      toastError(err);
+      btnGo.disabled = false;
+      btnGo.textContent = "开始合并";
+    }
+  });
+  renderPool();
+  renderOrder();
+}
+
 // ---------------- 上传 / 导入 ----------------
 
 function buildForm(file) {
@@ -200,6 +310,7 @@ function wireUpload() {
 
   byId("btn-upload").addEventListener("click", () => fileInput.click());
   byId("btn-import").addEventListener("click", () => importInput.click());
+  byId("btn-merge").addEventListener("click", () => { openMergeDialog(); });
   // S8b：实时录制（1.0 元/小时，实时只出字不出人名）。带 ?id= 进去表示存进那个空工程。
   byId("btn-record").addEventListener("click", () => { location.href = "/record.html"; });
   // S8a：建空工程（不入队、¥0）→ 直接进详情页，由用户导入音频或录制

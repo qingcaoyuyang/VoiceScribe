@@ -191,3 +191,51 @@ def test_static_mount_serves_pages(tmp_path: Path) -> None:
         assert r.status_code == 200 and "VoiceScribe" in r.text
         # API 路由优先于静态挂载，不被吞掉
         assert c.get("/api/health").status_code == 200
+
+
+def test_row_click_no_scroll() -> None:
+    """T-209：单击一句只播放，不把行拽到屏幕固定位置（用户原话「单击的时候很怪异」）。
+
+    回归风险：以后有人觉得「点了就该看到它」又把 scrollToUtt 加回 onRowClick ——
+    钉死：onRowClick 到下一个函数之间不许出现 scrollToUtt，且必须留 T-209 注释。
+    """
+
+    text = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    start = text.index("function onRowClick")
+    end = text.index("async function reload", start)
+    fn = text[start:end]
+    assert "scrollToUtt" not in fn, "onRowClick 不得再滚动列表（T-209）"
+    assert "T-209" in fn, "保留 T-209 注释，防止后人『顺手修复』"
+
+
+def test_flags_inline_in_head() -> None:
+    """T-210：「不可建库」等标记并入姓名行（省一行高度），不再单独占一行。"""
+
+    text = (WEB / "js" / "transcript.js").read_text(encoding="utf-8")
+    assert "utt-flags" not in text, "独立的标记行已删除（T-210）"
+    assert "for (const flag of u.flags) head.appendChild" in text, "标记应追加进 .utt-head"
+
+
+def test_dblclick_never_plays() -> None:
+    """T-211：双击进编辑，不得先触发「整句从头播」。
+
+    浏览器的 dblclick 前必先冒一个 click —— 用 DBLCLICK_MS 挂起窗口 + cancelClick
+    吞掉第一击。回归风险：有人嫌单击延迟把判别删了。三个针脚都钉住。
+    """
+
+    text = (WEB / "js" / "transcript.js").read_text(encoding="utf-8")
+    assert "DBLCLICK_MS" in text and "scheduleClick" in text and "cancelClick" in text
+    dbl = text.split('node.addEventListener("dblclick"', 1)[1].split("});", 1)[0]
+    assert "cancelClick()" in dbl, "dblclick 处理里必须吞掉挂起的单击"
+
+
+def test_merge_ui_wiring() -> None:
+    """T-212：合并工程按钮、弹窗、API 封装三处齐全（缺一处功能就断链）。"""
+
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    assert 'id="btn-merge"' in html
+    list_js = (WEB / "js" / "list.js").read_text(encoding="utf-8")
+    assert "openMergeDialog" in list_js and "VS.mergeProjects(picked)" in list_js
+    assert 'byId("btn-merge")' in list_js
+    api_js = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert 'api.post("/api/projects/merge"' in api_js

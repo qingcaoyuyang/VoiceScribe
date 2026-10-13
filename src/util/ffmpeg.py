@@ -196,6 +196,45 @@ async def to_playback(
     return await probe(dst)
 
 
+async def concat_to_wav(srcs: list[Path], dst: Path) -> AudioInfo:
+    """把多个音频按给定顺序拼成一个 16k/mono wav（T-212 工程合并用）。
+
+    合并后必须是**一条整体音频**（用户原话「合并后变成一个工程，一条整体的语音」），
+    所以统一解码再拼接，而不是各留各的容器：源可能是 mp3/m4a/wav 混合，
+    concat demuxer 要求编码一致，因此这里一律先转 16k/mono pcm 再拼，最稳妥。
+    产出的时间轴 = 各源时长按顺序首尾相接，逐字稿的偏移量按同一口径累加（见 src/merge.py）。
+    """
+
+    if not srcs:
+        raise AudioUnsupported("没有可拼接的音频")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for s in srcs:
+        cmd += ["-i", str(s)]
+    if len(srcs) == 1:
+        cmd += ["-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(dst)]
+    else:
+        # filter_complex concat：先把每路归一到 16k/mono，再首尾相接成一轨
+        parts = "".join(f"[{i}:a]aresample={SAMPLE_RATE},aformat=channel_layouts=mono[a{i}];"
+                        for i in range(len(srcs)))
+        joins = "".join(f"[a{i}]" for i in range(len(srcs)))
+        cmd += [
+            "-filter_complex", f"{parts}{joins}concat=n={len(srcs)}:v=0:a=1[out]",
+            "-map", "[out]", "-c:a", "pcm_s16le", str(dst),
+        ]
+    # ffmpeg 本地一次性短命令（T-212 合并拼接）：不驻留、不占端口 —— single_port 白名单口径
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    _out, err = await proc.communicate()
+    if proc.returncode != 0 or not dst.exists() or dst.stat().st_size < 1024:
+        if dst.exists():
+            dst.unlink(missing_ok=True)
+        msg = err.decode("utf-8", "replace").strip()[:200] or "无输出"
+        raise AudioUnsupported(f"音频合并失败（ffmpeg rc={proc.returncode}）：{msg}")
+    return await probe(dst)
+
+
 async def slice_to_stream(src: Path, start_ms: int, end_ms: int, chunk: int = 64 * 1024):  # type: ignore[no-untyped-def]
     """流式返回切片 wav 字节（AsyncIterator，§3.1）。"""
 

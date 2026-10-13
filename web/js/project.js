@@ -78,7 +78,6 @@ function decorate(u, speakerIndex) {
     color,
     name: name || "说话人 " + raw,
     flags,
-    hasFlags: flags.length > 0,
     stateTag: u.match_state && u.match_state !== "auto" ? (STATE_LABEL[u.match_state] || u.match_state) : "",
     // 待确认 → 显示 Top-1 候选与百分比；已认名 → 显示认名时的置信度
     pctText: u.match_state === "candidate" && top
@@ -1128,9 +1127,9 @@ function renderRegions() {
 
 function onRowClick(u, ev) {
   if (!S.player) return;
-  // 点到标记按钮区域不触发跳转（预留：将来行内加按钮）
   S.player.seekMs(u.start_ms, { play: true });
-  if (S.list) S.list.scrollToUtt(u.id);
+  // T-209：点一句只播放，不再把这一行拽到屏幕中间 —— 用户原话「选中句子没必要定位到
+  // 底部，就在当前的位置就好了」。行高亮由 onTime 跟随逻辑负责，位置保持不动。
   if (ev && ev.altKey) {
     openUttDialog(uttDialogOpts(u, "改判这一句"));
   }
