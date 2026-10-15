@@ -82,6 +82,11 @@ def _profile_json(quote: str, *, cite: int = 1) -> dict[str, Any]:
         "mbti": {"EI": {"E": 60, "I": 40}, "SN": {"S": 45, "N": 55},
                  "TF": {"T": 65, "F": 35}, "JP": {"J": 52, "P": 48},
                  "type": "ISFP", "confidence": "high", "basis": "按发言文本推断"},
+        "jung_functions": {
+            key: {"score": score, "confidence": "medium"}
+            for key, score in {"Te": 100, "Ni": 100, "Se": 100, "Fi": 0,
+                               "Ti": 0, "Ne": 0, "Fe": 0, "Si": 0}.items()
+        },
         "style": {"summary": "表达务实，先给结论再补细节。", "sentence": "短句多",
                   "humor": "偶尔自嘲", "directness": "直接", "tone": "平稳"},
         "values": [{"text": "反复强调产能与交付", "cites": [cite]}],
@@ -332,6 +337,22 @@ def test_profile_state_insufficient_is_honest_and_free(s7_env: dict[str, Any]) -
     assert st["state"] == "missing" and st["enough"] is False
     assert st["sentences"] == 7 and st["seconds"] < 180
     assert "不足" in st["reason"] and "180" in st["reason"]
+
+
+def test_profile_state_marks_legacy_profile_for_jung_upgrade(s7_env: dict[str, Any]) -> None:
+    """旧版画像不能继续冒充最新：必须纳入一次荣格八功能补跑。"""
+
+    sid = _attribution(s7_env, name="旧版画像", raw=RAW_MAIN)
+    pid = s7_env["pid"]
+    repo_profiles.upsert_profile(
+        sid, status="ok", generation=2,
+        content_json={"mbti": {"type": "ISFP"}},
+        evidence_json={"projects": [{"project_id": pid, "sentences": 146}]},
+    )
+    state = profile_sync.profile_state(sid)
+    assert state["state"] == "stale"
+    assert state["schema_upgrade"] is True
+    assert "荣格八功能" in state["reason"]
 
 
 def test_profile_state_pending_wins_over_generation_zero(s7_env: dict[str, Any]) -> None:

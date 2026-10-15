@@ -101,6 +101,19 @@ def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, A
 
     evidence = row.evidence()
     content = row.content()
+    jung = content.get("jung")
+    function_rows = jung.get("functions") if isinstance(jung, dict) else None
+    if content and not (
+        isinstance(function_rows, list)
+        and len(function_rows) == 8
+        and {str(item.get("key")) for item in function_rows if isinstance(item, dict)}
+        == {"Se", "Si", "Ne", "Ni", "Te", "Ti", "Fe", "Fi"}
+    ):
+        base["state"] = "stale"
+        base["stale"] = True
+        base["schema_upgrade"] = True
+        base["reason"] = "旧版画像，需按荣格八功能重算一次"
+        return base
     recorded_pids = {
         str(p.get("project_id"))
         for p in (evidence.get("projects") or []) if isinstance(p, dict)

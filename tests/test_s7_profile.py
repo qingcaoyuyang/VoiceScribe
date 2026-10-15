@@ -96,6 +96,11 @@ def _profile_json(quote: str, *, cite: int = 1, model_type: str = "ISFP") -> dic
         "mbti": {"EI": {"E": 60, "I": 40}, "SN": {"S": 45, "N": 55},
                  "TF": {"T": 65, "F": 35}, "JP": {"J": 52, "P": 48},
                  "type": model_type, "confidence": "high", "basis": "按发言文本推断"},
+        "jung_functions": {
+            key: {"score": score, "confidence": "medium"}
+            for key, score in {"Te": 100, "Ni": 100, "Se": 100, "Fi": 0,
+                               "Ti": 0, "Ne": 0, "Fe": 0, "Si": 0}.items()
+        },
         "style": {"summary": "表达务实，先给结论再补细节。", "sentence": "短句多",
                   "humor": "偶尔自嘲", "directness": "直接", "tone": "平稳"},
         "values": [{"text": "反复强调产能与交付", "cites": [cite]}],
