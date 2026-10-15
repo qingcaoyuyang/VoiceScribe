@@ -24,6 +24,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.superpowers/
 
 # ===== 样本与大体积音频/视频（不入库）=====
 samples/*.mp3
