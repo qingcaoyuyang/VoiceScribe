@@ -24,7 +24,7 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, ProfileFailed
 from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
-from src.profile import axes, prompts, stats
+from src.profile import axes, mbti, prompts, stats
 from src.storage import (
     repo_audit,
     repo_llm,
@@ -140,10 +140,24 @@ def _history_entry(
     直接点得进审计日志，不用去翻整份作业的调用记录。
     """
 
+    mbti_content = content.get("mbti")
+    jung = content.get("jung")
+    jung_rows = jung.get("functions") if isinstance(jung, dict) else []
+    rows = jung_rows if isinstance(jung_rows, list) else []
     return {
         "gen": gen,
         "ts": now_sec(),
         "axes": axes.axis_scores(content.get("axes")),
+        "mbti": {
+            "type": str(mbti_content.get("type") or "????"),
+            **{axis: mbti_content.get(axis) for axis in ("EI", "SN", "TF", "JP")
+               if isinstance(mbti_content, dict) and isinstance(mbti_content.get(axis), dict)},
+        } if isinstance(mbti_content, dict) else {},
+        "jung": {
+            str(row.get("key")): row.get("score")
+            for row in rows
+            if isinstance(row, dict) and row.get("key") in mbti.FUNCTION_KEYS
+        },
         "stats": {
             "utterances": int(stats_view.get("utterances") or 0),
             "seconds": int(stats_view.get("seconds") or 0),
@@ -313,6 +327,19 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         "top_words": local["top_words"], "relations": local["relations"],
     }
     full.update(content)
+    jung = full.get("jung")
+    if isinstance(jung, dict) and isinstance(jung.get("functions"), list):
+        function_rows = [row for row in jung["functions"] if isinstance(row, dict)]
+        full["mbti"] = mbti.derive_mbti(function_rows)
+        derived_type = str(full["mbti"].get("type") or "????")
+        if derived_type in mbti.TYPE_STACKS:
+            by_key = {str(row.get("key")): row for row in function_rows}
+            jung["stack"] = [
+                {"key": key, "role": role, "score": by_key.get(key, {}).get("score")}
+                for role, key in zip(("主导", "辅助", "第三", "劣势"),
+                                     mbti.TYPE_STACKS[derived_type], strict=True)
+            ]
+        jung["model_used"] = any(row.get("score") is not None for row in function_rows)
     # 八维分数在这里融合：模型的判断与本地基线等权，两个数都留在 items 里给用户看。
     model_axes = full.pop("axes_model", None)
     scores = model_axes.get("scores") if isinstance(model_axes, dict) else None

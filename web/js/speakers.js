@@ -690,6 +690,75 @@ function openProfileDialog(s) {
     return box;
   };
 
+  /** 荣格八功能：先把功能栈放在前面，再展开看八个功能的证据。 */
+  const jungFunctionsBlock = (jung) => {
+    const rows = Array.isArray(jung && jung.functions) ? jung.functions : [];
+    if (!rows.length) return null;
+    const box = el("div", { class: "profile-function-panel" });
+    const stack = Array.isArray(jung.stack) ? jung.stack : [];
+    if (stack.length) {
+      box.appendChild(el("div", { class: "profile-stack" }, stack.map((item) => el("div", {
+        class: "profile-stack-item",
+      }, [
+        el("span", { class: "profile-stack-role", text: String(item.role || "") }),
+        el("strong", { text: String(item.key || "") }),
+        el("span", { class: "xs muted", text: item.score == null ? "—" : String(item.score) }),
+      ]))));
+    }
+    const details = el("div", { class: "profile-function-grid" });
+    for (const row of rows) {
+      if (!row || !row.key) continue;
+      const evidence = (items) => (Array.isArray(items) ? items : []).slice(0, 3).map((item) =>
+        el("li", { class: "xs muted", text: String(item.text || "") }));
+      const support = evidence(row.support);
+      const counter = evidence(row.counter);
+      details.appendChild(el("details", { class: "profile-function-card" }, [
+        el("summary", {}, [
+          el("strong", { text: String(row.key) + " · " + String(row.label || "") }),
+          el("span", { class: "tag", text: row.score == null ? "—" : String(row.score) + " / 100" }),
+          el("span", { class: "xs muted", text: CONF_LABEL[row.confidence] || "低置信" }),
+        ]),
+        el("p", { class: "xs muted", text: String(row.desc || "") }),
+        row.note ? el("p", { class: "small", text: String(row.note) }) : null,
+        support.length ? el("div", {}, [el("div", { class: "xs muted", text: "支持证据" }), el("ul", {}, support)]) : null,
+        counter.length ? el("div", {}, [el("div", { class: "xs muted", text: "反向证据" }), el("ul", {}, counter)]) : null,
+      ].filter(Boolean)));
+    }
+    box.appendChild(details);
+    return box;
+  };
+
+  /** 基于画像证据给出可执行的沟通建议，而不是只展示一个类型标签。 */
+  const communicationBlock = (communication) => {
+    if (!communication || typeof communication !== "object") return null;
+    const box = el("div", { class: "profile-communication" });
+    if (communication.summary) {
+      box.appendChild(el("div", { class: "card tight profile-communication-lead", text: String(communication.summary) }));
+    }
+    for (const [key, title] of [["effective", "更有效的做法"], ["avoid", "建议避免"]]) {
+      const items = Array.isArray(communication[key]) ? communication[key] : [];
+      if (!items.length) continue;
+      box.appendChild(el("h4", { class: "profile-subtitle", text: title }));
+      box.appendChild(el("div", { class: "profile-advice-grid" }, items.map((item) => el("div", {
+        class: "card tight profile-advice-card",
+      }, [
+        el("div", { class: "small", text: String(item.text || "") }),
+        item.why ? el("div", { class: "xs muted", text: "为什么：" + String(item.why) }) : null,
+        item.functions && item.functions.length
+          ? el("div", { class: "xs muted", text: "依据功能：" + item.functions.join("、") }) : null,
+        Array.isArray(item.cites) && item.cites.length
+          ? el("div", { class: "xs muted", text: "引用：第 " + item.cites.join("、") + " 句" }) : null,
+      ].filter(Boolean))));
+    }
+    if (communication.meeting_template) {
+      box.appendChild(el("div", { class: "card tight profile-template" }, [
+        el("div", { class: "xs muted", text: "会议沟通模板" }),
+        el("div", { class: "small", text: String(communication.meeting_template) }),
+      ]));
+    }
+    return box;
+  };
+
   /** 金句沉淀：原文逐字摘录 + 可点回听的出处（refs 不随重新编号失效）。 */
   const quotesBlock = (quotes, names) => {
     const box = el("div", {});
@@ -811,30 +880,43 @@ function openProfileDialog(s) {
     }
 
     const stats = c.stats || {};
+    const panes = new Map([
+      ["overview", { label: "总览", nodes: [] }],
+      ["functions", { label: "荣格与 MBTI", nodes: [] }],
+      ["communication", { label: "沟通方式", nodes: [] }],
+      ["evidence", { label: "证据沉淀", nodes: [] }],
+      ["history", { label: "版本与审计", nodes: [] }],
+    ]);
+    const add = (key, ...nodes) => panes.get(key).nodes.push(...nodes.filter(Boolean));
     // S7-new2：画像的「正面」放在最上面 —— 一句话画像 + 八维雷达图，先看形状再看细节。
     if (c.portrait) {
-      blocks.push(head("一句话画像"));
-      blocks.push(portraitBlock(c.portrait));
+      add("overview", head("一句话画像"));
+      add("overview", portraitBlock(c.portrait));
     }
     if (c.axes && (c.axes.items || []).length) {
-      blocks.push(head("表达维度（八维 · 分数高只表示这种表达用得多，不代表能力高低）"));
-      blocks.push(axesBlock(c.axes, v.history));
+      add("functions", head("表达维度（八维 · 分数高只表示这种表达用得多，不代表能力高低）"));
+      add("functions", axesBlock(c.axes, v.history));
     }
     if (Object.keys(stats).length) {
-      blocks.push(head("本地统计（免费 · 可核对）"));
-      blocks.push(statsBlock(stats));
+      add("overview", head("本地统计（免费 · 可核对）"));
+      add("overview", statsBlock(stats));
     }
     if (c.insufficient) {
-      blocks.push(el("div", { class: "card tight",
+      add("overview", el("div", { class: "card tight",
         style: { marginTop: "8px", borderLeft: "3px solid var(--warn, #f59e0b)" } }, [
         el("div", { class: "small", text: "语料不足，暂不做人格分析" }),
         hint(String(c.insufficient_reason || "多确认几场他的发言再来。")),
       ]));
     }
 
+    const jungBox = jungFunctionsBlock(c.jung);
+    if (jungBox) {
+      add("functions", head("功能栈优先：主导 → 辅助 → 第三 → 劣势"));
+      add("functions", jungBox);
+    }
     if (c.mbti) {
-      blocks.push(head("性格倾向（依据发言文本推断，非临床诊断）"));
-      blocks.push(mbtiBlock(c.mbti, c.style, s.id));
+      add("functions", head("MBTI 与四轴百分比（依据发言文本推断，非临床诊断）"));
+      add("functions", mbtiBlock(c.mbti, c.style, s.id));
     }
     if (c.style && Object.keys(c.style).length) {
       const labels = { summary: "概述", sentence: "句式", humor: "幽默",
@@ -847,50 +929,75 @@ function openProfileDialog(s) {
         if (c.style[k]) box.appendChild(el("div", { class: "small", style: { marginTop: "3px" },
           text: lab + "：" + String(c.style[k]) }));
       }
-      blocks.push(head("沟通风格"));
-      blocks.push(box);
+      add("communication", head("文本沟通风格"));
+      add("communication", box);
     }
+    const communication = communicationBlock(c.communication);
+    if (communication) add("communication", communication);
     if (Array.isArray(c.values) && c.values.length) {
-      blocks.push(head("价值主张"));
-      blocks.push(valuesBlock(c.values, v.generation || 0));
+      add("evidence", head("价值主张"));
+      add("evidence", valuesBlock(c.values, v.generation || 0));
     }
     if (Array.isArray(c.quotes) && c.quotes.length) {
-      blocks.push(head("金句沉淀（" + c.quotes.length + " 句 · 每次重新生成会累积）"));
-      blocks.push(quotesBlock(c.quotes, names));
+      add("evidence", head("金句沉淀（" + c.quotes.length + " 句 · 每次重新生成会累积）"));
+      add("evidence", quotesBlock(c.quotes, names));
     }
     if (Array.isArray(c.consistency) && c.consistency.length) {
-      blocks.push(head("观点时间线（同一议题，不同时间点的说法）"));
-      blocks.push(consistencyBlock(c.consistency, v.generation || 0));
+      add("evidence", head("观点时间线（同一议题，不同时间点的说法）"));
+      add("evidence", consistencyBlock(c.consistency, v.generation || 0));
     }
     if (Array.isArray(c.fillers) && c.fillers.length) {
-      blocks.push(head("口头禅"));
-      blocks.push(gramsBlock(c.fillers));
+      add("evidence", head("口头禅"));
+      add("evidence", gramsBlock(c.fillers));
     }
     if (Array.isArray(c.top_words) && c.top_words.length) {
-      blocks.push(head("高频词"));
-      blocks.push(gramsBlock(c.top_words));
+      add("evidence", head("高频词"));
+      add("evidence", gramsBlock(c.top_words));
     }
     if (Array.isArray(c.relations) && c.relations.length) {
-      blocks.push(head("常对话对象"));
-      blocks.push(el("div", { class: "row", style: { gap: "10px", flexWrap: "wrap" } },
+      add("evidence", head("常对话对象"));
+      add("evidence", el("div", { class: "row", style: { gap: "10px", flexWrap: "wrap" } },
         c.relations.map((r) => el("span", { class: "small",
           text: String(r.name) + "（邻接 " + r.turns + " 次）" }))));
     }
     if (Array.isArray(ev.warnings) && ev.warnings.length) {
-      blocks.push(head("校验提示（本地防幻觉规则）"));
-      blocks.push(el("div", {}, ev.warnings.map((w) => hint("· " + String(w), "xs muted"))));
+      add("history", head("校验提示（本地防幻觉规则）"));
+      add("history", el("div", {}, ev.warnings.map((w) => hint("· " + String(w), "xs muted"))));
     }
     if (historyBlock(v.history)) {
-      blocks.push(head("版本轨迹（每次生成一版，最新在前）"));
-      blocks.push(historyBlock(v.history));
+      add("history", head("版本轨迹（每次生成一版，最新在前）"));
+      add("history", historyBlock(v.history));
     }
     if (Array.isArray(ev.projects) && ev.projects.length) {
-      blocks.push(head("语料来源"));
-      blocks.push(el("div", { class: "xs muted",
+      add("history", head("语料来源"));
+      add("history", el("div", { class: "xs muted",
         text: ev.projects.map((p) => String(p.name || p.project_id) +
           "（" + p.sentences + " 句）").join(" · ") }));
     }
 
+    const available = [...panes.entries()].filter(([, pane]) => pane.nodes.length);
+    const tabButtons = [];
+    const tabPanes = [];
+    for (const [key, pane] of available) {
+      const paneNode = el("section", { class: "profile-tab-pane", "data-profile-pane": key }, pane.nodes);
+      const button = el("button", { class: "profile-tab-button", type: "button",
+        text: pane.label, "aria-controls": "profile-pane-" + key });
+      paneNode.id = "profile-pane-" + key;
+      button.addEventListener("click", () => {
+        tabButtons.forEach((item) => item.classList.toggle("active", item.button === button));
+        tabPanes.forEach((item) => { item.hidden = item.node !== paneNode; });
+      });
+      tabButtons.push({ button });
+      tabPanes.push({ node: paneNode });
+    }
+    if (tabButtons.length) {
+      tabButtons[0].button.classList.add("active");
+      tabPanes.forEach((item, index) => { item.hidden = index !== 0; });
+      blocks.push(el("div", { class: "profile-tab-layout" }, [
+        el("nav", { class: "profile-tab-nav", "aria-label": "画像分析维度" }, tabButtons.map((item) => item.button)),
+        el("div", { class: "profile-tab-content" }, tabPanes.map((item) => item.node)),
+      ]));
+    }
     host.replaceChildren(...blocks.filter(Boolean));   // 兜底：任何 null 都不许渲染成 "null"
     btnMd.hidden = false;
     btnCalls.hidden = !(v.call_ids || []).length;

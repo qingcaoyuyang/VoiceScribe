@@ -135,7 +135,7 @@ def clean_function_rows(
 def _stack_score(score_map: dict[str, int], stack: tuple[str, ...]) -> float | None:
     weighted = 0.0
     weight_total = 0.0
-    for key, weight in zip(stack, STACK_WEIGHTS):
+    for key, weight in zip(stack, STACK_WEIGHTS, strict=True):
         if key not in score_map:
             continue
         weighted += score_map[key] * weight

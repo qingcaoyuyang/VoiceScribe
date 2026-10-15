@@ -1,4 +1,4 @@
-from src.profile import mbti
+from src.profile import mbti, prompts, runner
 
 
 def _rows(**scores):
@@ -41,3 +41,49 @@ def test_derive_mbti_marks_close_axes_as_unstable_without_hiding_type():
     assert len(result["type"]) == 4
     assert set(result["unstable_axes"]) >= {"EI", "SN", "TF", "JP"}
     assert result["confidence"] == "low"
+
+
+def test_validate_keeps_jung_functions_and_communication_with_citations():
+    data = {
+        "jung_functions": {
+            "Te": {"score": 78, "confidence": "high",
+                    "support": [{"text": "先定责任人", "cites": [1]}]},
+            "Fi": {"score": 34, "confidence": "low"},
+        },
+        "communication": {
+            "summary": "先讲结论，再确认执行边界",
+            "effective": [{"text": "先给结论和截止时间", "why": "降低沟通成本",
+                           "functions": ["Te"], "cites": [1]}],
+            "avoid": [{"text": "不要只说方向不说下一步", "cites": [99]}],
+            "meeting_template": "结论—负责人—时间点",
+        },
+    }
+    content, warnings = prompts.validate(data, [{"gid": 1, "text": "先定责任人和截止时间"}])
+    assert any("沟通建议" in warning for warning in warnings)
+    assert {row["key"] for row in content["jung"]["functions"]} == set(mbti.FUNCTION_KEYS)
+    assert content["jung"]["functions"][4]["support"][0]["cites"] == [1]
+    assert content["communication"]["effective"][0]["cites"] == [1]
+    assert content["communication"]["effective"][0]["functions"] == ["Te"]
+    assert content["communication"]["avoid"] == []
+
+
+def test_history_and_markdown_expose_derived_mbti_functions_and_communication():
+    content = {
+        "jung": {"functions": [{"key": "Te", "score": 80}]},
+        "mbti": {"type": "ENTJ", "confidence": "medium", "EI": {"E": 70, "I": 30},
+                 "SN": {"S": 35, "N": 65}, "TF": {"T": 76, "F": 24},
+                 "JP": {"J": 68, "P": 32}},
+        "communication": {"summary": "先结论后细节", "effective": [
+            {"text": "明确目标和负责人", "cites": [1], "functions": ["Te"]}],
+            "avoid": [], "meeting_template": "结论—负责人—时间点"},
+        "axes": {"items": []},
+    }
+    history = runner._history_entry(3, content,
+                                    {"utterances": 12, "seconds": 180, "projects": 2},
+                                    ["call-3"])
+    assert history["mbti"]["type"] == "ENTJ"
+    assert history["jung"]["Te"] == 80
+    markdown = prompts.to_markdown(content, "甲")
+    assert "## 荣格八功能" in markdown
+    assert "## MBTI 与四轴百分比" in markdown
+    assert "## 沟通方式" in markdown

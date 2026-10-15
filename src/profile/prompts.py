@@ -19,6 +19,7 @@ import unicodedata
 from typing import Any
 
 from src.pipeline.errors import LlmBadJson
+from src.profile import mbti
 from src.profile.axes import AXIS_SPECS
 from src.util.timefmt import ms_to_clock
 
@@ -46,8 +47,9 @@ PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你�
    本地统计只作背景参考，不得作为推断人格的依据。
 2. 每条结论都必须给出 cites 数组，元素是上面逐字稿的**全局序号（整数）**，且必须真实存在。
    找不到对应序号的结论就不要写。
-3. 性格只给**倾向百分比**，不给「就是某种人」的断言。MBTI 四轴每轴都要给两个对立面的
-   百分比（合计 100），并给出置信度 low/medium/high —— 样本越少、表达越含蓄，置信度越低。
+3. 性格只给**倾向百分比**，不给「就是某种人」的断言。请先分析荣格八功能，再由本地程序
+   根据功能栈推导 MBTI；不要自行填写一个未经八功能支持的 type。每个功能都给 0~100 分、
+   confidence、support 和 counter 证据。
 4. values（价值观）与 quotes（金句）只写**逐字稿里真正出现过的事**。
    quotes 必须是**原文逐字逐句的摘录**（一字不改、不拼接、不缩写、不改写），否则一律作废。
 5. consistency 是「同一个议题上，这个人不同时间点的说法」—— 只按时间呈现事实，
@@ -61,15 +63,25 @@ PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你�
    偏离它 ±25 分以内；拿不准就贴着基线给。axes_note 里每个维度用**不超过 20 字**说明依据。
 9. portrait 是**一句话画像**：30~60 字，点出这个人最突出的特点，必须能从上面的发言里看出来，
    不要堆形容词，不要「是一个非常优秀的人」这种废话。
+10. communication 必须根据八功能与实际发言，给出有效沟通方式、应避免的方式、会议沟通模板；
+    每一条都必须有 cites，并可在 functions 中列出支撑它的功能键。
 
 输出 JSON 结构（字段必须齐全；没有内容的数组就留空 []）：
 {"portrait": "一句话画像",
  "axes": {"data": 62, "structure": 55, "decision": 70, "warmth": 40,
           "risk": 35, "pragmatic": 78, "vision": 45, "inquiry": 30},
  "axes_note": {"data": "开口就是数字", "inquiry": "很少提问"},
- "mbti": {"EI": {"E": 62, "I": 38}, "SN": {"S": 41, "N": 59},
-          "TF": {"T": 70, "F": 30}, "JP": {"J": 55, "P": 45},
-          "confidence": "medium", "basis": "一句话说明判断依据"},
+ "jung_functions": {"Se": {"score": 20, "confidence": "low", "support": [], "counter": [], "note": ""},
+                     "Si": {"score": 40, "confidence": "medium", "support": [], "counter": [], "note": ""},
+                     "Ne": {"score": 55, "confidence": "medium", "support": [], "counter": [], "note": ""},
+                     "Ni": {"score": 60, "confidence": "medium", "support": [], "counter": [], "note": ""},
+                     "Te": {"score": 70, "confidence": "high", "support": [], "counter": [], "note": ""},
+                     "Ti": {"score": 35, "confidence": "low", "support": [], "counter": [], "note": ""},
+                     "Fe": {"score": 45, "confidence": "medium", "support": [], "counter": [], "note": ""},
+                     "Fi": {"score": 30, "confidence": "low", "support": [], "counter": [], "note": ""}},
+ "communication": {"summary": "", "effective": [{"text": "", "why": "", "functions": ["Te"], "cites": [1]}],
+                   "avoid": [{"text": "", "why": "", "functions": ["Te"], "cites": [1]}],
+                   "meeting_template": "", "basis": ""},
  "style": {"summary": "百字以内的沟通风格概述", "sentence": "句式特点",
            "humor": "幽默与玩笑习惯", "directness": "表达直接程度", "tone": "语气基调"},
  "values": [{"text": "反复强调的价值主张", "cites": [12, 33]}],
@@ -90,17 +102,23 @@ def axis_legend() -> str:
 PROFILE_MAP_PROMPT = """这是这个人全部发言的其中一部分。只提取这一部分里的素材，不要下总结性结论。
 每条都带 cites（全局序号）。输出 JSON：
 {"style_clues": [{"text": "...", "cites": [1]}],
+ "jung_clues": [{"key": "Te", "support": [{"text": "...", "cites": [1]}],
+                 "counter": [{"text": "...", "cites": [1]}]}],
+ "communication_clues": [{"text": "...", "kind": "effective", "functions": ["Te"], "cites": [1]}],
  "values": [{"text": "...", "cites": [1]}],
  "quotes": [{"text": "原文摘录", "why": "...", "cites": [1]}],
  "consistency": [{"text": "议题", "points": [{"text": "...", "cites": [1]}]}]}
-**不要**输出 portrait / axes / axes_note / mbti —— 那是合并阶段的活，分段里给分只会失真。
+每个 jung_clues 的 key 只能是 Se/Si/Ne/Ni/Te/Ti/Fe/Fi；只收能从原话支持或反驳的线索。
+**不要**输出 portrait / axes / axes_note / mbti / jung_functions / communication —— 那是合并阶段的活，
+分段里给最终分只会失真。
 同样只输出 JSON。"""
 
 
 PROFILE_REDUCE_PROMPT = """下面是**同一个人**的分段提取结果（已按顺序给出）。
-请合并去重，写出这个人完整的性格与沟通风格画像：一句话画像、八个维度的分数、MBTI 四轴百分比、
+请合并去重，先根据 jung_clues 写出八个荣格功能的 score / confidence / support / counter，
+再写出这个人完整的性格与沟通风格画像：一句话画像、八个维度的分数、沟通建议、
 风格、价值观、金句、观点时间线。维度分请参照本地基线，不要因为分段里没提到就一律给 0。
-引用沿用分段结果里的全局序号，不要新增；金句必须是分段结果里**原文摘录**的那几句，不要改写。
+沟通建议只从 communication_clues 合并；引用沿用分段结果里的全局序号，不要新增；金句必须是分段结果里**原文摘录**的那几句，不要改写。
 只写分段结果里出现过的事。直接输出与系统提示词同结构的 JSON。"""
 
 
@@ -380,6 +398,42 @@ def _clean_items(
     return out
 
 
+def _clean_communication(raw: Any, valid: set[int], warns: list[str]) -> dict[str, Any] | None:
+    """清洗沟通建议：所有可执行建议都必须能回溯到逐字稿。"""
+
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key, limit in (("summary", 500), ("meeting_template", 500), ("basis", 500)):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:limit]
+    for key in ("effective", "avoid"):
+        raw_sources = raw.get(key)
+        sources: list[Any] = raw_sources if isinstance(raw_sources, list) else []
+        functions_by_item: dict[tuple[str, tuple[int, ...]], list[str]] = {}
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            source_text = str(source.get("text") or "").strip()[:400]
+            source_cites = tuple(_cites(source.get("cites"), valid))
+            functions = source.get("functions")
+            if isinstance(functions, list):
+                functions_by_item[(source_text, source_cites)] = [
+                    str(function_key) for function_key in functions
+                    if str(function_key) in mbti.FUNCTION_KEYS
+                ]
+        items = _clean_items(sources, valid, warns, label="沟通建议", limit=8)
+        for item in items:
+            function_keys = functions_by_item.get(
+                (str(item.get("text") or ""), tuple(item.get("cites") or [])), []
+            )
+            if function_keys:
+                item["functions"] = function_keys
+        out[key] = items
+    return out or None
+
+
 def _axes_scores(raw: Any, warns: list[str]) -> dict[str, int]:
     """八维分数清洗：只收已知维度、夹到 0~100 的整数；缺项不补（本地分会顶上）。"""
 
@@ -461,9 +515,19 @@ def validate(data: Any, corpus: list[dict[str, Any]]) -> tuple[dict[str, Any], l
     if scores or notes:
         content["axes_model"] = {"scores": scores, "notes": notes}
 
-    mbti = _mbti(data.get("mbti"), warns)
-    if mbti is not None:
-        content["mbti"] = mbti
+    function_source = data.get("jung_functions")
+    if isinstance(function_source, dict):
+        content["jung"] = {
+            "functions": mbti.clean_function_rows(function_source, valid_gids, warns)
+        }
+    else:
+        legacy_mbti = _mbti(data.get("mbti"), warns)
+        if legacy_mbti is not None:
+            content["mbti"] = legacy_mbti
+
+    communication = _clean_communication(data.get("communication"), valid_gids, warns)
+    if communication is not None:
+        content["communication"] = communication
 
     style = data.get("style")
     if isinstance(style, dict):
@@ -643,9 +707,31 @@ def to_markdown(content: dict[str, Any], speaker_name: str, meta: str = "") -> s
     if content.get("insufficient"):
         lines += ["", "## 数据不足", "",
                   str(content.get("insufficient_reason") or "语料太少，暂不做人格分析。")]
+    jung = content.get("jung")
+    function_rows = jung.get("functions") if isinstance(jung, dict) else None
+    if isinstance(function_rows, list) and function_rows:
+        lines += ["", "## 荣格八功能", "",
+                  "| 功能 | 分数 | 置信度 | 支持证据 | 反向证据 |", "|---|---:|---|---|---|"]
+        for row in function_rows:
+            if not isinstance(row, dict):
+                continue
+            support = "；".join(str(item.get("text")) for item in (row.get("support") or [])
+                                if isinstance(item, dict)) or "—"
+            counter = "；".join(str(item.get("text")) for item in (row.get("counter") or [])
+                                if isinstance(item, dict)) or "—"
+            lines.append("| " + str(row.get("key")) + " " + str(row.get("label") or "")
+                         + " | " + str(row.get("score") if row.get("score") is not None else "—")
+                         + " | " + str(row.get("confidence") or "low") + " | " + support
+                         + " | " + counter + " |")
+        stack = jung.get("stack") if isinstance(jung, dict) else None
+        if isinstance(stack, list) and stack:
+            lines += ["", "**功能栈：** " + " → ".join(
+                str(item.get("role")) + " " + str(item.get("key"))
+                for item in stack if isinstance(item, dict)
+            )]
     mbti = content.get("mbti")
     if isinstance(mbti, dict) and mbti.get("type"):
-        lines += ["", "## 性格倾向（依据发言文本推断，非临床诊断）", ""]
+        lines += ["", "## MBTI 与四轴百分比（依据发言文本推断，非临床诊断）", ""]
         for axis, poles in AXES.items():
             pair = mbti.get(axis)
             if isinstance(pair, dict):
@@ -657,6 +743,27 @@ def to_markdown(content: dict[str, Any], speaker_name: str, meta: str = "") -> s
                   + str(mbti.get("confidence")) + "）"]
         if mbti.get("basis"):
             lines.append("- 依据：" + str(mbti.get("basis")))
+    communication = content.get("communication")
+    if isinstance(communication, dict) and communication:
+        lines += ["", "## 沟通方式", ""]
+        if communication.get("summary"):
+            lines.append("**概述：** " + str(communication["summary"]))
+        for key, title in (("effective", "更有效的做法"), ("avoid", "建议避免")):
+            items = communication.get(key)
+            if not isinstance(items, list) or not items:
+                continue
+            lines += ["", "### " + title]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                functions = ("（功能：" + "、".join(str(key) for key in item.get("functions", []))
+                             + "）") if item.get("functions") else ""
+                lines.append("- " + str(item.get("text")) + functions
+                             + _cite_label(item.get("cites")))
+                if item.get("why"):
+                    lines.append("  - 原因：" + str(item["why"]))
+        if communication.get("meeting_template"):
+            lines += ["", "### 会议沟通模板", "", str(communication["meeting_template"])]
     style = content.get("style")
     if isinstance(style, dict) and style:
         lines += ["", "## 沟通风格", ""]
