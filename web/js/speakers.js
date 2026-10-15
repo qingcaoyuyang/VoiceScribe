@@ -1382,7 +1382,7 @@ function openGlobalMerge() {
 // ---------------- 启动 ----------------
 
 async function main() {
-  await initChrome();
+  initChrome();
   byId("show-archived").addEventListener("change", (e) => {
     S.showArchived = e.target.checked;
     refresh({ silent: true });

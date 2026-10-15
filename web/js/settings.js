@@ -825,7 +825,7 @@ function wireCleanup() {
 // ---------------- 启动 ----------------
 
 async function main() {
-  await initChrome();
+  initChrome();
   buildForm();
   wireCleanup();
   wireShrink();
