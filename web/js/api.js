@@ -443,8 +443,10 @@ export async function initChrome(opts = {}) {
     txt.textContent = label;
   };
   const probe = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const res = await fetch("/api/health", { cache: "no-store" });
+      const res = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
       const h = res.ok ? await res.json() : null;
       // /api/health 直接返回裸对象（非 ok 信封），这是刻意的：容器探针不依赖业务层
       if (h && h.status === "ok") {
@@ -457,6 +459,8 @@ export async function initChrome(opts = {}) {
     } catch {
       paint("bad", "服务未启动");
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   };
   const h = await probe();
