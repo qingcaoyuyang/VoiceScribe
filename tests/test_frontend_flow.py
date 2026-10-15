@@ -240,3 +240,20 @@ def test_merge_ui_wiring() -> None:
     assert 'byId("btn-merge")' in list_js
     api_js = (WEB / "js" / "api.js").read_text(encoding="utf-8")
     assert 'api.post("/api/projects/merge"' in api_js
+
+
+def test_profile_tabs_operate_on_dom_nodes() -> None:
+    """T-213：画像页签的点击处理必须直接操作 DOM 节点，不能操作 {button}/{node} 包装对象。
+
+    回归场景（v0.6.0 线上真实故障）：tabButtons 里 push 的是 {button}、tabPanes 里是
+    {node}，点击回调却写 item.classList / item.hidden —— 每次点击都抛 TypeError，
+    面板永远不切换，用户看到「标签页点不了」。这里钉死「直接存节点」的写法。
+    """
+
+    text = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    assert "tabButtons.push(button)" in text, "tabButtons 必须直接存 button 节点"
+    assert "tabPanes.push(paneNode)" in text, "tabPanes 必须直接存 section 节点"
+    assert "tabButtons.push({ button })" not in text, "不允许再包装成 {button}"
+    assert "tabPanes.push({ node" not in text, "不允许再包装成 {node}"
+    assert "item.classList" not in text, "点击回调不得对包装对象取 classList"
+    assert "item.hidden" not in text, "点击回调不得对包装对象取 hidden"

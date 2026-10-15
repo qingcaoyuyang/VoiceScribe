@@ -984,18 +984,18 @@ function openProfileDialog(s) {
         text: pane.label, "aria-controls": "profile-pane-" + key });
       paneNode.id = "profile-pane-" + key;
       button.addEventListener("click", () => {
-        tabButtons.forEach((item) => item.classList.toggle("active", item.button === button));
-        tabPanes.forEach((item) => { item.hidden = item.node !== paneNode; });
+        tabButtons.forEach((b) => b.classList.toggle("active", b === button));
+        tabPanes.forEach((p) => { p.hidden = p !== paneNode; });
       });
-      tabButtons.push({ button });
-      tabPanes.push({ node: paneNode });
+      tabButtons.push(button);
+      tabPanes.push(paneNode);
     }
     if (tabButtons.length) {
-      tabButtons[0].button.classList.add("active");
-      tabPanes.forEach((item, index) => { item.hidden = index !== 0; });
+      tabButtons[0].classList.add("active");
+      tabPanes.forEach((node, index) => { node.hidden = index !== 0; });
       blocks.push(el("div", { class: "profile-tab-layout" }, [
-        el("nav", { class: "profile-tab-nav", "aria-label": "画像分析维度" }, tabButtons.map((item) => item.button)),
-        el("div", { class: "profile-tab-content" }, tabPanes.map((item) => item.node)),
+        el("nav", { class: "profile-tab-nav", "aria-label": "画像分析维度" }, tabButtons),
+        el("div", { class: "profile-tab-content" }, tabPanes),
       ]));
     }
     host.replaceChildren(...blocks.filter(Boolean));   // 兜底：任何 null 都不许渲染成 "null"
