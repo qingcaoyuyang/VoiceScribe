@@ -148,6 +148,7 @@ def test_js_dom_ids_exist_in_html() -> None:
     for page, scripts in page_scripts.items():
         scripts = scripts + extra.get(page, [])
         for js in scripts:
+            js = js.split("?", 1)[0]
             text = (WEB / "js" / js).read_text(encoding="utf-8")
             # 直接引用：byId("id") / getElementById("id")
             refs = re.findall(r'(?:byId|getElementById)\("([^"]+)"\)', text)
