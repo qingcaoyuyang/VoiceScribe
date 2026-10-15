@@ -748,7 +748,7 @@ function openProfileDialog(s) {
           ? el("div", { class: "xs muted", text: "依据功能：" + item.functions.join("、") }) : null,
         Array.isArray(item.cites) && item.cites.length
           ? el("div", { class: "xs muted", text: "引用：第 " + item.cites.join("、") + " 句" }) : null,
-      ].filter(Boolean))));
+      ].filter(Boolean)))));
     }
     if (communication.meeting_template) {
       box.appendChild(el("div", { class: "card tight profile-template" }, [

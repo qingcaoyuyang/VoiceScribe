@@ -66,7 +66,19 @@ async function downloadFile(path, fallbackName, method = "GET") {
 // ---------------- 端点封装（与《03》§3.10 的 32 条一一对应） ----------------
 
 export const VS = {
-  health: () => api.get("/api/health"),
+  /** /api/health 是给探针用的裸对象，不走业务 API 的 {ok,data} 信封。 */
+  health: async () => {
+    const res = await fetch("/api/health", { cache: "no-store" });
+    const text = await res.text();
+    let payload;
+    try {
+      payload = text ? JSON.parse(text) : {};
+    } catch {
+      throw new ApiError({ message: `健康检查返回非 JSON（HTTP ${res.status}）` }, res.status);
+    }
+    if (!res.ok) throw new ApiError(payload, res.status);
+    return payload;
+  },
 
   listProjects: (params = {}) => {
     const q = new URLSearchParams();
