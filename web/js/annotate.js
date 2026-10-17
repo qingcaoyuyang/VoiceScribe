@@ -23,6 +23,50 @@ export const COLOR_CHOICES = [
   "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1",
 ];
 
+/**
+ * 同名判定的尺子（与后端 repo_speakers.name_key 同口径：NFKC + 去掉全部空白 + 大小写不敏感）。
+ *
+ * 为什么不能只做「字面完全相等」：用户在两个入口手打同一个名字，常带全角/半角空格、
+ * 首尾空格或大小写差异；字面比较会放它进门，库里于是出现两张看着一模一样的卡，
+ * 之后再想指定「这是谁」就分不清了 —— 用户明确要求杜绝这件事（T-215）。
+ *
+ * 注意是**去掉全部空白**而不是 trim：后端 `"".join(s.split())` 会把「张 总」也折成「张总」，
+ * 前端若只 trim，就会出现「前端放行、后端 409」的错位 —— 用户填完表单才被退回来。
+ */
+export function speakerNameKey(name) {
+  return String(name == null ? "" : name).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+}
+
+/**
+ * T-215 本地重名预检：在候选清单里找与 name 同名的那个人。
+ *
+ * 后端本来就会返回 409，但用户要的是「名字一敲进去就知道」，而不是填完一整张表单、
+ * 点了保存才被拦回来。这里做的是**同一把尺子**的前置检查，两处口径必须一致，
+ * 否则会出现「前端放行、后端拒绝」的错位。
+ *
+ * @param {string} name 待检查的姓名
+ * @param {Array<object>} items 候选人员清单（speakerIndex / 声纹库列表）
+ * @param {{excludeId?: string}} [opts] excludeId：改名的场景要排除自己
+ * @returns {object|null} 库中同名的那位，没有则 null
+ */
+export function findDupSpeaker(name, items, opts) {
+  const key = speakerNameKey(name);
+  if (!key) return null;
+  const skipId = (opts && opts.excludeId) || "";
+  const list = items || [];
+  for (const s of list) {
+    if (!s || s.archived || s.id === skipId) continue;
+    if (speakerNameKey(s.name) === key) return s;
+  }
+  return null;
+}
+
+/** 重名提示的统一文案（两个入口共用，免得一处说「重复」一处说「已存在」）。 */
+export function dupSpeakerHint(dup) {
+  return "声纹库里已经有「" + (dup.name || "") + "」了 —— 如果是同一个人，请直接选他/她把这段归过去；" +
+    "确实要给另一个人建档，请换个能区分的名字（同名档案只能有一份）。";
+}
+
 /** 弹窗关闭时释放 Audio（否则后台还在响）。 */
 function onDialogGone(root, cleanup) {
   const mo = new MutationObserver(() => {
@@ -228,8 +272,16 @@ export async function openSpeakerDialog(o) {
   body.appendChild(el("div", { class: "divider" }));
   const newRadio = el("input", { type: "radio", name: radioName, value: "__new__" });
   const nameInput = el("input", { type: "text", placeholder: "姓名（必填）", style: { marginTop: "6px" } });
+  // T-215：重名即时提示。后端也会拦（409），但「敲完名字当场告诉我」比「填完表单再被退回来」好得多。
+  const dupHint = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "4px" } });
   const pickNew = () => { mode = "new"; newRadio.checked = true; };
-  nameInput.addEventListener("input", pickNew);
+  const checkDup = () => {
+    const dup = findDupSpeaker(nameInput.value, lib);
+    dupHint.textContent = dup ? dupSpeakerHint(dup) : "";
+    nameInput.style.borderColor = dup ? "var(--bad)" : "";
+    return dup;
+  };
+  nameInput.addEventListener("input", () => { pickNew(); checkDup(); });
   nameInput.addEventListener("focus", pickNew);
   newRadio.addEventListener("change", () => { mode = "new"; });
   // raw 可能是 0（ASR 没给 speaker 字段时 stage_parse 默认 0）：JS 的 -1 % 10 是 -1，
@@ -258,6 +310,7 @@ export async function openSpeakerDialog(o) {
     el("div", { class: "grow" }, [
       el("div", { text: "这是新的人 → 建档到本地声纹库" }),
       nameInput,
+      dupHint,
       colorRow,
     ]),
   ]));
@@ -318,6 +371,9 @@ export async function openSpeakerDialog(o) {
     if (mode === "new") {
       const nm = nameInput.value.trim();
       if (!nm) { toast("新建人员请填写姓名", "error"); nameInput.focus(); return; }
+      // T-215：同名一律不许建（后端也会 409，这里先拦，省一次往返和一次「为什么被拒」的困惑）
+      const dup = checkDup();
+      if (dup) { toastError(new Error(dupSpeakerHint(dup))); nameInput.focus(); return; }
       payload.action = "new";
       payload.name = nm;
       payload.color = chosenColor;
@@ -351,7 +407,9 @@ export async function openSpeakerDialog(o) {
       d.close();
       if (o.onSaved) await o.onSaved();
     } catch (err) {
-      toastError(err);
+      // T-215 兜底：即使本地预检漏了（清单刚被别处改过），同名冲突也换成行动指引
+      if (err && err.code === "DUPLICATE_SPEAKER_NAME") toastError(new Error(dupSpeakerHint({ name: nameInput.value.trim() })));
+      else toastError(err);
     } finally {
       btnSave.disabled = false;
     }
@@ -471,6 +529,8 @@ export async function openUttDialog(o) {
   const openEnrollForm = (mode) => {
     const errBox = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "6px" } });
     const nameInput = el("input", { type: "text", placeholder: "姓名 / 代号（例：张总、说话人2-李工）" });
+    // T-215：与整组弹窗同一把尺子 —— 开录时就知道这个名字库里有没有，别等提交被退回
+    const dupHint = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "4px" } });
     const spkSel = el("select", {});
     for (const s of lib) spkSel.appendChild(el("option", { value: s.id, text: s.name }));
     const consent = el("input", { type: "checkbox" });
@@ -490,6 +550,7 @@ export async function openUttDialog(o) {
     const rows = [];
     if (mode === "new") {
       rows.push(el("div", { class: "field" }, [el("span", { text: "姓名" }), nameInput]));
+      rows.push(dupHint);
       rows.push(el("div", { class: "field" }, [el("span", { text: "颜色" }), swatches]));
     } else {
       rows.push(el("div", { class: "field" }, [el("span", { text: "存进谁" }), spkSel]));
@@ -506,12 +567,22 @@ export async function openUttDialog(o) {
       el("div", { class: "row", style: { gap: "6px", marginTop: "8px" } }, [btnGo, btnCancel]),
       errBox,
     ]));
+    const checkDup = () => {
+      const dup = findDupSpeaker(nameInput.value, lib);
+      dupHint.textContent = dup ? dupSpeakerHint(dup) : "";
+      nameInput.style.borderColor = dup ? "var(--bad)" : "";
+      return dup;
+    };
+    if (mode === "new") nameInput.addEventListener("input", checkDup);
     btnGo.addEventListener("click", async () => {
       const payload = { action: mode, consent: consent.checked };
       if (mode === "new") {
         payload.name = nameInput.value.trim();
         payload.color = picked.color;
         if (!payload.name) { errBox.textContent = "请填写姓名"; return; }
+        // T-215：同名一律不许建（与整组弹窗、后端三处校验同一口径）
+        const dup = checkDup();
+        if (dup) { errBox.textContent = dupSpeakerHint(dup); return; }
       } else {
         payload.speaker_id = spkSel.value;
         if (!payload.speaker_id) { errBox.textContent = "声纹库里还没有人，请用「＋ 新建人员」"; return; }
@@ -526,8 +597,11 @@ export async function openUttDialog(o) {
         d.close();
         if (o.onSaved) await o.onSaved();
       } catch (err) {
-        // 后端对短句的拒绝本身就是一句人话（含下限秒数），原样显示比「操作失败」有用得多
-        errBox.textContent = (err && err.message) ? err.message : String(err);
+        // 后端对短句的拒绝本身就是一句人话（含下限秒数），原样显示比「操作失败」有用得多。
+        // T-215：同名冲突（409）统一换成「先选他 / 换名字」的行动指引，别只丢一个错误码。
+        errBox.textContent = err && err.code === "DUPLICATE_SPEAKER_NAME"
+          ? dupSpeakerHint(findDupSpeaker(nameInput.value, lib) || { name: nameInput.value.trim() })
+          : (err && err.message) ? err.message : String(err);
         toastError(err);
       } finally { btnGo.disabled = false; }
     });

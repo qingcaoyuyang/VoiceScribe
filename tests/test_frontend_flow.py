@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -257,3 +258,89 @@ def test_profile_tabs_operate_on_dom_nodes() -> None:
     assert "tabPanes.push({ node" not in text, "不允许再包装成 {node}"
     assert "item.classList" not in text, "点击回调不得对包装对象取 classList"
     assert "item.hidden" not in text, "点击回调不得对包装对象取 hidden"
+
+
+# ---------------- T-214 录制韧性 ----------------
+
+
+def test_record_resilience_never_stops_on_stream_error() -> None:
+    """T-214：上行断了**不许停录音、不许弹保存面板**，要自动重连并留着人工重试口。
+
+    用户原话：「录音不全的损失较大」。回归风险：以后有人觉得「断了就进保存面板更简单」
+    又把 showSavePanel/stopCapture 加回 onWsClosed 的中断分支 —— 那就等于一断流就停录。
+    """
+
+    text = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    # 重连状态机与手动重试入口都要在
+    assert "function reconnectWs()" in text and "function stopReconnect()" in text
+    assert "function retryTranscribe()" in text
+    # 中断分支（onWsClosed 里 phase === "recording"）必须只归档 + 重连后 return，不得停采集
+    seg = text.split('if (S.phase === "recording") {', 1)[1].split("\n  }", 1)[0]
+    assert "reconnectWs()" in seg and "return" in seg
+    assert "stopCapture" not in seg, "上行断了绝不能停采集（T-214）"
+    assert "showSavePanel" not in seg, "上行断了不该弹保存面板（录音还在继续）"
+    # 事件流的错误帧也不许结束录制（注意要取 onFrame 里那处，不是握手失败那处）
+    onframe = text.split("function onFrame(msg) {", 1)[1].split("function onWsClosed()", 1)[0]
+    err = onframe.split('if (msg.type === "error") {', 1)[1].split("return;", 1)[0]
+    assert "reconnectWs()" in err or "retryable" in err, "错误帧要走重连，不许结束录制"
+    assert "stopCapture" not in err
+
+
+def test_record_retry_button_wired_and_auto_recovers_first_connect() -> None:
+    """T-214：按钮要接线；首连失败也要能自愈（否则用户只能手动点重试）。"""
+
+    html = (WEB / "record.html").read_text(encoding="utf-8")
+    assert 'id="btn-retry"' in html
+    text = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    assert 'byId("btn-retry").addEventListener("click", retryTranscribe)' in text
+    # 计数只在「真的出字」时清零，否则 accept-then-drop 的服务端会让重试上限失效
+    assert "RW.tries = 0;" in text
+    frame = text.split('if (msg.type === "partial" || msg.type === "final") {', 1)[1][:220]
+    assert "RW.tries = 0" in frame, "恢复出字那一刻才清零连续失败计数（T-214）"
+
+
+# ---------------- T-215 同名判定（前后端同一把尺子）----------------
+
+
+def test_speaker_name_key_js_matches_backend() -> None:
+    """T-215：前端 speakerNameKey 与后端 repo_speakers.name_key 必须逐例同值。
+
+    回归场景：后端把「张 总」折成「张总」，前端若只 trim 就会「前端放行、后端 409」——
+    用户填完一整张表单才被退回来。这里在真实 node 里跑前端函数，与后端逐个比对。
+    """
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前后端同名尺子一致性检查")
+
+    cases = [" 张总 ", "张 总", "Ｔｏｍ", "tom", "TOM", "张\t总", "", "  ", "李\n工"]
+    js = (
+        "import('file://' + process.argv[1]).then(m => "
+        "process.stdout.write(JSON.stringify(process.argv[2] ? "
+        "JSON.parse(process.argv[2]).map(s => m.speakerNameKey(s)) : [])));"
+    )
+    r = subprocess.run(
+        [node, "-e", js, str(WEB / "js" / "annotate.js"), json.dumps(cases, ensure_ascii=False)],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, f"前端 speakerNameKey 跑不起来：{r.stderr[:400]}"
+    front = json.loads(r.stdout)
+
+    from src.storage import repo_speakers
+
+    back = [repo_speakers.name_key(c) for c in cases]
+    assert front == back, f"前后端同名口径不一致：前端 {front} ≠ 后端 {back}"
+
+
+def test_dup_name_precheck_wired_in_both_speaker_entrypoints() -> None:
+    """T-215：两个「新建人员」入口都要做重名预检，且共用同一套判重与文案。"""
+
+    ann = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    spk = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    assert "export function findDupSpeaker(" in ann and "export function dupSpeakerHint(" in ann
+    # 整组建名弹窗 + 单句建档弹窗
+    assert ann.count("findDupSpeaker(") >= 2, "整组建名与单句建档都要预检"
+    # 声纹库改名弹窗（排除自己）
+    assert "findDupSpeaker(nameInput.value, S.items, { excludeId: s.id })" in spk
+    # 后端 409 也要被翻成人话（清单可能已被别处改动）
+    assert "DUPLICATE_SPEAKER_NAME" in ann and "DUPLICATE_SPEAKER_NAME" in spk

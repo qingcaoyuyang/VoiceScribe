@@ -4,13 +4,17 @@
  * 数据链路：getUserMedia → AudioWorklet（每 200ms 一块 Float32）→ 主线程转 16k/16bit/单声道
  * 裸 PCM → 同源 WebSocket /ws/realtime 上行 → 云端逐帧回文字 → 这里上屏。
  *
- * 三条产品约定（与库里其它页面一致的口径）：
+ * 四条产品约定（与库里其它页面一致的口径）：
  *   1) **实时只出字、不出说话人名** —— 认名要等保存成工程后的声纹比对；文案里说清楚，
  *      免得用户以为「它认得我」；
  *   2) **本地始终留一份 WAV**：云端断了、鉴权没过、用户中途暂停，录到的音频都不丢，
  *      随时能「保存为工程」补走 8 阶段流水线；
  *   3) 费用按**说出的话**算（暂停不计），1.0 元/小时；T-190 起默认收起（设置页可打开），
  *      不再让金额一直占着屏幕。
+ *   4) **T-214 录制韧性**：流式转写只是「顺带出字」的加速器，不是录音的前提。上行断了
+ *      （等包超时 45000081、网络抖动、服务端繁忙）自动指数退避重连，**采集与本地 WAV 一秒
+ *      都不停**；重连不成也不弹保存面板 —— 用户可以点「↻ 重试转写」，或直接结束，保存后
+ *      由文件转写把逐字稿补齐（实时文字缺的那一小段不会丢，它在本地音频里）。
  *
  * 为什么不用 MediaRecorder：它输出的是压缩容器（webm/ogg），而流式识别要的是裸 PCM，
  * 转码反而多一道失真；AudioWorklet 直接拿原始采样，最干净。
@@ -48,6 +52,13 @@ const S = {
   tailGuard: null,
 };
 
+// ---------------- T-214 重连状态机 ----------------
+// 只影响「出字」，不影响「采集」：上行断了照样录，本地 WAV 一秒不停。
+const RW = { running: false, wake: null, tries: 0, awaitingText: false };
+const RECONNECT_MAX_TRIES = 6;   // 1+2+4+8+8+8 ≈ 31 秒连续尝试，足够跨过大多数网络抖动
+const RECONNECT_BASE_MS = 1000;
+let wsConn = null;               // 当前那条 /ws/realtime 连接（断线时由 onclose 清空）
+
 // ---------------- 视图 ----------------
 
 const HINT = {
@@ -74,7 +85,22 @@ function setPhase(phase) {
   byId("btn-cancel-save").disabled = busy;
   byId("rec-status").textContent = S.err ? S.err : HINT[phase] || "";
   byId("rec-status").style.color = S.err ? "var(--bad)" : "";
+  updateRetryButton();
   render();
+}
+
+/**
+ * 「↻ 重试转写」只在「录着、上行没连上、且自动重连已停手」时可点。
+ *
+ * 自动重连正在跑的时候按钮是灰的：那时点它只会再开一条并行连接，两条连接抢着写 S.ws
+ * 反而更容易乱（赢的那条一关，又触发一轮重连）。所以人工重试只在自动重试放弃后才放开 ——
+ * 语义也清楚：**它一次都没接上，你可以再推它一把**。
+ */
+function updateRetryButton() {
+  const btn = byId("btn-retry");
+  if (!btn) return;
+  btn.disabled = !(canRetryLive() && !RW.running);
+  btn.textContent = RW.running ? "↻ 正在重连…" : "↻ 重试转写";
 }
 
 function render() {
@@ -123,7 +149,13 @@ function wsUrl() {
   return proto + "//" + location.host + "/ws/realtime" + tail;
 }
 
-/** 建连并等 ready 帧。失败一律 reject(Error)，由调用方决定是否降级成「只录不上行」。 */
+/**
+ * 建连并等 ready 帧。**可重入**：失败一律 reject(Error)，由调用方决定是否降级成「只录不上行」。
+ *
+ * T-214 起这条连接被当成「随时会断的加速器」：断了由 reconnectWs() 负责续，openWs 本身
+ * 只管「这一次能不能握上手」，不做任何降级决策 —— 这样重连路径与首连路径共用一套逻辑，
+ * 不会出现「首连能用、重连就漏配置」的双份实现。
+ */
 function openWs() {
   return new Promise((resolve, reject) => {
     let ws;
@@ -134,6 +166,7 @@ function openWs() {
       return;
     }
     ws.binaryType = "arraybuffer";
+    wsConn = ws;
     let settled = false;
     const guard = setTimeout(() => {
       if (settled) return;
@@ -166,6 +199,7 @@ function openWs() {
     };
     ws.onerror = () => { /* 具体原因由 onclose/错误帧给出，这里不重复报 */ };
     ws.onclose = () => {
+      if (wsConn === ws) wsConn = null;
       if (!settled) {
         settled = true;
         clearTimeout(guard);
@@ -178,15 +212,105 @@ function openWs() {
   });
 }
 
+// ---------------- 断线续传（T-214）----------------
+
+/** 本次会话已定型的文字归档进 baseText，新会话的文本接在它后面（否则重连后整段重复）。 */
+function resumeSession() {
+  S.baseText = S.baseText + S.text;
+  S.text = "";
+  S.definite = "";
+  render();
+}
+
+/** 上行能不能补救：录着、没在收尾，也没连上（连上了就不必再连）。 */
+function canRetryLive() {
+  return S.phase === "recording" && !S.ws;
+}
+
+/**
+ * 上行断了就到这里：**录音不停**，等一会儿自动重连；重连成功后新会话的文字接在旧文字后面。
+ *
+ * 「等包超时（45000081）」这条错误来自服务端：它等下一包等超时了。根因是上行断流，
+ * 不是麦克风或录音本身有问题 —— 所以正确的反应是把上行接回去，而不是结束这次录音。
+ */
+function reconnectWs() {
+  if (!canRetryLive() || RW.running) return;
+  // 已经放弃过就别再自动起一轮（人工重试会把 tries 清零后再进来）。
+  // 计数**不在入口清零**：清零只发生在「真的恢复出字」那一刻（见 onFrame）或用户手点重试，
+  // 否则「连上就被踢、连上就被踢」的服务端会让第 6 次上限永远到不了，退避列表空转。
+  if (RW.tries >= RECONNECT_MAX_TRIES) return;
+  RW.running = true;
+  const attempt = () => {
+    if (!canRetryLive()) { RW.running = false; RW.wake = null; return; }
+    RW.tries += 1;
+    S.err = "实时转写中断，正在重连（第 " + RW.tries + " 次）…录音没有停，本地音频一直在存。";
+    setPhase("recording");
+    openWs().then(() => {
+      // 握上手：换口气，把旧文字收进 baseText，新会话从空白开始接。
+      // 注意这里**不清零 tries** —— 「握手成功」不等于「转写恢复」：服务端完全可能一握手完
+      // 就回错误帧再断（繁忙/上游抖），此时清零会让重连无限循环、toast 反复闪。
+      RW.running = false;
+      RW.wake = null;
+      resumeSession();
+      S.metered = true;
+      S.err = "";
+      setPhase("recording");
+      // 先不报「已恢复」：握手成功不等于转写成功，等服务端真的回出文字再报（见 onFrame）。
+      RW.awaitingText = true;
+    }).catch((e) => {
+      if (!canRetryLive()) { RW.running = false; RW.wake = null; return; }
+      if (RW.tries >= RECONNECT_MAX_TRIES) {
+        // 放弃自动重连：录音继续，用户还能点「↻ 重试转写」手动再来
+        RW.running = false;
+        RW.wake = null;
+        S.err = "实时转写暂时接不上（" + String((e && e.message) || e) +
+          "）—— 录音仍在继续，结束后由文件转写补齐逐字稿。也可以点「↻ 重试转写」。";
+        setPhase("recording");
+        return;
+      }
+      const delay = Math.min(8000, RECONNECT_BASE_MS * Math.pow(2, RW.tries - 1));
+      RW.wake = setTimeout(attempt, delay);
+    });
+  };
+  attempt();
+}
+
+/** 用户点「↻ 重试转写」：把计数清零重来一轮（不受连续失败上限影响）。 */
+function retryTranscribe() {
+  if (!canRetryLive()) {
+    toast(S.ws ? "实时转写是通的，不用重试" : "现在没有在录制", "info");
+    return;
+  }
+  if (RW.wake) { clearTimeout(RW.wake); RW.wake = null; }
+  RW.running = false;
+  RW.tries = 0;
+  reconnectWs();
+}
+
+/** 主动收工：停掉重连定时器（否则用户都点结束了还在后台建连）。 */
+function stopReconnect() {
+  if (RW.wake) { clearTimeout(RW.wake); RW.wake = null; }
+  RW.running = false;
+  RW.tries = 0;
+  RW.awaitingText = false;
+}
+
 function onFrame(msg) {
   if (msg.type === "partial" || msg.type === "final") {
+    // 真正收到文字 = 这次重连确实活了：把连续失败计数清零（下一次再断又能重试整轮）。
+    RW.tries = 0;
+    if (RW.awaitingText) { RW.awaitingText = false; toast("实时转写已恢复，接着出字", "ok", 2600); }
     S.text = msg.text || "";
     S.definite = msg.definite_text || "";
     render();
     return;
   }
   if (msg.type === "error") {
-    S.err = (msg.message || "实时转写中断") + "（已录到的音频还在本地，可以保存成工程）";
+    // T-214：错误帧不结束录制。retryable 时交给重连状态机（它自己会节流，重复调用无害）；
+    // 不可重试的（比如凭据没开通）也说清「录音没停」，避免用户以为这段白录了。
+    S.err = (msg.message || "实时转写中断") + "（录音没有停，本地音频一直在存）";
+    render();
+    if (msg.retryable !== false) reconnectWs();
     return;
   }
   if (msg.type === "closed") {
@@ -196,15 +320,29 @@ function onFrame(msg) {
 }
 
 function onWsClosed() {
-  // 正常收尾（我们自己发了 stop）走 showSavePanel；其余都是异常中断 —— 音频不丢，照样能存。
+  // 正常收尾（我们自己发了 stop）走 showSavePanel；其余都是异常中断。
   if (S.phase === "stopping" || S.phase === "stopped" || S.phase === "saving") return;
   // 「暂停」也是我们主动关的连接：不当异常，否则一点暂停就跳保存面板还报「连接已断开」。
   if (S.phase === "paused") return;
   if (S.phase === "idle") return;
-  if (!S.err) S.err = "实时连接已断开（已录到的音频还在本地，可以保存成工程）";
-  S.baseText = S.baseText + S.text;
-  S.text = "";
-  S.definite = "";
+
+  // T-214：录着的时候上行断了 —— **不结束录音**，也不弹保存面板。云端连接随时可能断，
+  // 但用户还没说「结束」，此时把录音停掉就是实打实的丢内容（用户原话：录音不全的损失较大）。
+  // 正确反应：把已出文字归档、留着采集继续跑、后台指数退避重连；连不上也能手动重试，
+  // 或直接结束 —— 保存后由文件转写把整段音频重新转一遍，逐字稿不会缺。
+  if (S.phase === "recording") {
+    resumeSession();
+    if (!S.err || S.err.indexOf("中断") < 0) {
+      S.err = "实时转写中断（录音没有停，本地音频一直在存），正在重连…";
+    }
+    render();
+    reconnectWs();
+    return;
+  }
+
+  // 走到这里只剩「暂停后再断开」这类边缘情形：音频不丢，直接进保存面板。
+  stopReconnect();
+  resumeSession();
   stopCapture();
   showSavePanel();
 }
@@ -320,18 +458,25 @@ async function begin() {
   }
   S.phase = "recording";
   setPhase("recording");
+  // 首连没接上也要能自愈：录音已经在跑，让重连状态机在后台把上行接回来
+  // （与「暂停后继续」同一条路径，用户看到的观感一致）。
+  if (!S.ws) reconnectWs();
   S.timer = setInterval(() => { S.level *= 0.55; render(); }, 250);
   toast(S.ws ? "开始录制" : "本地录制中（无实时文字）", "ok", 2200);
+}
+
+/** 本会话有没有「上行断过」——决定保存面板要不要提示去文件转写补齐。 */
+function liveIncomplete() {
+  return S.captured > 0 && !!S.err;
 }
 
 async function pauseOrResume() {
   if (S.phase === "recording") {
     // 暂停 = 停云端会话 + 停采集：暂停期间既不产生费用，也不会触发服务端「等包超时」
-    S.baseText = S.baseText + S.text;
-    S.text = "";
-    S.definite = "";
+    stopReconnect();          // 先停重连：暂停是用户的意图，不该在后台把上行偷偷接回去
+    resumeSession();
     S.pid = S.pid; // 保留：继续录制仍写回同一个工程
-    finishWs();
+    finishCaptureOnServer();
     stopCapture();
     setPhase("paused");
     render();
@@ -344,37 +489,26 @@ async function pauseOrResume() {
       await openWs();
       S.metered = true;
     } catch (e) {
+      // T-214 同理：继续录但上行接不上 —— 采集不停，交给重连状态机；录音继续是最重要的
       toast(String((e && e.message) || e), "error", 6000);
-      S.err = String((e && e.message) || e) + "（已录到的音频还在本地，可以保存成工程）";
-      stopCapture();
-      showSavePanel();
-      return;
+      S.err = String((e && e.message) || e) + "（录音没有停，本地音频一直在存）";
     }
     setPhase("recording");
-    toast("继续录制", "ok", 1800);
-  }
-}
-
-function finishWs() {
-  const ws = S.ws;
-  S.ws = null;
-  if (!ws) return;
-  try {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "stop" }));
-    ws.close();
-  } catch (e) {
-    /* 已断开 */
+    if (!S.ws) reconnectWs();
+    else toast("继续录制", "ok", 1800);
   }
 }
 
 /** 用户点「结束」：停采集 → 让云端把最后一句定型 → 弹保存面板。 */
 function stopRecording() {
   if (S.phase !== "recording" && S.phase !== "paused") return;
+  stopReconnect();          // 用户要结束了：别再后台重连（否则关了页面还在建窗口）
   const wasLive = !!S.ws;
   stopCapture();
   finishCaptureOnServer();
   setPhase("stopping");
   if (!wasLive) {
+    // 上行一直没接上（或刚断）：没有末帧可等，直接进保存面板。
     showSavePanel();
     return;
   }
@@ -399,19 +533,22 @@ function showSavePanel() {
   if (S.panelShown) return;
   S.panelShown = true;
   if (S.tailGuard) { clearTimeout(S.tailGuard); S.tailGuard = null; }
-  S.baseText = S.baseText + S.text;
-  S.text = "";
-  S.definite = "";
+  stopReconnect();
+  resumeSession();
   setPhase("stopped");
   const sec = Math.round(S.captured / TARGET_RATE);
   const name = defaultName();
   byId("save-hint").textContent =
     "录到 " + fmtClock(sec * 1000) + " 声音，保存后自动排队：转写（0.8 元/小时）→ 声纹认名 → 复核。" +
-    (S.err ? "　上行中断：" + S.err : "");
+    (liveIncomplete()
+      ? "　本次实时转写不完整（" + S.err + "）：保存后会由文件转写把整段音频重新转一遍，" +
+        "逐字稿不缺，就是没有实时文字的那几秒。"
+      : "");
   byId("btn-save").disabled = sec < 1;
   if (sec < 1) byId("save-hint").textContent = "这段没录到声音（不到 1 秒），不值得建工程。";
   byId("save-panel").classList.remove("hidden");
   byId("rec-target").textContent = S.pid ? "保存目标：当前工程" : "保存为「" + name + "」";
+  updateRetryButton();
 }
 
 function defaultName() {
@@ -461,8 +598,9 @@ async function save() {
 }
 
 function reset() {
+  stopReconnect();
   stopCapture();
-  finishWs();
+  finishCaptureOnServer();
   S.chunks = [];
   S.captured = 0;
   S.sentMs = 0;
@@ -481,6 +619,7 @@ function wire() {
   byId("btn-start").addEventListener("click", () => { void begin(); });
   byId("btn-pause").addEventListener("click", () => { void pauseOrResume(); });
   byId("btn-stop").addEventListener("click", stopRecording);
+  byId("btn-retry").addEventListener("click", retryTranscribe);
   byId("btn-discard").addEventListener("click", () => {
     if (!window.confirm("放弃这段录音？已经录到的内容会丢掉（云端已产生的费用不退）。")) return;
     reset();

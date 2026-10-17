@@ -8,6 +8,7 @@ embedding 存储：192 × float32 → bytes（768 字节），读出用 np.fromb
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -246,14 +247,50 @@ def get_speaker(sid: str) -> SpeakerRow | None:
     return SpeakerRow.from_row(r) if r else None
 
 
+# ---------------- T-215 同名判定的唯一尺子 ----------------
+
+
+def name_key(name: str) -> str:
+    """姓名归一化：NFKC（全角转半角）→ 去首尾空白 → 转小写，内部空白一并折叠。
+
+    与前端 annotate.js 的 speakerNameKey 是同一把尺子 —— 两边口径必须一致，
+    否则会出现「前端放行、后端拒绝」的错位（用户看到的最坏组合）。
+
+    为什么不能只比字面：「张总」与「张总 」（尾随空格）、「Tom」与「tom」在用户眼里
+    都是同一个人。字面比较会放它们进库，于是声纹库里出现两张看着一样的卡，之后再想
+    指定「这是谁」就分不清了 —— 用户明确要求杜绝这件事。
+    """
+
+    s = unicodedata.normalize("NFKC", str(name or ""))
+    return "".join(s.split()).lower()
+
+
 def get_speaker_by_name(name: str, *, include_archived: bool = False) -> SpeakerRow | None:
     from src.storage import db
 
+    # 精确匹配优先（保留既有调用方语义：.vsproj 同步导入时命中同一个人直接复用 id）。
     sql = f"SELECT {_SPK_COLS} FROM speakers WHERE name=?"
     if not include_archived:
         sql += " AND archived=0"
     r = db.query_one(sql, (name,))
-    return SpeakerRow.from_row(r) if r else None
+    if r:
+        return SpeakerRow.from_row(r)
+
+    # T-215 兜底：字面不等但归一化后同名（全角/半角、空格、大小写）也算重名。
+    # 只能全表扫：SQLite 的 LOWER/TRIM 不做 NFKC，UNIQUE 索引也拦不住这类差异，
+    # 所以真正的闸门在调用方的显式校验加上这里。声纹库是几十到几百人的量级，
+    # 这点开销可忽略；真上万人时再加一列 name_key 走索引。
+    key = name_key(name)
+    if not key:
+        return None
+    scan_sql = f"SELECT {_SPK_COLS} FROM speakers"
+    if not include_archived:
+        scan_sql += " WHERE archived=0"
+    for row in db.query(scan_sql):
+        sp = SpeakerRow.from_row(row)
+        if name_key(sp.name) == key:
+            return sp
+    return None
 
 
 def list_speakers(*, include_archived: bool = False) -> list[SpeakerRow]:

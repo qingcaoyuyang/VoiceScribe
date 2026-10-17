@@ -12,7 +12,7 @@
 
 import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, qs, toast, toastError,
          costVisible } from "./api.js";
-import { COLOR_CHOICES } from "./annotate.js";
+import { COLOR_CHOICES, dupSpeakerHint, findDupSpeaker } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
 const S = { items: [], showArchived: false, overview: null };
@@ -1158,6 +1158,16 @@ function openListenDialog(s) {
 function openEditDialog(s) {
   const nameInput = el("input", { type: "text", value: s.name || "" });
   const noteInput = el("input", { type: "text", value: s.note || "", placeholder: "可选：职务、项目等备注" });
+  // T-215：改名同样不许撞名。S.items 是当前清单（含已归档项，按 showArchived 决定），
+  // 判重时用 excludeId 把自己排掉 —— 否则「不改名只改备注」会被自己拦下来。
+  const dupHint = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "4px" } });
+  const checkDup = () => {
+    const dup = findDupSpeaker(nameInput.value, S.items, { excludeId: s.id });
+    dupHint.textContent = dup ? dupSpeakerHint(dup) + "　（改名想合并两个人，请用列表上的「合并人员」）" : "";
+    nameInput.style.borderColor = dup ? "var(--bad)" : "";
+    return dup;
+  };
+  nameInput.addEventListener("input", checkDup);
   let color = s.color || COLOR_CHOICES[0];
   const colorRow = el("div", { class: "row", style: { gap: "6px" } });
   const swatches = [];
@@ -1175,6 +1185,7 @@ function openEditDialog(s) {
   }
   const body = el("div", {}, [
     el("label", { class: "field" }, [el("span", { text: "姓名（同名唯一）" }), nameInput]),
+    dupHint,
     el("label", { class: "field" }, [el("span", { text: "备注" }), noteInput]),
     el("label", { class: "field" }, [el("span", { text: "颜色" }), colorRow]),
   ]);
@@ -1185,6 +1196,9 @@ function openEditDialog(s) {
   btnSave.addEventListener("click", async () => {
     const nm = nameInput.value.trim();
     if (!nm) { toast("姓名不能为空", "error"); return; }
+    // T-215：同名先拦（后端也会 409），提示直接指向「合并人员」
+    const dup = checkDup();
+    if (dup) { toastError(new Error(dupSpeakerHint(dup))); nameInput.focus(); return; }
     btnSave.disabled = true;
     try {
       await VS.patchSpeaker(s.id, { name: nm, note: noteInput.value.trim(), color });
@@ -1192,7 +1206,9 @@ function openEditDialog(s) {
       d.close();
       refresh({ silent: true });
     } catch (err) {
-      toastError(err);
+      // 清单可能已被别处改动：后端 409 也走同一条人话
+      if (err && err.code === "DUPLICATE_SPEAKER_NAME") toastError(new Error(dupSpeakerHint({ name: nm })));
+      else toastError(err);
     } finally {
       btnSave.disabled = false;
     }

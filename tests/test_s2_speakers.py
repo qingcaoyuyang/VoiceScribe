@@ -18,6 +18,7 @@ from src.config import TUNABLE_KEYS, Settings, apply_scene
 from src.constants import EMBED_DIM, MatchState, TaskKind
 from src.storage import db, repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import emb_to_blob
+from src.util.ids import new_id
 
 
 def _basis(i: int) -> numpy.ndarray:
@@ -483,3 +484,102 @@ def test_enroll_unknown_speaker_or_utterance_is_404(
     missing = client.post(f'/api/projects/{pid}/utterances/nosuchuid/enroll',
                      json={'action': 'new', 'name': '无句', 'consent': True})
     assert missing.status_code >= 400 and repo_speakers.get_speaker_by_name('无句') is None
+
+
+# ---------------- T-215 同名防护（三种入口 + 归一化兜底）----------------
+
+
+def test_name_key_folds_width_space_and_case() -> None:
+    """同名判定的尺子：NFKC + 去空白 + 小写。前端 speakerNameKey 与之同口径。"""
+
+    assert repo_speakers.name_key(' 张总 ') == '张总'
+    assert repo_speakers.name_key('张 总') == '张总'
+    assert repo_speakers.name_key('Ｔｏｍ') == repo_speakers.name_key('tom')
+    assert repo_speakers.name_key('') == ''
+
+
+def test_get_speaker_by_name_folds_non_literal_variants(tmp_path: Path) -> None:
+    """T-215：字面不等但归一化同名的也要认出来（否则库里会出现两张看着一样的卡）。
+
+    自备一个空库：**绝不能写进会话级 golden** —— 声纹向量是加密落库的（S6 T-161），
+    而 _copy_golden_tree 只拷 projects/ 与主库、不拷 .keyfile，一旦把密文留在共享 golden 里，
+    后面每个模块的副本都会带着「解不开的密文」跑，全库用例连锁报 CRYPTO_UNAVAILABLE。
+    """
+
+    from src.storage import db
+    from src.util.crypto import get_box
+
+    db.close_thread_connection()
+    db.init_db(tmp_path / 'voicescribe.db')
+    # 密钥盒也必须指向本用例的目录：向量读写要同一把钥匙（get_box 会在这里生成 .keyfile）
+    repo_speakers.set_secret_box(get_box(tmp_path))
+    try:
+        sid = new_id()
+        repo_speakers.create_speaker(
+            sid=sid, name='张总', center=_basis(5), color='#111', model_version='mv',
+        )
+        # 精确命中优先，语义不变
+        assert repo_speakers.get_speaker_by_name('张总').id == sid
+        # 全角/空格/大小写差异也要认出来
+        assert repo_speakers.get_speaker_by_name(' 张总').id == sid
+        assert repo_speakers.get_speaker_by_name('张 总').id == sid
+        # 归档后不再算「活跃档案同名」
+        repo_speakers.archive_speaker(sid)
+        assert repo_speakers.get_speaker_by_name('张 总') is None
+        assert repo_speakers.get_speaker_by_name('张 总', include_archived=True).id == sid
+    finally:
+        db.close_thread_connection()
+        repo_speakers.set_secret_box(None)
+
+
+def test_resolve_new_rejects_variant_name(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """T-215：整组建档时，「张 总」不许再建一份（库里已有「张总」）。"""
+
+    pid = pristine_golden['pid']
+    raw = int(repo_utterances.all_by_project(pid)[0].speaker_raw)
+    first = pristine_client.post(f'/api/projects/{pid}/speakers/{raw}/resolve',
+                                 json={'action': 'new', 'name': '归一-张总', 'consent': True})
+    assert first.status_code == 200, first.text
+    before = len(repo_speakers.list_speakers())
+    dup = pristine_client.post(f'/api/projects/{pid}/speakers/{raw}/resolve',
+                               json={'action': 'new', 'name': ' 归一-张总 ', 'consent': True})
+    assert dup.status_code == 409, dup.text
+    assert dup.json()['error_code'] == 'DUPLICATE_SPEAKER_NAME'
+    assert '合并' in dup.text
+    assert len(repo_speakers.list_speakers()) == before, '同名不得新增档案'
+
+
+def test_patch_speaker_rejects_variant_name(tmp_path: Path) -> None:
+    """T-215：改名撞上「归一化同名」也要拦，提示指向「合并人员」。
+
+    自备空库 + 自己的 app（与 test_realtime 的 app_client 同思路）：不碰共享 golden。
+    """
+
+    from src.api.app import create_app
+
+    db.close_thread_connection()
+    settings = _settings(data_dir=tmp_path)
+    a = new_id()
+    b = new_id()
+    with TestClient(create_app(settings)) as c:
+        # app 启动时已把密钥盒指向 tmp_path，这里建档才能被服务端正常解密/改名
+        repo_speakers.create_speaker(sid=a, name='甲某', center=_basis(0), color='#111',
+                                    model_version='mv')
+        repo_speakers.create_speaker(sid=b, name='乙某', center=_basis(1), color='#222',
+                                    model_version='mv')
+        r = c.patch(f'/api/speakers/{b}', json={'name': ' 甲某 '})
+        assert r.status_code == 409, r.text
+        assert r.json()['error_code'] == 'DUPLICATE_SPEAKER_NAME'
+        assert repo_speakers.get_speaker(b).name == '乙某', '被拒时原名不能改'
+    db.close_thread_connection()
+
+
+def test_duplicate_message_carries_actionable_hint() -> None:
+    """错误文案必须能直接照做（用户原话：一定要做提示）。"""
+
+    from src.pipeline.errors import DuplicateSpeakerName
+
+    msg = DuplicateSpeakerName('张三').message
+    assert '张三' in msg and '合并' in msg and '换个能区分的名字' in msg

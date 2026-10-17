@@ -38,6 +38,8 @@
         <button class="btn ghost" id="btn-pause" disabled>⏸ 暂停</button>
         <button class="btn bad" id="btn-stop" disabled>⏹ 结束</button>
         <button class="btn ghost" id="btn-discard" disabled>放弃</button>
+        <!-- T-214：上行断了录音不停；自动重连失手后用户可以在这里手动再试（平时是灰的） -->
+        <button class="btn ghost" id="btn-retry" disabled>↻ 重试转写</button>
         <span class="spacer" style="flex:1;"></span>
         <span class="time-now" id="rec-timer">00:00</span>
         <!-- 文案由 record.js render() 填：T-190 起默认隐藏金额，这里不能写死一个数，免得闪一下 -->
