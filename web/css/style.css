@@ -564,6 +564,12 @@ button.chip { font-family: inherit; }
 /* 分组依据是「用户为什么来改它」，不是后端参数分类：日常要动的（认名松紧、预算）
    放在一屏就能看到，冷门内部参数收进「高级调参」折叠块。 */
 .settings-layout { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 16px; align-items: start; }
+.settings-search-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.settings-search-row input[type="search"] { flex: 1; max-width: 420px; width: auto; }
+.settings-nav-btn.nav-hit { border-color: var(--wash-accent-line); }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--text); }
+
 .settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 56px; }
 .settings-nav-btn {
   appearance: none; display: flex; flex-direction: column; gap: 1px;
@@ -580,6 +586,9 @@ button.chip { font-family: inherit; }
 .settings-body { min-width: 0; }
 .settings-pane { margin-bottom: 14px; }
 .settings-pane[hidden] { display: none; }
+/* 搜索时藏起来的块/字段：`.field-block` 自己声明了 display:block，会盖过 UA 的
+   [hidden] 规则，所以这里必须显式写一条，否则搜不到的东西照样占着屏幕。 */
+.field-block[hidden], .settings-block[hidden], .subsection[hidden] { display: none; }
 .pane-title { margin: 0 0 6px; font-size: 16px; }
 .sub-title { font-size: 13px; margin: 16px 0 8px; }
 .hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }

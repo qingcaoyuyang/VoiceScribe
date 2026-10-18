@@ -147,10 +147,18 @@ async def get_costs(request: Request) -> dict[str, Any]:
 
 @router.get("/api/settings/disk")
 async def get_disk(request: Request) -> dict[str, Any]:
-    """全局磁盘看板：数据目录总量、分项、工程数、是否越过告警阈值。"""
+    """全局磁盘看板：数据目录总量、分项、工程数、分工程明细、是否越过告警阈值。
+
+    F7：明细里带上工程名（files 层只认目录，改名/软删的判断属于 DB 侧）。
+    查不到名字的工程（目录还在、DB 记录已物理删除）回落成 id，不隐藏 ——
+    「有个目录没人认领」本身就是要让用户看见的信息。
+    """
 
     st = vs(request)
     out = global_disk_stats(st.settings)
+    names = {row.id: row.name for row in repo_projects.list_projects(limit=1000)}
+    for item in out.get("projects", []):
+        item["name"] = names.get(item["id"]) or item["id"]
     out["keep_minimal_slices"] = st.settings.keep_minimal_slices
     return ok(out)
 

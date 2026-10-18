@@ -29,6 +29,12 @@
       </div>
     </div>
 
+    <div class="settings-search-row">
+      <input type="search" id="settings-search" autocomplete="off" spellcheck="false"
+             placeholder="找设置项：如 阈值 / 预算 / 纪要 / 主题（Esc 清空）" aria-label="搜索设置项" />
+      <span class="small muted" id="settings-search-hint"></span>
+    </div>
+
     <div class="settings-layout">
       <nav class="settings-nav" id="settings-nav" aria-label="设置分组"></nav>
       <div class="settings-body" id="settings-body">
@@ -118,6 +124,7 @@
         <form id="form-storage"></form>
         <div class="row" style="margin-top:4px;">
           <button class="btn ghost sm" id="btn-export-config" type="button">导出配置（JSON）</button>
+          <button class="btn ghost sm" id="btn-import-config" type="button">导入配置（JSON）…</button>
           <button class="btn ghost sm" id="btn-reset-defaults" type="button">恢复出厂默认…</button>
         </div>
       </section>
@@ -139,6 +146,6 @@
     </div>
   </main>
 
-  <script type="module" src="/js/settings.js?v=3"></script>
+  <script type="module" src="/js/settings.js?v=4"></script>
 </body>
 </html>

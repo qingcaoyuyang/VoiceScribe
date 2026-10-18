@@ -100,7 +100,7 @@ def test_settings_page_has_eight_grouped_panes() -> None:
                  "form-cost", "form-storage"]:
         assert f'id="{form}"' in text, f"缺少表单容器 #{form}"
     assert 'id="settings-nav"' in text and 'id="settings-body"' in text
-    assert "js/settings.js?v=3" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
+    assert "js/settings.js?v=4" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
 
 
 def test_settings_nav_direct_dom_nodes() -> None:

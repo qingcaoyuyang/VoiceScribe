@@ -271,6 +271,9 @@ LEGACY_AUDIO = "audio_16k.wav"    # 旧版归一化 PCM：源的 2~4 倍，常�
 LEGACY_SEGMENTS = "segments"      # 旧版逐句切片目录
 LEGACY_PEAKS = "peaks.json"       # 波形缓存：换音源后按新源自动重算
 
+# 磁盘看板「哪个工程最大」最多列几行：这一屏是定位大头用的，不是完整清单。
+MAX_DISK_PROJECT_ROWS = 10
+
 
 def tree_bytes(path: Path) -> int:
     """目录递归体积（读不到的文件跳过，别让看板整体报错）。"""
@@ -289,27 +292,36 @@ def tree_bytes(path: Path) -> int:
 
 
 def global_disk_stats(settings: Any) -> dict[str, Any]:
-    """全局磁盘看板（T-106 设置页）：数据目录总量 + 分项 + 阈值告警。"""
+    """全局磁盘看板（T-106 设置页）：数据目录总量 + 分项 + 分工程明细 + 阈值告警。
+
+    分工程明细（F7）：用户看到「工程占 12 GB」之后的第一反应是「哪个工程这么大」。
+    只回 id 与字节数（不带名字，files 层不碰数据库），名字由接口层补，见 routes_settings。
+    默认按体积降序取前 10 个 —— 这一屏是用来定位大头的，不是完整清单。
+    """
 
     data_dir = settings.data_dir
     db_bytes = settings.db_path.stat().st_size if settings.db_path.exists() else 0
     projects_dir = settings.projects_dir
     total = tree_bytes(data_dir)
+    projects_bytes = tree_bytes(projects_dir)
+    sized = sorted(
+        ({"id": p.name, "bytes": tree_bytes(p)} for p in projects_dir.iterdir() if p.is_dir()),
+        key=lambda item: (-item["bytes"], item["id"]),
+    ) if projects_dir.is_dir() else []
     warn_bytes = int(max(0.0, float(settings.disk_warn_gb)) * 1024**3)
     return {
         "data_dir": str(data_dir),
         "total_bytes": total,
-        "projects_bytes": tree_bytes(projects_dir),
+        "projects_bytes": projects_bytes,
         "db_bytes": db_bytes,
         "models_bytes": tree_bytes(data_dir / "models"),
         # 导出中转与其它临时文件：看一眼就知道有没有漏删
         "tmp_bytes": tree_bytes(data_dir / "tmp"),
-        "other_bytes": max(0, total - tree_bytes(projects_dir) - db_bytes
+        "other_bytes": max(0, total - projects_bytes - db_bytes
                            - tree_bytes(data_dir / "models") - tree_bytes(data_dir / "tmp")),
-        "projects_count": (
-            sum(1 for p in projects_dir.iterdir() if p.is_dir())
-            if projects_dir.is_dir() else 0
-        ),
+        "projects_count": len(sized),
+        # 分工程明细（降序前 10）；名字由接口层按 id 补上
+        "projects": sized[:MAX_DISK_PROJECT_ROWS],
         "warn_bytes": warn_bytes,   # 0 = 不告警
         "over_warn": bool(warn_bytes and total > warn_bytes),
     }

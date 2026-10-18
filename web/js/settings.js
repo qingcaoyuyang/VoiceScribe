@@ -1,14 +1,17 @@
 /**
  * settings.js —— 设置页（T-053/T-066，H5：阈值在线调参的唯一入口）
  *
- * 五个区块：
- *   ① 阈值表单（GET/PUT /api/settings，白名单 TUNABLE_KEYS，语义非法后端拒绝）
- *   ② 运行与健康（/api/health 裸字典：模型/ffmpeg/依赖版本、队列状态）
- *   ③ 云端成本审计（/api/settings/costs：总花费、付费次数、最近明细）
- *   ④ TOS 中转副本手动清理（/api/settings/tos-cleanup，R8）
- *   ⑤ 磁盘占用与保留策略（/api/settings/disk + /api/settings/shrink，T-106）
+ * 左侧 8 个分组（按「你会为什么来改它」分），右侧一次只显示一组：
+ *   概览与状态 / 外观与界面 / 声纹与认名 / 纪要与大模型 / 人物画像 / 成本与预算 / 存储与清理 / 隐私与合规
+ * 其中「可调参数」部分由 FIELDS + GROUPS 两份声明驱动渲染（GET/PUT /api/settings，
+ * 白名单 TUNABLE_KEYS，语义非法后端拒绝），其余区块渲染的是实时数据（health / costs /
+ * provider / disk / llm-calls / audit），它们没有可搜索的字段。
  *
- * H6：凭据只显示后端已打码的摘要，这里绝不拼接明文。
+ * 三条贯穿全页的约定：
+ *   · 顶部搜索框（F4）跨全部分组匹配，命中即只留命中项 —— 「找一项」不该先点 8 个分组；
+ *   · 导出/导入配置（F1）只走 PUT /api/settings 那条既有校验路，不新增端点；
+ *   · 金额默认收起（T-190），凭据只显示后端打码摘要（H6）。
+ *
  */
 "use strict";
 
@@ -78,6 +81,7 @@ const FIELDS = [
 ];
 
 const inputs = new Map();
+const fieldNodes = new Map();    // 键 → 该项的 .field-block 节点（搜索时要就地藏/显）
 let currentTunable = {};        // 当前生效值（GET/PUT /api/settings 的 tunable）
 let factoryDefaults = {};       // 出厂默认值（GET /api/settings 的 defaults）
 const dirtyKeys = new Set();    // 有未保存改动的键：只在非空时拦「离开页面」
@@ -90,10 +94,10 @@ const FIELDS_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
 // 聚类内部参数一年动一次 —— 把两者堆在同一屏，正是此前「设置页很乱」的来源。
 // 每组的 form 是 HTML 里的空 <form id="...">，这里负责把控件渲染进去。
 const GROUPS = [
-  { form: "form-interface", blocks: [
+  { form: "form-interface", group: "appearance", blocks: [
     { keys: ["karaoke_enabled"] },
   ] },
-  { form: "form-speakers", blocks: [
+  { form: "form-speakers", group: "speakers", blocks: [
     { title: "认名松紧（日常只需要动这几档）",
       keys: ["threshold_high", "threshold_low", "auto_confirm_pct", "min_pct_show", "auto_name_min_ms"] },
     { title: "高级调参", fold: true,
@@ -101,22 +105,79 @@ const GROUPS = [
       keys: ["topk", "softmax_t", "emb_update_w", "min_seg_sec", "merge_hint_cos",
              "split_cos", "split_min_sec", "recheck_margin", "max_concurrent_tasks", "ssd_version"] },
   ] },
-  { form: "form-llm", blocks: [
+  { form: "form-llm", group: "llm", blocks: [
     { title: "生成行为", keys: ["auto_notes", "notes_chunk_chars", "llm_calls_keep"] },
     { title: "提示词", keys: ["notes_prompt_template", "notes_brief_prompt_template"] },
   ] },
-  { form: "form-profile", blocks: [
+  { form: "form-profile", group: "profile", blocks: [
     { keys: ["profile_auto_update", "profile_auto_create"] },
   ] },
-  { form: "form-cost", blocks: [
+  { form: "form-cost", group: "cost", blocks: [
     { keys: ["monthly_budget_yuan"] },
   ] },
-  { form: "form-storage", blocks: [
+  { form: "form-storage", group: "storage", blocks: [
     { keys: ["keep_minimal_slices", "disk_warn_gb"] },
   ] },
 ];
 
 const GROUP_KEYS = new Map(GROUPS.map((g) => [g.form, g.blocks.flatMap((b) => b.keys)]));
+const blocksRegistry = [];   // 渲染出来的块：搜索时按块藏/显（比逐字段藏更干净）
+
+// ---------------- 设置项搜索（F4）----------------
+//
+// 用户来设置页通常是「我就要改那一项」。8 个分组解决了「乱堆一屏」，但找一项仍要逐个点开看 ——
+// 搜索框把「找」压成一次输入：跨全部分组匹配，命中项所在的分组自动亮起、没命中的整块收起。
+// 匹配面 = 参数名 + 中文标签 + 说明（所以「阈值」「budget」「纪要」都能找到）。
+let searchQuery = "";
+let navApi = null;          // renderNav 暴露的分组操作（搜索要亮/还原左侧导航）
+
+function applySearch() {
+  const q = searchQuery.trim().toLowerCase();
+  const hint = byId("settings-search-hint");
+  const panes = Array.from(document.querySelectorAll(".settings-pane[data-group]"));
+  if (!q) {
+    // 清空 = 回到正常浏览：块与字段全部恢复，左侧导航回到地址栏 #分组 那一个
+    for (const item of blocksRegistry) item.node.hidden = false;
+    for (const node of fieldNodes.values()) node.hidden = false;
+    if (navApi) navApi.showGroup(String(location.hash || "").replace(/^#/, "") || null);
+    if (hint) hint.textContent = "";
+    return;
+  }
+  const hitGroups = new Set();
+  let hits = 0;
+  for (const item of blocksRegistry) {
+    let blockHit = 0;
+    for (const k of item.keys) {
+      const node = fieldNodes.get(k);
+      if (!node) continue;
+      const on = String(node.getAttribute("data-search") || "").includes(q);
+      node.hidden = !on;
+      if (on) { blockHit += 1; hits += 1; }
+    }
+    item.node.hidden = blockHit === 0;
+    if (blockHit && item.group) hitGroups.add(item.group);
+    // 折叠的「高级调参」里命中了就摊开，否则用户会以为搜不到
+    if (blockHit && item.node.tagName === "DETAILS") item.node.open = true;
+  }
+  // 存着实时数据的区块（概览/Provider/成本/磁盘）没有可搜字段，搜索态下一律收起，减少噪音
+  for (const pane of panes) pane.hidden = !hitGroups.has(pane.getAttribute("data-group"));
+  if (navApi) navApi.markHits(hitGroups);
+  if (hint) {
+    hint.textContent = hits
+      ? "命中 " + hits + " 项，分布在 " + hitGroups.size + " 个分组"
+      : "没有匹配的设置项（试试更短的词，如「阈值」「预算」）";
+  }
+}
+
+function wireSearch() {
+  const box = byId("settings-search");
+  if (!box) return;
+  box.addEventListener("input", () => { searchQuery = box.value || ""; applySearch(); });
+  box.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    box.value = ""; searchQuery = ""; applySearch(); box.blur();
+  });
+}
 
 // 左侧导航的显示名（按区块的 data-group 取；HTML 里区块是固定的 8 个）
 const GROUP_LABEL = {
@@ -165,6 +226,8 @@ function makeControl(f) {
 function makeField(f) {
   const input = makeControl(f);
   inputs.set(f.key, input);
+  // 搜索命中面：参数名（key 便于按 threshold 这类英文名找）+ 标签 + 说明
+  const hay = (f.key + " " + f.label + " " + (f.hint || "")).toLowerCase();
   const btnDft = el("button", {
     class: "btn xs ghost", type: "button", text: "恢复默认",
     title: "把这一项改回出厂默认并立即生效",
@@ -175,9 +238,11 @@ function makeField(f) {
     el("span", { class: "field-default", text: "默认 " + defaultText(f) }),
     btnDft,
   ]);
-  return el("div", { class: "field-block" }, [
+  const node = el("div", { class: "field-block", "data-search": hay }, [
     head, input, el("div", { class: "xs muted", text: f.hint }),
   ]);
+  fieldNodes.set(f.key, node);   // 搜索要在原地藏/显这一块，所以留住节点
+  return node;
 }
 
 function buildForms() {
@@ -192,14 +257,19 @@ function buildForms() {
         if (f) grid.appendChild(makeField(f));
       }
       if (b.fold) {
-        form.appendChild(el("details", { class: "subsection" }, [
+        const wrap = el("details", { class: "subsection" }, [
           el("summary", { class: "small muted", text: b.title + "（点开）" }),
           b.note ? el("div", { class: "xs muted", style: { margin: "8px 0" }, text: b.note }) : null,
           grid,
         ]));
+        form.appendChild(wrap);
+        blocksRegistry.push({ node: wrap, keys: b.keys, group: g.group });
       } else {
-        if (b.title) form.appendChild(el("h3", { class: "sub-title", text: b.title }));
-        form.appendChild(grid);
+        const wrap = el("div", { class: "settings-block" });
+        if (b.title) wrap.appendChild(el("h3", { class: "sub-title", text: b.title }));
+        wrap.appendChild(grid);
+        form.appendChild(wrap);
+        blocksRegistry.push({ node: wrap, keys: b.keys, group: g.group });
       }
     }
     form.appendChild(groupFooter(g.form));
@@ -362,7 +432,11 @@ function renderNav() {
       GROUP_HINT[group] ? el("span", { class: "nav-hint", text: GROUP_HINT[group] }) : null,
     ].filter(Boolean));
     items.push({ btn: btn, pane: pane, group: group });
-    btn.addEventListener("click", () => showGroup(group));
+    // 搜索态下点分组 = 「退出搜索、只看这一组」，所以走 navApi（它负责清搜索框）
+    btn.addEventListener("click", () => {
+      if (searchQuery) navApi.showGroup(group);
+      else showGroup(group);
+    });
     nav.appendChild(btn);
   }
   // 直接操作 DOM 节点（v0.6.0 画像页签事故：包成对象再取属性就点不动了）
@@ -378,6 +452,27 @@ function renderNav() {
   const wanted = String(location.hash || "").replace(/^#/, "");
   const hit = items.some((it) => it.group === wanted);
   showGroup(hit ? wanted : items[0].group);
+  // 搜索态要能临时改「哪些分组亮着」，用完还得能还原回地址栏那一个：
+  // 这里只暴露两个动作，别的地方照旧直接改 DOM 节点（v0.6.0 的教训）。
+  navApi = {
+    showGroup: (group) => {
+      const target = items.some((it) => it.group === group) ? group : items[0].group;
+      searchQuery = "";   // 从搜索结果跳回分组浏览时，搜索框同步清掉，避免两种状态打架
+      const box = byId("settings-search");
+      if (box) box.value = "";
+      for (const item of blocksRegistry) item.node.hidden = false;
+      for (const node of fieldNodes.values()) node.hidden = false;
+      const hint = byId("settings-search-hint");
+      if (hint) hint.textContent = "";
+      showGroup(target);
+    },
+    markHits: (groups) => {
+      for (const it of items) {
+        it.btn.classList.toggle("active", groups.has(it.group));
+        it.btn.classList.toggle("nav-hit", groups.has(it.group));
+      }
+    },
+  };
 }
 
 // ---------------- 主题开关（外观与界面）----------------
@@ -466,6 +561,64 @@ function wireExport() {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
       toast("配置已导出（不含凭据）", "ok");
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+/** 导入配置（F1）：从导出的 JSON 读回可调参数，逐键挑拣后一次性写入。
+ *
+ * 刻意**不新增后端端点**：走现有 PUT /api/settings —— 白名单、语义校验（如 high>low）、
+ * 凭据拒收、写审计这四道保障都在那条路上，另开一个导入口子等于绕开它们。
+ * 所以这里只做两件事：挑出属于可调参数的键、如实报告被忽略的键。
+ */
+function pickTunableFromFile(data) {
+  const src = data && typeof data === "object" ? (data.tunable || data.values || data) : {};
+  const keep = {};
+  const ignored = [];
+  for (const [k, v] of Object.entries(src || {})) {
+    if (FIELDS_BY_KEY.has(k)) keep[k] = v;
+    else ignored.push(k);
+  }
+  return { keep, ignored };
+}
+
+function wireImport() {
+  const btn = byId("btn-import-config");
+  if (!btn) return;
+  // 文件选择器点按钮时才创建：页面里不常驻一个看不见的 input
+  const picker = el("input", { type: "file", accept: "application/json,.json", hidden: true });
+  document.body.appendChild(picker);
+  btn.addEventListener("click", () => picker.click());
+  picker.addEventListener("change", async () => {
+    const file = picker.files && picker.files[0];
+    picker.value = "";   // 允许连续导入同一个文件（否则第二次 change 不再触发）
+    if (!file) return;
+    btn.disabled = true;
+    try {
+      if (file.size > 256 * 1024) throw new Error("文件过大（>256KB），这不像一份设置导出");
+      const parsed = JSON.parse(await file.text());
+      const { keep, ignored } = pickTunableFromFile(parsed);
+      const n = Object.keys(keep).length;
+      if (!n) {
+        toast("这份文件里没有可导入的设置项（只认得可调参数）", "info");
+        return;
+      }
+      const okGo = confirm(
+        "将导入 " + n + " 项可调参数" +
+        (ignored.length ? "（另有 " + ignored.length + " 项不在可调范围，会忽略）" : "") +
+        "。\n\n凭据、Provider、声纹库、逐字稿、纪要都不受影响；语义冲突会被拒绝且不落库。"
+      );
+      if (!okGo) return;
+      const r = await VS.putSettings(keep);
+      currentTunable = r.tunable || currentTunable;
+      if (r.defaults) factoryDefaults = r.defaults;
+      fillForm(currentTunable);
+      const ignoredAll = (r.rejected || []).concat(ignored);
+      toast("已导入 " + n + " 项" + (ignoredAll.length ? "，忽略 " + ignoredAll.length + " 项" : ""), "ok");
     } catch (err) {
       toastError(err);
     } finally {
@@ -1023,6 +1176,45 @@ async function openCallsDialog(projectId) {
 
 // ---------------- ⑤ 磁盘看板与保留策略（T-106）----------------
 
+
+/** 分工程磁盘明细（F7）：光看「工程占 12 GB」没用，得知道是谁占的。
+ *
+ * 只读、可排序的两列小表；点行直接跳该工程。名字查不到的工程（目录还在、DB 记录已删）
+ * 用 id 兜底并标一个「无主」标签 —— 「有个目录没人认领」本身就是要让用户看见的信息。
+ */
+function renderProjectDisk(host, rows) {
+  if (!rows || !rows.length) return;
+  let desc = true;
+  const table = el("table", { class: "list", style: { marginTop: "10px" } });
+  const thead = el("thead", {}, [el("tr", {}, [
+    el("th", { text: "工程" }),
+    el("th", { class: "num sortable", text: "占用 ▾", title: "点一下切换升降序",
+       onclick: () => { desc = !desc; paintRows(); } }),
+  ])]);
+  const tbody = el("tbody");
+  table.append(thead, tbody);
+
+  function paintRows() {
+    const sorted = rows.slice().sort((a, b) => (desc ? b.bytes - a.bytes : a.bytes - b.bytes));
+    const head = thead.querySelector("th.num");
+    if (head) head.textContent = desc ? "占用 ▾" : "占用 ▴";
+    tbody.replaceChildren(...sorted.map((row) => el("tr", {
+      style: { cursor: "pointer" },
+      title: "打开这个工程",
+      onclick: () => { location.href = "/project.html?id=" + encodeURIComponent(row.id); },
+    }, [
+      el("td", {}, [
+        el("div", { class: "small", text: row.name || row.id }),
+        row.name ? null : el("span", { class: "tag", text: "无主目录" }),
+      ].filter(Boolean)),
+      el("td", { class: "num small mono", text: fmtSize(row.bytes) }),
+    ])));
+  }
+  paintRows();
+  host.appendChild(el("div", { class: "xs muted", style: { marginTop: "12px" },
+    text: "按占用降序，最多列 10 个（想清空某个工程，去工程列表导出 .vsproj 后删除）。" }));
+  host.appendChild(table);
+}
 async function loadDisk() {
   const host = byId("disk");
   try {
@@ -1041,6 +1233,7 @@ async function loadDisk() {
     add("导出中转 / 其它", fmtSize((d.tmp_bytes || 0) + (d.other_bytes || 0)));
     add("合计", fmtSize(d.total_bytes));
     host.replaceChildren(dl);
+    renderProjectDisk(host, d.projects);   // F7：知道「谁占的」，清理才有目标
     if (d.over_warn) {
       host.appendChild(el("div", { class: "small", style: { marginTop: "6px", color: "var(--warn)" },
         text: "已超过告警阈值 " + fmtSize(d.warn_bytes) + "：建议清理老派生文件，或导出 .vsproj 后删除不用的工程。" }));
@@ -1135,6 +1328,8 @@ async function main() {
   renderNav();      // 8 个分组：左侧点一下就切，地址栏带 #分组（可直接分享/直达）
   wireTheme();      // 深色 / 浅色 / 跟随系统
   wireExport();
+  wireImport();
+  wireSearch();
   wireResetAll();
   wireDirtyGuard();
   wireCleanup();

@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from src.config import Settings
 from src.storage import db
 from src.storage.files import (
+    MAX_DISK_PROJECT_ROWS,
     ProjectFiles,
     global_disk_stats,
     plan_legacy_cleanup,
@@ -61,6 +62,39 @@ def _mk_project(root: Path, pid: str, n_bytes: int, *, legacy: bool = True) -> P
 
 
 # ---------------- TC-109：统计值与磁盘一致 ----------------
+
+
+def test_disk_projects_breakdown_is_sorted_desc(tmp_path: Path) -> None:
+    """F7：光知道「工程占了多少」没用，得知道是哪个工程占的 —— 降序 + 只认目录。"""
+
+    root = tmp_path / "data"
+    projects = root / "projects"
+    _mk_project(projects, "small", 100)
+    _mk_project(projects, "big", 5000)
+    (projects / "没声音的空目录").mkdir()   # 0 字节的目录也要列（「谁建的？」本身是信息）
+
+    st = global_disk_stats(_settings(root))
+
+    rows = st["projects"]
+    assert [r["id"] for r in rows] == ["big", "small", "没声音的空目录"]  # 降序
+    assert rows[0]["bytes"] >= rows[1]["bytes"] >= rows[2]["bytes"]
+    assert st["projects_count"] == 3
+    assert sum(r["bytes"] for r in rows) <= st["projects_bytes"]
+    # files 层不碰数据库：只回 id，名字由接口层补
+    assert "name" not in rows[0]
+
+
+def test_disk_projects_breakdown_capped_at_ten(tmp_path: Path) -> None:
+    """这一屏是定位大头用的，不是完整清单：只列前 10 个，别把设置页撑爆。"""
+
+    root = tmp_path / "data"
+    projects = root / "projects"
+    for i in range(14):
+        _mk_project(projects, f"p{i:02d}", 100 + i, legacy=False)
+    st = global_disk_stats(_settings(root))
+    assert len(st["projects"]) == MAX_DISK_PROJECT_ROWS == 10
+    assert st["projects_count"] == 14            # 计数仍然是全部
+    assert st["projects"][0]["id"] == "p13"      # 最大的排第一
 
 
 def test_tree_bytes_counts_recursively(tmp_path: Path) -> None:
