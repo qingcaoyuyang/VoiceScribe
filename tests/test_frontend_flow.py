@@ -412,3 +412,33 @@ def test_palette_js_matches_backend() -> None:
     assert front["palette"] == [back.palette_color_at(i) for i in cases["palette"]]
     assert front["distinct"] == [back.distinct_colors(n) for n in cases["distinct"]]
     assert front["suggest"] == [back.suggest_color(x) for x in cases["suggest"]]
+
+
+def test_panel_dialogs_write_back_to_open_dialog() -> None:
+    """T-222：分离质检 / 工程信息两个面板弹窗打开后，页面重渲染必须写回**弹窗容器**。
+
+    回归场景：面板里的动作（复核错分 / 逐个听判）会触发整页 reload()，而 loadAll()
+    末尾会无参调用 renderInfo() + renderSeparation()。若这两个渲染函数只认真实宿主
+    id（#separation / #p-info，都在隐藏节点里），用户点完「复核错分」后弹窗里会原地
+    停住一份旧数据 —— 明明刷新过了，眼前却什么都没变。
+
+    另一处必须钉的是 kind 匹配：loadAll 连着调两个渲染函数，不区分 kind 的话后调用的
+    那个会把用户手上（比如「工程信息」）的弹窗内容换成另一个面板的 HTML。
+    """
+
+    text = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+
+    assert "function activePanelHost(kind)" in text, "面板宿主必须按 kind 匹配"
+    assert 'activePanelHost("separation")' in text, "renderSeparation 要写回分离质检弹窗"
+    assert 'activePanelHost("info")' in text, "renderInfo 要写回工程信息弹窗"
+    # 宿主引用形如 S.panelHost.el，不能再退回裸节点（否则 kind 判断无从谈起）
+    assert "S.panelHost = { kind, el: body }" in text, "打开弹窗时要登记 {kind, el}"
+
+    # 弹窗必须在 onClose 里注销宿主，否则关掉再打开会写进一个已销毁的节点
+    assert "onClose" in text and "S.panelHost = null" in text
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert "opts.onClose" in api, "dialog() 要透传 onClose 收尾钩子"
+    # close() 可能被 Esc / 点遮罩连着触发两次，收尾钩子只能跑一次
+    close_body = api.split("function close() {", 1)[1].split("return { root, box, close }", 1)[0]
+    assert "if (closed) return;" in close_body, "close() 要幂等，否则 onClose 会跑两遍"

@@ -66,6 +66,10 @@ const S = {
   progressPanel: null,
   undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
   costs: null,           // 成本看板（T-143）：本月 AI 花费与预算，用于顶部超预算提示
+  panelHost: null,       // 分离质检 / 工程信息弹窗开着时记 {kind, el}：面板里的动作（复核错分 /
+                         // 听判）会触发整页 reload()，重渲染必须写回那个弹窗容器，否则用户
+                         // 对着弹窗看到的是一份旧数据。带 kind 是因为 loadAll 会同时调两个
+                         // 渲染函数，没有 kind 的话另一个面板会把手上的弹窗内容顶掉。
   filter: { kind: "all", value: null },   // kind: all | speaker | raw | state
   query: "",
 };
@@ -867,15 +871,19 @@ async function waitTask(tid, tries = 75) {
   return null;
 }
 
-/** 面板：组间相似度矩阵 + 拆分建议 + 错分清单 + 听判入口。全部只提示，动手要用户点。 */
-async function renderSeparation() {
-  const host = byId("separation");
+/** 面板：组间相似度矩阵 + 拆分建议 + 错分清单 + 听判入口。全部只提示，动手要用户点。
+ *  v0.14.2：不再占版面，改由顶部「分离质检」按钮点开的弹窗承载 —— host 传弹窗体，
+ *  不传就落到页面里那个隐藏宿主（loadAll 时先渲染一份，按钮 tooltip 要用里面的结论数）。 */
+async function renderSeparation(target) {
+  // 弹窗开着时 S.panelHost 指向那个活着的弹窗容器：面板里的动作会触发整页 reload()，
+  // 重渲染要写回弹窗，否则用户眼前的弹窗会停在旧数据上。
+  const host = target || activePanelHost("separation") || byId("separation");
   if (!host) return;
   const allUids = ((S.transcript && S.transcript.utterances) || []).map((u) => u.id);
 
   const btnRecheck = el("button", { class: "btn xs ghost", text: "复核错分", title: "逐句比对各组中心，标出「这句更像说话人N」（纯本地，不花钱）" });
   const btnListen = el("button", { class: "btn xs", text: "逐个听判" });
-  // 标题由外层 <details> 的 summary 承担，这里只放动作，避免「分离质检」出现两次
+  // v0.14.2：面板改成弹窗后没有 summary 承载标题了，这里补一行说明文字
   const head = el("div", { class: "row", style: { marginTop: "2px" } }, [
     el("span", { class: "small muted", text: "只提示、不动手：复核要你自己点。" }),
     el("span", { class: "spacer", style: { flex: "1" } }),
@@ -885,11 +893,13 @@ async function renderSeparation() {
   const flagged = ((S.transcript && S.transcript.utterances) || []).filter((u) => u.recheck_flag);
   const q = pendingCards();
   const nodes = [head];
-  // 折叠着也能看出「有没有事」：疑似错分多少句、多少组待听判
-  const hint = byId("separation-hint");
-  if (hint) {
-    hint.textContent = (flagged.length || q.length)
-      ? "疑似错分 " + flagged.length + " 句 · 待听判 " + q.length + " 组"
+  // 按钮上也要能一眼看出「有没有事」：疑似错分多少句、多少组待听判
+  const sepBtn = byId("btn-separation");
+  if (sepBtn) {
+    sepBtn.textContent = (flagged.length || q.length) ? "分离质检 •" : "分离质检";
+    sepBtn.classList.toggle("tint-warn", Boolean(flagged.length || q.length));
+    sepBtn.title = (flagged.length || q.length)
+      ? "疑似错分 " + flagged.length + " 句 · 待听判 " + q.length + " 组（点开看清单）"
       : "组间相似度矩阵 · 暂无异常";
   }
 
@@ -946,7 +956,8 @@ async function renderSeparation() {
       });
       t.appendChild(tr);
     });
-    nodes.push(t);
+    // 说话人一多矩阵就超宽：给个横向滚动容器，别把姓名挤成竖排单字
+    nodes.push(el("div", { class: "sep-matrix" }, [t]));
   }
 
   // ③ 拆分建议（T-112）
@@ -1039,7 +1050,10 @@ async function reassignToRaw(u, target) {
   } catch (err) { toastError(err); }
 }
 
-function renderInfo() {
+/** 工程信息（v0.14.2：改由顶部「工程信息」按钮点开的弹窗承载，传 target 即渲染进弹窗）。 */
+function renderInfo(target) {
+  // 同 renderSeparation：优先写回还开着的弹窗容器，其次页面里的隐藏宿主。
+  const host = target || activePanelHost("info") || byId("p-info");
   const p = S.project;
   const st = S.transcript ? S.transcript.stats : p.stats;
   const ms = S.transcript ? S.transcript.match_states : {};
@@ -1066,12 +1080,13 @@ function renderInfo() {
     kv.appendChild(el("dt", { text: k }));
     kv.appendChild(el("dd", { text: String(v) }));
   }
-  // 标题由外层 <details> 的 summary 承担，这里不再重复一个 h2
+  // v0.14.2：面板挪进弹窗后没有 summary 承载标题，副标题从弹窗标题区之外消失
   const nodes = [kv];
-  const infoHint = byId("info-hint");
-  if (infoHint) {
-    infoHint.textContent = fmtDur(p.duration_ms) + " · " + (st ? st.utterance_count + " 句" : "—") +
-      " · " + (st ? st.speaker_count + " 人" : "—");
+  // 按钮 tooltip 顺带报一句概览，不用点开也知道规模
+  const infoBtn = byId("btn-info");
+  if (infoBtn) {
+    infoBtn.title = "时长 " + fmtDur(p.duration_ms) + " · " + (st ? st.utterance_count + " 句" : "—") +
+      " · " + (st ? st.speaker_count + " 人" : "—") + " · 点开看费用 / 磁盘占用";
   }
 
   // 阶段耗时（T-142）：数据来自 stage_<n>.json；S4 之前的老工程没有耗时，就整块不显示
@@ -1097,7 +1112,7 @@ function renderInfo() {
         "（不含排队等待；老工程在 S4 之前没记耗时）" }),
     );
   }
-  byId("p-info").replaceChildren(...nodes);
+  if (host) host.replaceChildren(...nodes);
 }
 
 // ---------------- 播放器 + 色块 ----------------
@@ -1303,25 +1318,39 @@ function openReplaceDialog() {
   setTimeout(() => findIn.focus(), 60);
   return d;
 }
-/** 「更多 ▾」菜单：点开/收起，点空白或按 Esc 关闭。 */
-function wireMoreMenu() {
-  const btn = byId("btn-more");
-  const menu = byId("more-menu");
-  if (!btn || !menu) return;
-  const close = () => {
-    menu.classList.add("hidden");
-    btn.setAttribute("aria-expanded", "false");
-  };
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const open = menu.classList.toggle("hidden");
-    btn.setAttribute("aria-expanded", String(!open));
+/** 当前开着的面板弹窗（kind: "separation" | "info"），没有就返回 null。
+  * loadAll() 会连着调 renderInfo() 和 renderSeparation()，所以必须按 kind 匹配，
+  * 否则后调用的那个会把手上的弹窗内容换成另一个面板的内容。 */
+function activePanelHost(kind) {
+  return S.panelHost && S.panelHost.kind === kind ? S.panelHost.el : null;
+}
+
+/** 分离质检 / 工程信息（v0.14.2）：两个按钮，各自点开一个弹窗。
+ *  这两个面板不再常驻版面（用户反馈它们占掉大半屏），但仍要「点开就有内容」：
+ *  打开时用当前数据重新渲染一遍（renderSeparation / renderInfo 都支持传宿主），
+ *  关掉就随弹窗一起消失 —— 页面里那两个隐藏宿主只是默认落点，也供 loadAll 预热。 */
+function wirePanelDialogs() {
+  /** 打开面板弹窗：登记 S.panelHost（reload 时写回这里），关闭时注销。 */
+  function openPanel(kind, title, body, render) {
+    S.panelHost = { kind, el: body };
+    dialog(title, body, { wide: true, onClose: () => { if (activePanelHost(kind)) S.panelHost = null; } });
+    render(body);
+  }
+  const sepBtn = byId("btn-separation");
+  if (sepBtn) sepBtn.addEventListener("click", () => {
+    const body = el("div", {}, [el("div", { class: "small muted", text: "加载中…" })]);
+    openPanel("separation", "分离质检", body,
+      (shell) => renderSeparation(shell).catch((err) => {
+        shell.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
+          text: "读取失败：" + (err && err.message ? err.message : err) }));
+      }));
   });
-  menu.addEventListener("click", close);
-  document.addEventListener("click", (e) => {
-    if (!menu.classList.contains("hidden") && !menu.contains(e.target) && e.target !== btn) close();
+
+  const infoBtn = byId("btn-info");
+  if (infoBtn) infoBtn.addEventListener("click", () => {
+    const body = el("div", {});
+    openPanel("info", "工程信息", body, renderInfo);
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 }
 
 function wireHeader() {
@@ -1484,7 +1513,7 @@ function wireHeader() {
     } catch (err) { toastError(err); } finally { btn.disabled = false; }
   });
 
-  wireMoreMenu();
+  wirePanelDialogs();
   // 说话人栏：工具栏按钮与栏内「收起」都走同一个开关（口径一致）
   byId("btn-toggle-rail").addEventListener("click", () => setRailOpen(!railOpen()));
   byId("btn-rail-hide").addEventListener("click", () => setRailOpen(false));

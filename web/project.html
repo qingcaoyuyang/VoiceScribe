@@ -21,33 +21,28 @@
   </header>
 
   <main class="wrap wrap-wide">
-    <div class="page-head ph-stacked">
-      <!-- 标题行：标题/副标题占满，状态标签靠右。分两行是刻意的：
-           以前 9 个按钮挤成一行，窄屏时按钮里的中文被压成竖排单字。 -->
-      <div class="ph-row ph-title">
-        <a class="btn ghost sm" href="/">← 返回</a>
-        <div class="ph-name">
-          <h1 id="p-name">加载中…</h1>
-          <p class="sub" id="p-sub"></p>
-        </div>
-        <span id="p-status" class="ph-status"></span>
+    <div class="page-head ph-head">
+      <!-- v0.14.2：一行放下 = 返回 + 工程名/副标题 + 状态标签 + 全部动作按钮。
+           按钮不再单独占一行，也不再折进「更多」菜单 —— 直接用工程名后面的空白区。
+           空间不够时整行自动换行，但每个按钮内部禁止折行（中文被压成竖排单字是历史高频 bug）。 -->
+      <a class="btn ghost back-btn" href="/" title="回到工程列表">← 返回</a>
+      <div class="ph-name">
+        <h1 id="p-name">加载中…</h1>
+        <p class="sub" id="p-sub"></p>
       </div>
-      <!-- 动作行：只留最常用的三个，其余收进「更多」。按钮一律不折行。 -->
-      <div class="ph-row ph-actions">
+      <span id="p-status" class="ph-status"></span>
+      <div class="ph-actions">
         <button class="btn primary sm" id="btn-export-transcript" title="导出逐字稿：可在弹窗里选 txt / pdf / docx / srt / vtt">导出逐字稿</button>
         <button class="btn ghost sm" id="btn-notes" title="用你自己的大模型把逐字稿整理成会议纪要">纪要</button>
-        <button class="btn ghost sm" id="btn-rematch">重新认名</button>
-        <div class="menu-wrap">
-          <button class="btn ghost sm" id="btn-more" type="button" aria-haspopup="true" aria-expanded="false">更多 ▾</button>
-          <div class="menu hidden" id="more-menu">
-            <button class="menu-item" id="btn-replace" type="button" title="批量替换逐字稿文本（如 尹总→颖总）">批量替换文字</button>
-            <button class="menu-item" id="btn-glossary" type="button" title="术语表（热词）：提高人名/专有名词的识别率">术语表（热词）</button>
-            <button class="menu-item" id="btn-export" type="button" title="导出工程包（.vsproj）：换一台机器也能继续用">导出工程包</button>
-            <button class="menu-item" id="btn-open-dir" type="button" title="在 Finder 中打开工程目录">打开工程目录</button>
-            <button class="menu-item" id="btn-rename" type="button">改工程名</button>
-            <button class="menu-item danger" id="btn-delete" type="button">删除工程</button>
-          </div>
-        </div>
+        <button class="btn ghost sm" id="btn-rematch" title="重跑一次声纹认名（库里新增了声纹之后常用）">重新认名</button>
+        <button class="btn ghost sm" id="btn-separation" type="button" title="组间相似度矩阵 · 疑似错分清单">分离质检</button>
+        <button class="btn ghost sm" id="btn-info" type="button" title="时长 / 句数 / 费用 / 磁盘占用">工程信息</button>
+        <button class="btn ghost sm" id="btn-replace" type="button" title="批量替换逐字稿文本（如 尹总→颖总）">批量替换文字</button>
+        <button class="btn ghost sm" id="btn-glossary" type="button" title="术语表（热词）：提高人名/专有名词的识别率">术语表（热词）</button>
+        <button class="btn ghost sm" id="btn-export" type="button" title="导出工程包（.vsproj）：换一台机器也能继续用">导出工程包</button>
+        <button class="btn ghost sm" id="btn-open-dir" type="button" title="在 Finder 中打开工程目录">打开工程目录</button>
+        <button class="btn ghost sm" id="btn-rename" type="button">改工程名</button>
+        <button class="btn ghost sm tint-bad" id="btn-delete" type="button" title="删除工程及其音频、逐字稿（不可撤销）">删除工程</button>
       </div>
     </div>
 
@@ -84,14 +79,18 @@
         </section>
 
         <section class="card" style="margin-top:14px;">
-          <div class="filters" id="filters"></div>
-          <div class="row" style="margin-bottom:10px;">
-            <input type="text" id="q" placeholder="搜索逐字稿内容…" style="flex:1;min-width:200px;" />
-            <span class="small muted" id="q-info"></span>
-            <!-- T-201：按行编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
-                 逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。 -->
-            <button class="btn sm" id="btn-range-assign"
-              title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人"># 按编码区间改派</button>
+          <!-- v0.14.2：搜索框与「按编码区间改派」并入筛选标签同一行，省掉一整行高度。
+               标签多到换行时，工具区整块会自己落到下一行（flex-wrap）。 -->
+          <div class="filter-row">
+            <div class="filters" id="filters"></div>
+            <div class="filter-tools">
+              <input type="text" id="q" placeholder="搜索逐字稿内容…" />
+              <span class="small muted" id="q-info"></span>
+              <!-- T-201：按行编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
+                   逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。 -->
+              <button class="btn sm" id="btn-range-assign"
+                title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人"># 按编码区间改派</button>
+            </div>
           </div>
           <!-- 多选批量条（T-104）：只在真正勾了句子时出现，没选中就不占地方 -->
           <div class="row hidden" id="bulk-bar" style="margin-bottom:10px;gap:6px;">
@@ -108,23 +107,10 @@
           <div class="small muted" style="margin-top:8px;" id="t-foot"></div>
         </section>
 
-        <!-- 分离质检与工程信息从右侧栏搬到这里：它们不是随时要盯的东西，
-             折叠起来后逐字稿能占满宽度，点开才展开。 -->
-        <details class="card sub-card" id="separation-card">
-          <summary class="sub-card-head">
-            <span class="sub-card-title">分离质检</span>
-            <span class="small muted" id="separation-hint">组间相似度矩阵 · 疑似错分清单</span>
-          </summary>
-          <div id="separation"></div>
-        </details>
-
-        <details class="card sub-card" id="info-card">
-          <summary class="sub-card-head">
-            <span class="sub-card-title">工程信息</span>
-            <span class="small muted" id="info-hint">时长 / 句数 / 费用 / 磁盘占用</span>
-          </summary>
-          <div id="p-info"></div>
-        </details>
+        <!-- v0.14.2：分离质检与工程信息不再占版面 —— 顶部各有一个按钮，点开弹窗看。
+             这两个宿主平时隐藏，只作为 JS 渲染的默认落点（弹窗里会渲染到弹窗体内）。 -->
+        <div class="hidden" id="separation"></div>
+        <div class="hidden" id="p-info"></div>
       </div>
 
       <!-- 右：说话人卡片（可整栏收起，见 #btn-toggle-rail） -->

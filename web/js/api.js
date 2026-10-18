@@ -570,10 +570,16 @@ export function dialog(titleText, bodyNode, opts = {}) {
   root.addEventListener("mousedown", (e) => {
     if (e.target === root && opts.dismissable !== false) close();
   });
+  let closed = false;
   function close() {
+    if (closed) return;   // Esc + 点遮罩可能连着触发，收尾钩子只该跑一次
+    closed = true;
     document.removeEventListener("keydown", onKey);
     root.classList.remove("show");
     setTimeout(() => root.remove(), 200);
+    // onClose：调用方借它做收尾（例如把「面板当前挂在哪个弹窗里」的引用清掉，
+    // 见 project.js 的 S.panelHost —— 页面重渲染时才知道该写回哪儿）。
+    if (typeof opts.onClose === "function") opts.onClose();
   }
   return { root, box, close };
 }

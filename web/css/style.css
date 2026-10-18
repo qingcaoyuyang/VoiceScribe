@@ -182,49 +182,55 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
 .page-head { display: flex; align-items: flex-end; gap: 14px; margin-bottom: 16px; }
 .page-head .spacer { flex: 1; }
 
-/* ---------- 工程详情页头：标题行 + 动作行（v0.14.0 紧凑化）----------
-   以前 9 个动作按钮和标题挤在同一行，窄屏时 flex 会把按钮里的中文压成竖排单字
-   （「导出逐字稿」变四行）。现在固定两行：第一行标题+状态，第二行动作，
-   动作行里只有 3 个常驻按钮，其余进「更多」菜单。 */
-.page-head.ph-stacked { display: block; margin-bottom: 12px; }
-.ph-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.ph-title { align-items: flex-start; }
-.ph-title .ph-name { flex: 1; min-width: 0; }
-.ph-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ph-title .sub { margin: 0; }
-/* 状态标签允许换行（它本身是多个小徽章），但不许把单个徽章压成竖排 */
-.ph-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-.ph-actions { margin-top: 10px; row-gap: 8px; }
-/* 动作按钮一律不折行：中文在窄容器里被压成竖排是历史高频 bug */
+/* ---------- 工程详情页头：单行紧凑（v0.14.2）----------
+   一行放下 = 返回｜工程名 + 副标题｜状态标签｜全部动作按钮。按钮直接吃掉工程名后面的
+   空白区，既不单独占一行，也不折进「更多」菜单（用户明确要求按钮不收缩）。宽度不够时
+   整行换行，但单个按钮内部禁止折行 —— 中文被 flex 压成竖排单字是本项目的历史高频 bug。 */
+.page-head.ph-head { align-items: flex-start; margin-bottom: 12px; row-gap: 8px; }
+/* 返回按钮：刻意和「工程名 + 副标题」等高（align-self: stretch 撑着同一条 flex 行），
+   带底纹和上下渐变，点下去有一格位移 —— 它是高频动作，做高做明显才压得住右边的标题块。 */
+.page-head .back-btn {
+  align-self: stretch; flex: 0 0 auto;
+  padding: 2px 16px; font-size: 15px; font-weight: 650; border-radius: 10px;
+  white-space: nowrap;
+  background: linear-gradient(180deg, var(--panel-2), var(--bg-soft));
+  border-color: var(--edge);
+}
+.page-head .back-btn:hover:not(:disabled) { filter: brightness(1.22); }
+.ph-name { flex: 1 1 260px; min-width: 0; }
+.ph-name h1 { margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-name .sub { margin: 0; font-size: 12.5px; }
+/* 状态标签：本身是若干小徽章，可以整体换行，但每个徽章不许被压成竖排 */
+.ph-status {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  align-self: center; flex: 0 1 auto; min-width: 0; justify-content: flex-end;
+}
+/* 动作区：接在状态标签后面（就是工程名右侧那片空白）。挤不下就整体落到下一行，
+   既不缩进菜单也不隐藏任何按钮。 */
+.ph-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  flex: 0 1 auto; min-width: 0; margin-left: auto;
+}
 .ph-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+/* 按钮的语义色：按钮平铺之后要靠颜色区分「有异常」和「破坏性动作」 */
+.btn.tint-warn { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.45); }
+.btn.tint-bad { color: var(--bad); }
+.btn.tint-bad:hover:not(:disabled) { border-color: var(--bad); background: rgba(239, 68, 68, 0.10); }
 
-/* 「更多」下拉：点开才出现，点空白/选完即收 */
-.menu-wrap { position: relative; flex: 0 0 auto; }
-.menu {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60;
-  min-width: 176px; padding: 6px;
-  background: var(--panel); border: 1px solid var(--line);
-  border-radius: 10px; box-shadow: var(--shadow);
-  display: flex; flex-direction: column; gap: 2px;
-}
-.menu-item {
-  appearance: none; border: 1px solid transparent; background: transparent;
-  color: var(--text); text-align: left; font: inherit; font-size: 13px;
-  padding: 7px 10px; border-radius: 7px; cursor: pointer; white-space: nowrap;
-}
-.menu-item:hover:not(:disabled) { background: var(--panel-2); }
-.menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
-.menu-item.danger { color: var(--bad); }
-.menu-item.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.12); }
+/* 分离质检的组间相似度矩阵：说话人多的时候必然超宽，横向滚动 + 姓名不折行 */
+.sep-matrix { overflow-x: auto; margin-top: 8px; }
+.sep-matrix th { white-space: nowrap; }
 
-@media (max-width: 720px) {
-  .ph-title { align-items: center; }
-  .ph-status { justify-content: flex-start; }
-  /* 窄屏（含内置预览窗 ~394px）下工程名宁可折成两行，也不要被截成「AIOS周会 实时录…」 */
-  .ph-title h1 { white-space: normal; overflow: visible; }
-  /* 窄屏重排：第一行「返回 + 状态」，第二行标题与副标题占满 —— 否则「← 返回」会被
-     挤到标题和副标题中间，看起来像标题的一部分。 */
-  .ph-title .ph-name { order: 3; flex-basis: 100%; }
+/* 窄屏（含内置预览窗约 400px）：标题独占一行，返回与状态在第一行，动作区整体下沉 ——
+   否则工程名会被 11 个按钮挤成「AIOS周会 实时录…」。 */
+@media (max-width: 900px) {
+  .page-head.ph-head { align-items: center; }
+  .page-head .back-btn { align-self: auto; padding: 4px 11px; font-size: 13px; }
+  .ph-name { flex: 1 1 100%; order: 3; }
+  .ph-status { order: 2; margin-left: auto; }
+  .ph-actions { order: 4; flex-basis: 100%; margin-left: 0; }
+  /* 窄屏下工程名宁可折成两行，也不要被截成「…」 */
+  .ph-name h1 { white-space: normal; overflow: visible; }
 }
 
 .grid { display: grid; gap: 14px; }
@@ -386,7 +392,18 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .rate { font-size: 12.5px; color: var(--muted); }
 
 /* ---------- 筛选条 ---------- */
+/* 注意：.filters 在工程列表页是三条竖着排的（标签/状态/视图），margin 不能去掉；
+   工程详情页要用「标签 + 搜索框同一行」，在那里由 .filter-row .filters 单独把边距收平。 */
 .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+/* 第一行：标签 + 右侧工具区（搜索 / 命中数 / 按编码区间改派）；工具区放不下就整块下沉 */
+.filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 12px 0 10px; }
+.filter-row .filters { flex: 1 1 auto; min-width: 0; margin: 0; }
+.filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; margin-left: auto; }
+.filter-tools input[type="text"] { width: 210px; min-width: 150px; }
+@media (max-width: 900px) {
+  .filter-tools { flex-basis: 100%; margin-left: 0; }
+  .filter-tools input[type="text"] { flex: 1; width: auto; }
+}
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 10px; border-radius: 999px; cursor: pointer;
