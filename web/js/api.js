@@ -103,6 +103,11 @@ export const VS = {
   importAudio: (pid, form) => api.postForm(`/api/projects/${pid}/import-audio`, form),
   /** PATCH 白名单：name / hotwords / scene（后端校验，见 routes_projects）。 */
   patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
+  // ---- 全局术语表（v0.16.0）：**整个系统一套**，设置页与工程页读写的是同一份 ----
+  /** 全系统术语表（按下发顺序）。*/
+  glossary: () => api.get("/api/glossary"),
+  /** 整组覆盖：提交的是最终集合（不是差量），返回落库后的全表。 */
+  putGlossary: (terms) => api.put("/api/glossary", { terms }),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
   importProject: (form) => api.postForm("/api/projects/import", form),
   /** 工程合并（T-212）：project_ids 的顺序即合并顺序，第一个工程名成为新工程名。 */

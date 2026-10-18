@@ -396,9 +396,9 @@ function openRangeDialog() {
     const action = actSel.value;
     if (action === "assign" && !lib.length) { toast("声纹库为空：先给某人建档", "error"); return; }
     if (action === "assign" && !spkSel.value) { toast("先选一个人", "error"); return; }
-    const label = action === "assign" ? "按编码区间改派"
-      : (action === "confirm" ? "按编码区间确认"
-        : (action === "no_need" ? "按编码区间标无需识别" : "按编码区间撤销认名"));
+    const label = action === "assign" ? "批量改派"
+      : (action === "confirm" ? "批量确认"
+        : (action === "no_need" ? "批量标无需识别" : "批量撤销认名"));
     d.close();
     await bulkReassignRange(f, t, action, action === "assign" ? spkSel.value : undefined, label);
   });
@@ -417,7 +417,7 @@ function openRangeDialog() {
   body.appendChild(spkWrap);
   body.appendChild(preview);
 
-  const d = dialog("按编码区间批量改派", body, {
+  const d = dialog("批量改派", body, {
     footer: [
       el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
       btn,
@@ -896,7 +896,11 @@ async function renderSeparation(target) {
   // 按钮上也要能一眼看出「有没有事」：疑似错分多少句、多少组待听判
   const sepBtn = byId("btn-separation");
   if (sepBtn) {
-    sepBtn.textContent = (flagged.length || q.length) ? "分离质检 •" : "分离质检";
+    // v0.16.0：这个按钮已折进「更多 ⋯」下拉，内部是 mi-label + mi-desc 两个 span。
+    // 直接写 textContent 会把这两个 span 一起冲掉（下拉项就退化成一行裸文字、样式全丢）。
+    // 只改标签那个 span；找不到才退回整体赋值（比如将来它又被挪回平铺按钮区）。
+    const sepLabel = sepBtn.querySelector(".mi-label") || sepBtn;
+    sepLabel.textContent = (flagged.length || q.length) ? "分离质检 •" : "分离质检";
     sepBtn.classList.toggle("tint-warn", Boolean(flagged.length || q.length));
     sepBtn.title = (flagged.length || q.length)
       ? "疑似错分 " + flagged.length + " 句 · 待听判 " + q.length + " 组（点开看清单）"
@@ -1353,49 +1357,108 @@ function wirePanelDialogs() {
   });
 }
 
-function wireHeader() {
-  // 导出逐字稿（第 3 项优化）：顶部只留一个入口，点开再选格式。
-  // 后端五个格式一直在（routes_transcript.py:499-600），文件名由后端 content-disposition 下发。
-  const EXPORT_FORMATS = [
-    { fmt: "txt", label: "TXT 纯文本", desc: "只要文字，适合复制到聊天/邮件里" },
-    { fmt: "pdf", label: "PDF 文档", desc: "排版好的正式文档，适合打印或转发" },
-    { fmt: "docx", label: "Word 文档", desc: "同事可以继续批注、修改" },
-    { fmt: "srt", label: "SRT 字幕", desc: "带时间轴，给视频剪辑软件用" },
-    { fmt: "vtt", label: "VTT 字幕", desc: "带时间轴，给网页播放器用" },
-  ];
-  byId("btn-export-transcript").addEventListener("click", () => {
-    const list = el("div", { style: { display: "grid", gap: "8px" } });
-    const body = el("div", {}, [
-      el("p", { class: "sub", style: { margin: "0 0 10px" }, text: "选择要导出的格式（文件名会自动带上工程名）：" }),
-      list,
-    ]);
-    const d = dialog("导出逐字稿", body);
-    for (const f of EXPORT_FORMATS) {
-      const btn = el("button", {
-        class: "btn ghost",
-        style: { display: "block", width: "100%", textAlign: "left", whiteSpace: "normal" },
-      }, [
-        el("b", { text: f.label }),
-        el("span", { class: "sub", style: { display: "block" }, text: f.desc }),
-      ]);
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        const label = btn.textContent;
-        btn.textContent = "导出中…";
-        try {
-          const { blob, filename } = await VS.exportTranscript(PID, f.fmt);
-          saveBlob(blob, filename);
-          toast("已导出逐字稿 " + filename, "ok");
-          d.close();
-        } catch (err) {
-          toastError(err);
-          btn.disabled = false;
-          btn.textContent = label;
-        }
-      });
-      list.appendChild(btn);
-    }
+/** 关掉全部下拉（except 那个除外）。菜单是「点一下、选一项」的临时层，不是常驻面板。 */
+function closeMenus(except) {
+  for (const wrap of document.querySelectorAll(".menu-wrap")) {
+    if (wrap === except) continue;
+    const panel = wrap.querySelector(".menu-panel");
+    const trig = wrap.querySelector("[aria-haspopup]");
+    if (panel) panel.hidden = true;
+    if (trig) trig.setAttribute("aria-expanded", "false");
+  }
+}
+
+/** 页头下拉（v0.16.0）：导出 ▾ / 更多 ⋯ 共用一个极简 popup。
+ *
+ *  为什么不用原生 <details>：它在「点面板里的按钮」时会连带收起，而我们要的是
+ *  「点完一项再收」。所以自己实现：触发按钮向前 toggle，面板点击不冒泡到 document，
+ *  document 上装**一份**全局监听负责「点外部 / Esc 关全部」（wireHeader 只跑一次）。
+ *
+ *  为什么把 5 个导出格式写在 HTML 里而不是 JS 生成：静态节点能被
+ *  tests/test_frontend_flow.py 的 byId 契约扫到，也让「页面上一共有哪些导出」不必
+ *  读 JS 才知道 —— JS 只负责按 data-fmt 绑动作。
+ */
+function wireMenus() {
+  const wraps = Array.from(document.querySelectorAll(".menu-wrap"));
+  for (const wrap of wraps) {
+    const trig = wrap.querySelector("[aria-haspopup]");
+    const panel = wrap.querySelector(".menu-panel");
+    if (!trig || !panel) continue;
+    trig.addEventListener("click", (e) => {
+      e.stopPropagation();                  // 别让这一次点击立刻被「点外部关闭」吃掉
+      const wasOpen = !panel.hidden;
+      closeMenus();                         // 两个菜单同时只开一个
+      if (!wasOpen) { panel.hidden = false; trig.setAttribute("aria-expanded", "true"); }
+    });
+    panel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      // 点完一项就收起来 —— 但动作本身已经在上面的监听里跑完了（冒泡顺序在后）
+      if (e.target.closest(".menu-item")) closeMenus();
+    });
+  }
+  document.addEventListener("click", () => closeMenus());
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+
+  // 导出逐字稿（第 3 项优化）：顶部只留一个入口，展开后选格式。
+  // 后端五个格式一直在（routes_transcript.py），文件名由后端 content-disposition 下发。
+  for (const item of document.querySelectorAll("#menu-export-formats [data-fmt]")) {
+    item.addEventListener("click", async () => {
+      const fmt = item.getAttribute("data-fmt");
+      const label = item.querySelector(".mi-label");
+      const original = label ? label.textContent : "";
+      item.disabled = true;
+      if (label) label.textContent = "导出中…";
+      try {
+        const { blob, filename } = await VS.exportTranscript(PID, fmt);
+        saveBlob(blob, filename);
+        toast("已导出逐字稿 " + filename, "ok");
+      } catch (err) {
+        toastError(err);
+      } finally {
+        item.disabled = false;
+        if (label) label.textContent = original;
+      }
+    });
+  }
+}
+
+/** 改工程名（v0.16.0）：不再占一个按钮 —— **双击页头标题**即为入口。 */
+function openRenameDialog() {
+  const cur = (S.project && S.project.name) || "";
+  const input = el("input", { type: "text", style: { width: "100%" } });
+  input.value = cur;
+  const body = el("div", {}, [el("label", { class: "field" }, [el("span", { text: "工程名" }), input])]);
+  const btnSave = el("button", { class: "btn primary", text: "保存" });
+  const d = dialog("改工程名", body, {
+    footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
   });
+  const submit = async () => {
+    const v = input.value.trim();
+    if (!v) { toast("名称不能为空", "error"); return; }
+    if (v === cur) { d.close(); return; }   // 没改就别白跑一趟接口
+    btnSave.disabled = true;
+    try {
+      await VS.patchProject(PID, { name: v });
+      d.close();
+      toast("已改名", "ok");
+      await reload();
+    } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
+  };
+  btnSave.addEventListener("click", submit);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+  setTimeout(() => { input.focus(); input.select(); }, 60);
+}
+
+function wireHeader() {
+  wireMenus();
+
+  // 改工程名：v0.16.0 起不再占一个按钮 —— **双击标题**直接改（用户原话
+  // 「该工程名没必要了，直接双击标题即可让用户更改，更直接」）。
+  // 状态标签里的 ❓ 等元素在 #p-status 里，不在标题上，因此不会被误触。
+  byId("p-name").addEventListener("dblclick", openRenameDialog);
+
+  // 删除工程：不在这里了 —— 列表页每张卡片都有删除入口（list.js: btnDel），
+  // 在工程内部点「删除自己」既容易误触，也和列表页重复。
 
   // 重新认名（T-199 升级）：点一下先给「全工程 vs 声纹库」的匹配分析（只读 · ¥0），
   // 每个说话人一段降序排行，用户可以直接在弹窗里按排行指定归属。弹窗底部的
@@ -1404,7 +1467,9 @@ function wireHeader() {
     const autoRematch = async () => {
       const btn = byId("btn-rematch");
       btn.disabled = true;
-      btn.textContent = "认名中…";
+      // 同 btn-separation：这是「更多 ⋯」里的菜单项，只有 mi-label 该被改文案
+      const label = btn.querySelector(".mi-label") || btn;
+      label.textContent = "认名中…";
       try {
         const r = await VS.rematch(PID);
         const states = r.states || {};
@@ -1419,7 +1484,7 @@ function wireHeader() {
         toastError(err);
       } finally {
         btn.disabled = false;
-        btn.textContent = "重新认名";
+        label.textContent = "重新认名";
       }
     };
     openMatchAnalysisDialog({
@@ -1432,8 +1497,11 @@ function wireHeader() {
 
   byId("btn-export").addEventListener("click", async () => {
     const btn = byId("btn-export");
+    // 菜单项里有两个 span（标签 + 说明），textContent 会把它们一起冲掉 —— 只换标签那个
+    const label = byId("export-pkg-label");
+    const original = label ? label.textContent : "";
     btn.disabled = true;
-    btn.textContent = "打包中…";
+    if (label) label.textContent = "打包中…";
     try {
       const { blob, filename } = await VS.exportProject(PID);
       saveBlob(blob, filename);
@@ -1442,54 +1510,8 @@ function wireHeader() {
       toastError(err);
     } finally {
       btn.disabled = false;
-      btn.textContent = "导出工程包";
+      if (label) label.textContent = original;
     }
-  });
-
-  byId("btn-rename").addEventListener("click", async () => {
-    const input = el("input", { type: "text", style: { width: "100%" } });
-    input.value = S.project.name;
-    const body = el("div", {}, [el("label", { class: "field" }, [el("span", { text: "工程名" }), input])]);
-    const btnSave = el("button", { class: "btn primary", text: "保存" });
-    const d = dialog("改工程名", body, {
-      footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],
-    });
-    const submit = async () => {
-      const v = input.value.trim();
-      if (!v) { toast("名称不能为空", "error"); return; }
-      btnSave.disabled = true;
-      try {
-        await VS.patchProject(PID, { name: v });
-        d.close();
-        toast("已改名", "ok");
-        await reload();
-      } catch (err) { toastError(err); } finally { btnSave.disabled = false; }
-    };
-    btnSave.addEventListener("click", submit);
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-    setTimeout(() => { input.focus(); input.select(); }, 60);
-  });
-
-  byId("btn-delete").addEventListener("click", async () => {
-    const p = S.project;
-    const body = el("div", {}, [
-      el("p", { text: "将删除工程「" + p.name + "」及其音频、逐字稿、任务记录。" }),
-      el("p", { class: "small muted",
-        text: "声纹库里已建档的人员会保留（全局库，跨工程复用）。此操作不可撤销，建议先导出一份 .vsproj。" }),
-    ]);
-    const btnDel = el("button", { class: "btn bad", text: "确认删除" });
-    const d = dialog("删除工程", body, {
-      dismissable: false,
-      footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnDel],
-    });
-    btnDel.addEventListener("click", async () => {
-      btnDel.disabled = true;
-      try {
-        await VS.deleteProject(PID, true);
-        toast("已删除", "ok");
-        setTimeout(() => { location.href = "/"; }, 500);
-      } catch (err) { toastError(err); btnDel.disabled = false; }
-    });
   });
 
   // 批量替换（优化点3）：全工程或当前筛选说话人范围内，子串批量改字
@@ -1498,9 +1520,11 @@ function wireHeader() {
   // 纪要（T-129）：用自备 Provider 把逐字稿整理成摘要/议题/决议/行动项
   byId("btn-notes").addEventListener("click", () => openNotesDialog());
 
-  // 术语表（T-102）：热词随下次转写请求带给云端 ASR，提升专有名词命中率
+  // 术语表（T-102 / v0.16.0）：热词下次转写时随请求带给云端 ASR。
+  // 现在是**全系统一套**（用户在工程里看到什么词、设置页看到的就是同一份），
+  // 所以这里不再按 pid 存，只是「在工程上下文里顺手编辑一下全局表」。
   byId("btn-glossary").addEventListener("click", () => openGlossaryDialog({
-    pid: PID, name: S.project.name, hotwords: S.project.hotwords || [], onSaved: reload,
+    name: S.project.name, onSaved: reload,
   }));
 
   // 打开工程目录（优化点5）：返回路径 + macOS 下在 Finder 中显示

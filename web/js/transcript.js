@@ -184,7 +184,7 @@ export function createTranscript(o) {
       head.appendChild(el("span", {
         class: "utt-no",
         text: "#" + u.no,
-        title: "第 " + u.no + " 句（全工程顺序号）· 可用「按编码区间改派」批量改",
+        title: "第 " + u.no + " 句（全工程顺序号）· 可用「批量改派」按编码区间批量改",
       }));
     }
     head.appendChild(el("span", { class: "utt-time", text: fmtClock(u.start_ms) }));

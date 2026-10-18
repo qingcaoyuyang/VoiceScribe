@@ -182,55 +182,111 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
 .page-head { display: flex; align-items: flex-end; gap: 14px; margin-bottom: 16px; }
 .page-head .spacer { flex: 1; }
 
-/* ---------- 工程详情页头：单行紧凑（v0.14.2）----------
-   一行放下 = 返回｜工程名 + 副标题｜状态标签｜全部动作按钮。按钮直接吃掉工程名后面的
-   空白区，既不单独占一行，也不折进「更多」菜单（用户明确要求按钮不收缩）。宽度不够时
-   整行换行，但单个按钮内部禁止折行 —— 中文被 flex 压成竖排单字是本项目的历史高频 bug。 */
-.page-head.ph-head { align-items: flex-start; margin-bottom: 12px; row-gap: 8px; }
-/* 返回按钮：刻意和「工程名 + 副标题」等高（align-self: stretch 撑着同一条 flex 行），
-   带底纹和上下渐变，点下去有一格位移 —— 它是高频动作，做高做明显才压得住右边的标题块。 */
+/* ---------- 工程详情页头：严格两行（v0.16.0）----------
+   用户原话：「工程名称下的副标题包含了工程的一些信息，这里面是两行，不要做成三行，
+   也就是标题一行、工程信息一行。那这里的话宽度要再加宽一些，能够看到更多的信息。
+   旁边的按钮要缩起来，要重新规划一下旁边按钮的一个收纳的方式。」
+   于是换成两行 grid：
+     第 1 行 = 工程名（双击改名）+ 状态标签
+     第 2 行 = 工程信息（尽量宽）+ 动作区（纪要 / 导出 ▾ / 更多 ⋯）
+   返回按钮 cross 两行（grid-row: 1 / span 2），高度自然与整个标题块齐平。
+   动作只剩三个按钮，横排宽度基本恒定，省下的宽度全给第 2 行的信息文本。
+   每个按钮内部禁止折行 —— 中文被 flex 压成竖排单字是本项目的历史高频 bug。 */
+.page-head.ph-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  column-gap: 14px; row-gap: 3px;
+  align-items: start; margin-bottom: 12px;
+}
+/* 返回按钮：跨两行、与标题块等高，带底纹和上下渐变 —— 高频动作，做高做明显。 */
 .page-head .back-btn {
-  align-self: stretch; flex: 0 0 auto;
+  grid-row: 1 / span 2; align-self: stretch; justify-content: center;
   padding: 2px 16px; font-size: 15px; font-weight: 650; border-radius: 10px;
   white-space: nowrap;
   background: linear-gradient(180deg, var(--panel-2), var(--bg-soft));
   border-color: var(--edge);
 }
 .page-head .back-btn:hover:not(:disabled) { filter: brightness(1.22); }
-.ph-name { flex: 1 1 260px; min-width: 0; }
-.ph-name h1 { margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ph-name .sub { margin: 0; font-size: 12.5px; }
-/* 状态标签：本身是若干小徽章，可以整体换行，但每个徽章不许被压成竖排 */
+/* 两行各自的 flex 行；min-width:0 是让内部文本能被 ellipsis 截断而不是撑破网格。 */
+.ph-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ph-title {
+  flex: 0 1 auto; min-width: 0; margin: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: text;                     /* 双击改名：光标给个「这里能编辑」的暗示 */
+  border-radius: 6px; padding: 1px 4px; margin-left: -4px;
+}
+.ph-title:hover { background: var(--hover-soft); }
+/* 状态标签：若干小徽章，可以整体换行，但每个徽章不许被压成竖排 */
 .ph-status {
   display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  align-self: center; flex: 0 1 auto; min-width: 0; justify-content: flex-end;
+  flex: 0 0 auto; min-width: 0;
 }
-/* 动作区：接在状态标签后面（就是工程名右侧那片空白）。挤不下就整体落到下一行，
-   既不缩进菜单也不隐藏任何按钮。 */
+/* 第 2 行：信息占满可用宽度（nowrap + ellipsis，宁可截尾也别折行），动作固定在右端 */
+.ph-line-2 .sub {
+  flex: 1 1 auto; min-width: 0; margin: 0; font-size: 12.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .ph-actions {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  flex: 0 1 auto; min-width: 0; margin-left: auto;
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  flex: 0 0 auto; margin-left: auto;
 }
 .ph-actions .btn { flex: 0 0 auto; white-space: nowrap; }
-/* 按钮的语义色：按钮平铺之后要靠颜色区分「有异常」和「破坏性动作」 */
+/* 按钮的语义色 */
 .btn.tint-warn { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.45); }
 .btn.tint-bad { color: var(--bad); }
 .btn.tint-bad:hover:not(:disabled) { border-color: var(--bad); background: rgba(239, 68, 68, 0.10); }
+
+/* ---------- 下拉菜单（v0.16.0）----------
+   全仓原本没有任何下拉组件（页头 11 个按钮平铺就是这么来的）。这里补一个最小的：
+   触发按钮 + 绝对定位面板 + 点外部/Esc 关闭。刻意不用原生 <details>：
+   它的展开态会被「点面板里的按钮」连带收起（菜单在 <details> 内点一下就关），
+   而我们要的是点完一项再关、并且能一次点多项。</
+   关闭逻辑在 project.js 的 wireMenus() 里（点外部关闭由一份全局监听统一处理）。 */
+.menu-wrap { position: relative; flex: 0 0 auto; }
+.menu-panel {
+  position: absolute; right: 0; top: calc(100% + 6px);
+  min-width: 300px; max-width: min(420px, 92vw);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.38);
+  padding: 6px; z-index: 60;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.menu-panel[hidden] { display: none; }
+.menu-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  width: 100%; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid transparent; background: transparent;
+  color: var(--text); cursor: pointer; font: inherit; text-align: left;
+}
+.menu-item:hover:not(:disabled) { background: var(--hover-soft); }
+.menu-item:disabled { opacity: 0.55; cursor: default; }
+/* 菜单项文字一律 nowrap：中文在 300px 的窄面板里折成两行会很乱 */
+.menu-item .mi-label { font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+.menu-item .mi-desc { font-size: 11.5px; color: var(--muted); white-space: normal; }
+.menu-note { font-size: 11px; color: var(--muted); padding: 6px 10px 2px; letter-spacing: 0.04em; }
+.menu-sep { height: 1px; background: var(--line); margin: 5px 8px; }
+/* 窄屏（含内置预览窗约 400px）：下拉面板贴右边缘，避免溢出被裁 */
+@media (max-width: 900px) {
+  .menu-panel { min-width: 260px; }
+}
 
 /* 分离质检的组间相似度矩阵：说话人多的时候必然超宽，横向滚动 + 姓名不折行 */
 .sep-matrix { overflow-x: auto; margin-top: 8px; }
 .sep-matrix th { white-space: nowrap; }
 
-/* 窄屏（含内置预览窗约 400px）：标题独占一行，返回与状态在第一行，动作区整体下沉 ——
-   否则工程名会被 11 个按钮挤成「AIOS周会 实时录…」。 */
+/* 窄屏（含内置预览窗约 400px）：仍然保持两行（用户的要求是「一共两行」），
+   只是第 1 行的状态标签移到标题下面、第 2 行的动作区换到信息上方 —— 
+   否则工程名会被按钮挤成「AIOS周会 实时录…」，或者动作区把信息压到看不见。 */
 @media (max-width: 900px) {
-  .page-head.ph-head { align-items: center; }
-  .page-head .back-btn { align-self: auto; padding: 4px 11px; font-size: 13px; }
-  .ph-name { flex: 1 1 100%; order: 3; }
-  .ph-status { order: 2; margin-left: auto; }
-  .ph-actions { order: 4; flex-basis: 100%; margin-left: 0; }
-  /* 窄屏下工程名宁可折成两行，也不要被截成「…」 */
-  .ph-name h1 { white-space: normal; overflow: visible; }
+  .page-head.ph-head { column-gap: 10px; }
+  .page-head .back-btn { padding: 4px 11px; font-size: 13px; }
+  /* 窄屏两行放不下「标题+状态」，让状态换行到标题下方 —— 仍在第 1 行格子里 */
+  .ph-line-1 { flex-wrap: wrap; row-gap: 4px; }
+  .ph-title { white-space: normal; overflow: visible; }   /* 宁可折两行，也不截成「…」 */
+  .ph-line-2 { flex-wrap: wrap; row-gap: 6px; }
+  .ph-line-2 .sub { flex: 1 1 100%; white-space: normal; }  /* 信息独占一行，可完整换行 */
+  .ph-actions { flex: 1 1 100%; margin-left: 0; }
 }
 
 .grid { display: grid; gap: 14px; }
@@ -256,6 +312,12 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
   color: var(--text);
   cursor: pointer;
   font-weight: 500;
+  /* v0.16.0 根因修复：按钮文字**任何情况下都不折行**。
+     以前只有页头 .ph-actions .btn 单独加了 nowrap，其他地方（筛选行的「批量改派」）
+     一旦被 flex 挤压就把中文折成两行 —— 用户看到的是「批量改 | 派」，很难看也难点。
+     按钮是「一个动作」，压缩时应该去挤旁边的输入框，而不是把自己折成两行。 */
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: filter 0.12s, background 0.12s;
 }
 .btn:hover:not(:disabled) { filter: brightness(1.16); }
@@ -270,7 +332,10 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
 .btn.xs { padding: 2px 7px; font-size: 12px; border-radius: 6px; }
 
 /* ---------- 表单 ---------- */
-input[type="text"], input[type="number"], select, textarea {
+/* v0.16.0：input[type="search"] 一并纳入主题化。
+   之前它被漏在样式表之外，于是设置页那个搜索框（#settings-search）用的是浏览器原生皮肤
+   —— 浅色主题下是一圈系统灰边、深色主题下直接是一块白底，跟旁边所有控件都不像一套东西。 */
+input[type="text"], input[type="search"], input[type="number"], select, textarea {
   background: var(--bg-soft);
   border: 1px solid var(--line);
   color: var(--text);
@@ -395,14 +460,29 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 /* 注意：.filters 在工程列表页是三条竖着排的（标签/状态/视图），margin 不能去掉；
    工程详情页要用「标签 + 搜索框同一行」，在那里由 .filter-row .filters 单独把边距收平。 */
 .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
-/* 第一行：标签 + 右侧工具区（搜索 / 命中数 / 按编码区间改派）；工具区放不下就整块下沉 */
-.filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 12px 0 10px; }
-.filter-row .filters { flex: 1 1 auto; min-width: 0; margin: 0; }
-.filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; margin-left: auto; }
-.filter-tools input[type="text"] { width: 210px; min-width: 150px; }
+/* 工程详情页的筛选行（v0.16.0）：标签 / 搜索框 / 批量改派 **必须一行**。
+   用户原话：「搜索框应该随着整体长度来变化。要确保标签和搜索框及这个批量改派按钮在一行里，
+   如果实在放不下，应该做标签区域左右滚动效果来保证在一行」。
+   于是：.filters 吃掉剩余宽度并**横向滚动**（nowrap），工具区宽度随内容自适应。 */
+.filter-row { display: flex; align-items: center; gap: 8px 10px; margin: 12px 0 10px; }
+.filter-row .filters {
+  flex: 1 1 auto; min-width: 0; margin: 0;
+  flex-wrap: nowrap;                 /* 一行：多了就横向滚，不再折行占高度 */
+  overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: thin;             /* 滚动条做细：它只是「还有标签」的提示 */
+  padding-bottom: 2px;
+}
+.filter-row .filters > * { flex: 0 0 auto; }   /* chip 不许被压扁成竖排单字 */
+.filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; }
+/* 搜索框随可用宽度伸缩：宽屏给足，窄屏自动收，但永远不至于缩成一个点 */
+.filter-tools input[type="text"] { flex: 1 1 180px; width: auto; min-width: 96px; max-width: 320px; }
+.filter-tools #q-info { flex: 0 0 auto; white-space: nowrap; }
 @media (max-width: 900px) {
-  .filter-tools { flex-basis: 100%; margin-left: 0; }
-  .filter-tools input[type="text"] { flex: 1; width: auto; }
+  /* 极窄屏（含内置预览窗）：筛选行允许折成两行，否则搜索框只剩几十像素 */
+  .filter-row { flex-wrap: wrap; }
+  .filter-row .filters { flex: 1 1 100%; }
+  .filter-tools { flex: 1 1 100%; }
+  .filter-tools input[type="text"] { max-width: none; }
 }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;
@@ -720,7 +800,7 @@ th.sortable:hover { color: var(--text); }
 @media (max-width: 800px) {
   .settings-layout { grid-template-columns: 1fr; gap: 10px; }
   .settings-nav { position: static; flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
-  /* 横排时不压缩、不折行：默认 flex 会让 8 个分组把每个按钮挤成 40px 宽，
+  /* 横排时不压缩、不折行：默认 flex 会让全部分组把每个按钮挤成 40px 宽，
      中文标题就变成「一列一个字」（内置预览窗口 ~394px 宽时必现）。宁可横向滚动。 */
   .settings-nav-btn { align-items: center; flex: 0 0 auto; white-space: nowrap; }
   .settings-nav-btn .nav-hint { display: none; }

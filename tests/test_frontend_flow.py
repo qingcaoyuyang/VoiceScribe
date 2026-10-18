@@ -442,3 +442,77 @@ def test_panel_dialogs_write_back_to_open_dialog() -> None:
     # close() 可能被 Esc / 点遮罩连着触发两次，收尾钩子只能跑一次
     close_body = api.split("function close() {", 1)[1].split("return { root, box, close }", 1)[0]
     assert "if (closed) return;" in close_body, "close() 要幂等，否则 onClose 会跑两遍"
+
+
+def test_project_header_is_exactly_two_lines() -> None:
+    """v0.16.0 工程页头契约：严格两行、导出收进下拉、改名靠双击、删除不在本页。
+
+    钉这一段是因为页头被反复重排过 5 次（v0.14.0/0.14.1/0.14.2/0.15.0/0.16.0），
+    每次都是「按钮一多就被挤成竖排单字 / 工程名被截断 / 信息掉到第三行」。
+    用户这次给的是硬要求：**一共两行**（标题一行、工程信息一行），
+    按钮中文一律不许折行，低频动作必须收进下拉。
+    """
+
+    html = (WEB / "project.html").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    js = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+
+    # ① 两行结构：第 1 行标题+状态，第 2 行信息+动作，返回按钮跨两行
+    for cls in ["ph-head", "ph-line-1", "ph-line-2", "ph-title", "ph-status", "ph-actions"]:
+        assert cls in html, f"页头缺少 {cls} 结构"
+    assert "grid-template-rows: auto auto" in css, "页头必须是 grid 两行"
+    assert "grid-row: 1 / span 2" in css, "返回按钮要跨两行、与标题块等高"
+    assert html.index("ph-line-1") < html.index("ph-line-2"), "第 1 行是标题，第 2 行是工程信息"
+    # 第 2 行同时承载「工程信息」和「动作按钮」（用户：按钮用信息后面的空白区，不单独占行）
+    line2 = html.split("ph-line-2", 1)[1].split("ph-actions", 1)[1]
+    assert 'id="p-sub"' in html.split("ph-line-2", 1)[1], "第 2 行要有工程信息副标题"
+    assert line2, "动作区要在第 2 行内（不是自己新起一行）"
+
+    # ② 导出整合成一个下拉：5 种格式静态列在 #menu-export-formats，工程包并入同一面板
+    assert 'id="btn-export-menu"' in html, "导出要有唯一入口按钮"
+    assert 'id="menu-export-formats"' in html, "逐字稿格式要收进导出下拉"
+    fmts = re.findall(r'data-fmt="([^"]+)"', html)
+    assert fmts == ["txt", "pdf", "docx", "srt", "vtt"], f"导出下拉要恰好列这 5 种格式，实为 {fmts}"
+    export_panel = html.split('id="menu-export"', 1)[1].split("</div>\n          </div>", 1)[0]
+    assert 'id="btn-export"' in export_panel, "工程包导出要在导出下拉面板里"
+    # 旧的一排独立导出按钮（每个格式一个）不许再出现
+    for dead in ["btn-export-transcript", "btn-export-pdf", "btn-export-docx"]:
+        assert dead not in html, f"导出已整合进下拉，不该再有独立按钮 {dead}"
+
+    # ③ 改名靠双击标题，不再有独立按钮；删除工程移出本页（列表页才有）
+    assert 'title="双击可改工程名"' in html, "标题要提示可双击改名"
+    for dead in ['id="btn-rename"', 'id="btn-delete"']:
+        assert dead not in html, f"本页不该再有 {dead}（改名=双击标题，删除=回列表页操作）"
+    for dead in ['byId("btn-rename")', 'byId("btn-delete")']:
+        assert dead not in js, f"project.js 不该再绑定 {dead}"
+    assert 'byId("p-name").addEventListener("dblclick"' in js, "双击标题要打开改名弹窗"
+    assert "function openRenameDialog()" in js, "改名弹窗函数必须在位"
+
+    # ④ 术语表移到设置页；工程页仍可操作（菜单入口），但配置主体在设置
+    assert 'id="btn-glossary"' in html, "工程页要保留术语表入口（看工程时仍可管理）"
+    settings = (WEB / "settings.html").read_text(encoding="utf-8")
+    assert 'data-group="glossary"' in settings, "术语表配置主体要在设置页"
+
+    # ⑤ 下拉组件：菜单被 wireMenus 接管，点外部/Esc 能关，两个菜单同时只开一个
+    assert "function wireMenus()" in js and "function closeMenus(" in js, "下拉要有统一的开关逻辑"
+    assert "wireMenus();" in js, "init 里要真的调用 wireMenus"
+    assert ".menu-panel[hidden] { display: none; }" in css, "下拉面板默认要收起"
+    for wid in ['id="menu-export"', 'id="menu-more"']:
+        assert wid in html, f"缺少下拉面板 {wid}"
+    assert "z-index: 60" in css, "下拉面板要盖在播放器面板之上"
+
+    # ⑥ 筛选行：标签 / 搜索框 / 批量改派 必须一行（放不下让标签区横向滚，不折行）
+    assert 'class="filter-row"' in html, "筛选行要用 filter-row 容器"
+    range_btn = html.split('id="btn-range-assign"', 1)[1].split("</button>", 1)[0]
+    assert "批量改派" in range_btn, "按钮文案要收短成「批量改派」"
+    assert "按编码区间" not in range_btn, "按钮上不该再留旧长文案"
+    filter_css = css.split(".filter-row .filters {", 1)[1].split("}", 1)[0]
+    assert "flex-wrap: nowrap" in filter_css, "筛选行标签区不许折行"
+    assert "overflow-x: auto" in filter_css, "放不下要横向滚动而不是换行"
+    chip_css = css.split(".filter-row .filters > * {", 1)[1].split("}", 1)[0]
+    assert "flex: 0 0 auto" in chip_css, "chip 不许被压扁成竖排单字"
+    assert 'input[type="text"] { flex: 1 1 180px' in css, "搜索框宽度要随整体伸缩"
+
+    # ⑦ 按钮中文一律不许折行（历史高频 bug：中文被压成竖排单字）
+    assert "white-space: nowrap" in css.split(".ph-actions .btn {", 1)[1].split("}", 1)[0]
+    assert 'white-space: nowrap;' in css.split(".page-head .back-btn {", 1)[1].split("}", 1)[0]

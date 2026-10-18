@@ -3,7 +3,7 @@
 锁死四件事（都是用户当场提出、后来退回过的点）：
   1. /api/settings 必须返回**出厂默认值**（defaults），否则「恢复默认」等于没恢复；
   2. 改设置必须进操作审计（谁在什么时候动了哪几项）；
-  3. 设置页按用途分成 8 个分组，前端按钮与后端分组一一对应；
+  3. 设置页按用途分组，前端按钮与后端分组一一对应；
   4. 主题开关：theme.js 是 <head> 里的同步脚本（避免首帧闪白）、5 个页面各一颗按钮、
      浅色变量落在 style.css，且**顶栏按钮只绑一次**（曾出现点一下跳两档）。
 """
@@ -22,7 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
 PAGES = ["index.html", "project.html", "record.html", "speakers.html", "settings.html"]
-GROUPS = ["overview", "appearance", "speakers", "llm", "profile", "cost", "storage", "privacy"]
+GROUPS = ["overview", "appearance", "speakers", "glossary", "llm", "profile", "cost",
+          "storage", "privacy"]
 
 
 @pytest.fixture
@@ -89,8 +90,13 @@ def test_put_settings_rejects_credentials(client) -> None:
     assert r.status_code == 400
 
 
-def test_settings_page_has_eight_grouped_panes() -> None:
-    """设置页结构：8 个 data-group 分组块 + 每个 form 容器都在。"""
+def test_settings_page_has_grouped_panes() -> None:
+    """设置页结构：data-group 分组块 + 每个 form 容器都在。
+
+    v0.16.0 起多一个 `glossary`（术语表/热词）—— 它从工程页搬到了设置页，因为那张表
+    **全系统共用一份**（见 src/storage/repo_glossary.py）。它没有可调参数，所以不在 GROUPS
+    表单声明里，只在「左侧导航 + 分组块」这一层出现（顺序与 GROUPS 常量一致）。
+    """
 
     text = (WEB / "settings.html").read_text(encoding="utf-8")
     found = re.findall(r'class="card settings-pane"[^>]*data-group="([^"]+)"', text)
@@ -100,7 +106,8 @@ def test_settings_page_has_eight_grouped_panes() -> None:
                  "form-cost", "form-storage"]:
         assert f'id="{form}"' in text, f"缺少表单容器 #{form}"
     assert 'id="settings-nav"' in text and 'id="settings-body"' in text
-    assert "js/settings.js?v=4" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
+    assert 'id="btn-glossary-edit"' in text, "术语表要在设置页有编辑入口"
+    assert "js/settings.js?v=5" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
 
 
 def test_settings_nav_direct_dom_nodes() -> None:

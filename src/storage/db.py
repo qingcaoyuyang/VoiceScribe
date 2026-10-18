@@ -123,6 +123,30 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "PRIMARY KEY (project_id, tag_id))",
     ),
     ("M-21d", "CREATE INDEX IF NOT EXISTS idx_project_tag_links_tag ON project_tag_links(tag_id)"),
+    # v0.16.0：术语表从「每工程一份」升级为「全系统共用一套」。
+    # 建表 + 把历史上散在各工程 hotwords_json 里的词**合并**进新表（去重保序），
+    # 只做一次数据搬迁，不动 projects.hotwords_json 列本身（导出 .vsproj 还在读它，
+    # 见 merge.py:142；老 .vsproj 导进来也还能落地）。
+    (
+        "M-22a",
+        "CREATE TABLE IF NOT EXISTS glossary (id TEXT PRIMARY KEY, term TEXT NOT NULL, "
+        "name_key TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    ),
+    ("M-22b", "CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_name_key ON glossary(name_key)"),
+    (
+        "M-22c",
+        # json_each 展开每个工程的 hotwords_json，ROW_NUMBER 按「工程创建时间 → 工程内原顺序」
+        # 给词排下发顺序；同名（常见：两个工程都填了「颖总」）由 OR IGNORE + 唯一索引收敛，
+        # 先出现的那条胜出。长度规则与下发口径一致（2~10 字符），历史脏词不留进新表。
+        "INSERT OR IGNORE INTO glossary(id,term,name_key,seq,created_at,updated_at) "
+        "SELECT lower(hex(randomblob(16))), j.value, lower(trim(j.value)), "
+        "       ROW_NUMBER() OVER (ORDER BY p.created_at, p.rowid, j.key) - 1, "
+        "       strftime('%s','now'), strftime('%s','now') "
+        "FROM projects p, json_each(p.hotwords_json) j "
+        "WHERE json_valid(p.hotwords_json) "
+        "  AND length(replace(trim(j.value),' ','')) BETWEEN 2 AND 10",
+    ),
 )
 
 

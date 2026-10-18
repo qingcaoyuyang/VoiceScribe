@@ -65,6 +65,20 @@
         <form id="form-speakers"></form>
       </section>
 
+      <!-- ③b 术语表（热词）：v0.16.0 起**全系统共用这一套**。放在「纪要与大模型」之前，
+           因为它和转写（ASR）是一对，和纪要（LLM）不是一件事；工程页那本弹窗写的是同一张表。 -->
+      <section class="card settings-pane" data-group="glossary" id="pane-glossary" hidden>
+        <h2 class="pane-title">术语表（热词）</h2>
+        <p class="small muted">在这里维护的词，下次转写就随请求下发给云端 ASR —— 专治「颖总 / 尹总」「四定表」这类同音错字。整份表<b>全系统共用</b>，不是每个工程各填一遍；只影响之后的识别，已有逐字稿不会被改写。</p>
+        <div id="glossary-summary" class="small muted"></div>
+        <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">
+          <button class="btn primary sm" id="btn-glossary-edit" type="button">编辑术语表</button>
+          <button class="btn ghost sm" id="btn-glossary-at-project" type="button">去工程页一边看一边补 →</button>
+        </div>
+        <div id="glossary-preview" class="small muted" style="margin-top:10px;"></div>
+        <p class="xs muted" style="margin-top:10px;">另外自动带上：声纹库里已建档的人名（全局，跨工程自动反哺）。单字词与超过 10 字的词不入库。</p>
+      </section>
+
       <!-- ④ 纪要与大模型 -->
       <section class="card settings-pane" data-group="llm" id="pane-llm" hidden>
         <h2 class="pane-title">纪要与大模型</h2>
@@ -146,6 +160,6 @@
     </div>
   </main>
 
-  <script type="module" src="/js/settings.js?v=4"></script>
+  <script type="module" src="/js/settings.js?v=5"></script>
 </body>
 </html>

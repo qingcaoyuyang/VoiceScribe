@@ -323,3 +323,21 @@ CREATE TABLE IF NOT EXISTS project_tag_links (
   PRIMARY KEY (project_id, tag_id)
 );
 CREATE INDEX IF NOT EXISTS idx_project_tag_links_tag ON project_tag_links(tag_id);
+
+-- 全局术语表（热词，v0.16.0）：**整个系统一套**，不再按工程各存一份。
+-- 用户原话：「术语表应该是共用的，整个系统维护一套术语表，当用户在查看某一具体的工程时，
+-- 可以来操作和管理这些术语」。同一批人名/专有名词（四定表、战略屋、颖总……）在每个工程里
+-- 都是同一批，每开一个工程重填一遍纯属重复劳动；散在各工程里还会让「为什么这个工程认得出
+-- 人名、那个认不出」变得无从解释。
+-- 一行一个词，name_key 归一（NFKC + 去空白 + 小写，与标签/声纹同一把尺子）保证同名只存一次；
+-- seq 是「下发顺序」—— 超预算截断时，谁先被喂给 ASR 由它决定（用户排在前面的更优先）。
+-- 工程级 hotwords_json 列保留但**不再从界面写入**（老数据由迁移 M-22 合并进本表）。
+CREATE TABLE IF NOT EXISTS glossary (
+  id         TEXT PRIMARY KEY,
+  term       TEXT NOT NULL,
+  name_key   TEXT NOT NULL,
+  seq        INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_name_key ON glossary(name_key);

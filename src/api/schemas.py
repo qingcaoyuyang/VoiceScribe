@@ -286,6 +286,12 @@ class EmptyProjectBody(BaseModel):
     name: str = ""
 
 
+class GlossaryBody(BaseModel):
+    """PUT /api/glossary（v0.16.0）：全局术语表整组覆盖，提交的是最终集合。"""
+
+    terms: list[str] = Field(default_factory=list)
+
+
 class NotePatchBody(BaseModel):
     """编辑纪要：只收结构化 content，markdown 由后端统一渲染（避免两份真相）。"""
 

@@ -282,16 +282,20 @@ async def _audio_declaration(ctx: TaskContext) -> dict[str, Any]:
 
 
 def _build_hotwords(ctx: TaskContext) -> tuple[list[str], bool]:
-    """C9：项目术语 > 声纹库人名 > 内置词。人名来自全局库 → 跨工程自动反哺。"""
+    """C9：全局术语表 > 声纹库人名 > 内置词。两者都来自全局库 → 跨工程自动反哺。
 
-    from src.storage import repo_speakers
+    v0.16.0：术语表从「每工程一份」改为「全系统一套」（repo_glossary）。
+    这里刻意**不再读 projects.hotwords_json** —— 那一列现在只是历史遗留（.vsproj 导出还在读），
+    若两边都读，「界面改的词不生效」这类问题会重新长出来。
+    """
 
-    proj = repo_projects.get_project(ctx.project_id)
-    terms = list(proj.hotwords) if proj else []
+    from src.storage import repo_glossary, repo_speakers
+
+    terms = repo_glossary.list_terms()
     names = [sp.name for sp in repo_speakers.list_speakers() if sp.name]
     words, truncated = build_hotwords(terms, names)
     if words:
-        log.info("热词下发 %d 条（项目 %d + 人名 %d）", len(words), len(terms), len(names))
+        log.info("热词下发 %d 条（术语表 %d + 人名 %d）", len(words), len(terms), len(names))
     return words, truncated
 
 

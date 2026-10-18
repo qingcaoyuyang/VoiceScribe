@@ -34,11 +34,17 @@ from src.pipeline.errors import (
     VoiceScribeError,
 )
 from src.storage import files as files_mod
-from src.storage import repo_audit, repo_project_tags, repo_projects, repo_speakers, repo_utterances
+from src.storage import (
+    repo_audit,
+    repo_glossary,
+    repo_project_tags,
+    repo_projects,
+    repo_speakers,
+    repo_utterances,
+)
 from src.util import ffmpeg
 from src.util.color import suggest_color
 from src.util.ids import new_id
-from src.voice import hotwords
 
 log = get_logger(__name__)
 
@@ -149,7 +155,6 @@ def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) ->
         "size_bytes": row.size_bytes,
         "language_hint": row.language_hint,
         "ssd_version": row.ssd_version,
-        "hotwords": row.hotwords,
         "scene": row.scene,
         "status": row.status,
         "last_stage": row.last_stage,
@@ -160,6 +165,11 @@ def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) ->
         "updated_at": row.updated_at,
     }
     if with_stats:
+        # v0.16.0：术语表是全局的，工程视图里这个键**保留但值恒为全局表** ——
+        # 前端照旧读 p.hotwords 就拿到该工程实际会用到的热词（不会再出现
+        # 「界面显示本工程术语、转写却按另一份来」的错位）。放在 with_stats 分支是因为
+        # 只有详情页/工程页要用它，列表页读一次等于白白 N+1 查库。
+        d["hotwords"] = repo_glossary.list_terms()
         d["stats"] = repo_utterances.project_stats(row.id)
         d["match_states"] = repo_utterances.match_state_counts(row.id)
         d["speaker_groups"] = repo_utterances.speaker_group_stats(row.id)
@@ -367,8 +377,12 @@ async def patch_project(request: Request, pid: str, body: dict[str, Any]) -> dic
         if not name:
             raise InvalidRequest("工程名不能为空")
         fields["name"] = name[:120]
-    if "hotwords" in body:
-        fields["hotwords"] = _clean_hotwords(body.get("hotwords"))
+    # v0.16.0：术语表已升级为「全系统一套」。这里仍收 hotwords（老前端/脚本还在用），
+    # 但写的是全局表，不再往 projects.hotwords_json 落 —— 否则又会出现「两处真相」，
+    # 转写只读其中一处，界面改的那份等于白改。
+    has_hotwords = "hotwords" in body
+    if has_hotwords:
+        repo_glossary.replace_all(_clean_hotwords(body.get("hotwords")))
     if "scene" in body:
         scene = str(body.get("scene") or "").strip()
         if scene not in ("", "meeting", "training", "daily"):
@@ -377,7 +391,7 @@ async def patch_project(request: Request, pid: str, body: dict[str, Any]) -> dic
     # S11：工程标签「整组覆盖」语义 —— 前端提交的是最终选中集合，不是差量。
     # 单独走 set_project_tags（多对多表），不能混进 update_project 的字段更新里。
     has_tags = "tags" in body
-    if not fields and not has_tags:
+    if not fields and not has_tags and not has_hotwords:
         raise InvalidRequest("没有可更新的字段（支持 name / hotwords / scene / tags）")
     if fields:
         repo_projects.update_project(pid, **fields)
@@ -391,6 +405,8 @@ async def patch_project(request: Request, pid: str, body: dict[str, Any]) -> dic
             detail=f"标签设为 {len(set(raw_tags))} 个",
         )
     changed = sorted(set(fields) | ({"tags"} if has_tags else set()))
+    if has_hotwords:
+        changed = sorted(set(changed) | {"hotwords(全局术语表)"})
     log.info("工程更新 project=%s 字段=%s", pid, ",".join(changed))
     view = _project_view(_proj(pid), with_stats=True)
     # 带上 tags，与 GET /api/projects/{pid} 同形：调用方拿到这一次的返回就能直接重绘。
@@ -402,24 +418,12 @@ MAX_HOTWORDS = 200
 
 
 def _clean_hotwords(raw: Any) -> list[str]:
-    """术语表写入前清洗。规则只此一处：复用 src/voice/hotwords 的 _clean/_valid。"""
+    """术语表写入前清洗。规则只此一处 —— 直接复用 /api/glossary 的同一把尺子
+    （它内部又复用 src/voice/hotwords 的 _clean/_valid，与下发口径完全一致）。"""
 
-    if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
-        raise InvalidRequest("hotwords 必须是字符串数组")
-    if len(raw) > MAX_HOTWORDS:
-        raise InvalidRequest(f"术语表最多 {MAX_HOTWORDS} 条，请先精简到 {MAX_HOTWORDS} 条以内")
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        term = hotwords._clean(item)
-        if not hotwords._valid(term):
-            continue  # 单字/超长：与下发时同一套规则，这里直接滤掉
-        key = term.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(term)
-    return out
+    from src.api.routes_glossary import clean_terms
+
+    return clean_terms(raw)
 
 
 @router.delete("/api/projects/{pid}")
@@ -697,6 +701,10 @@ def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
         # S11：工程标签随包走。同样存**名字**不存 id（id 是本库语义，换机器就指错了）；
         # 老包没有这个键 → 导入端按空列表处理，不阻断。
         "tags": [t.name for t in repo_project_tags.tags_of_project(pid)],
+        # v0.16.0：术语表是全系统一套（repo_glossary）。导出时把**当前这一份**随包带走，
+        # 换台机器导入后热词不丢（导入端做的是「补进去」而不是「覆盖」，见 add_terms）。
+        # 老包没有这个键 → 导入端按空列表处理，不阻断。
+        "glossary": repo_glossary.list_terms(),
         "files": names,
     }
 
@@ -820,6 +828,11 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
                 continue  # 空名标签：跳过，不因为一个坏标签让整包导入失败
         if restored_tag_ids:
             repo_project_tags.set_project_tags(pid, restored_tag_ids)
+        # v0.16.0：术语表随包带过来时**合并进全局表**（add_terms 只补不删、不覆盖：
+        # 导入别人的工程不该把本机已有的术语抹掉）。缺这个键的老包直接跳过。
+        pkg_terms = manifest.get("glossary")
+        if isinstance(pkg_terms, list) and pkg_terms:
+            repo_glossary.add_terms([str(t) for t in pkg_terms])
     except Exception:
         _rollback_import(pid, pf, created_speakers)
         raise

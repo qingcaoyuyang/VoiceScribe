@@ -26,6 +26,7 @@ from starlette.types import Scope
 from src import __version__ as VS_VERSION
 from src.api import (
     routes_audio,
+    routes_glossary,
     routes_llm,
     routes_notes,
     routes_profiles,
@@ -312,6 +313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     for router in (
         routes_projects.router,
+        routes_glossary.router,
         routes_transcript.router,
         routes_audio.router,
         routes_speakers.router,

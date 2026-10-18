@@ -22,27 +22,95 @@
 
   <main class="wrap wrap-wide">
     <div class="page-head ph-head">
-      <!-- v0.14.2：一行放下 = 返回 + 工程名/副标题 + 状态标签 + 全部动作按钮。
-           按钮不再单独占一行，也不再折进「更多」菜单 —— 直接用工程名后面的空白区。
-           空间不够时整行自动换行，但每个按钮内部禁止折行（中文被压成竖排单字是历史高频 bug）。 -->
+      <!-- v0.16.0：页头严格两行 —— 第 1 行「标题 + 状态」，第 2 行「工程信息 + 动作」。
+           返回按钮跨两行（grid-row: 1 / span 2），高度自然与标题块齐平。
+           ① 改工程名不再占按钮：**双击标题**即可（title 里有提示）。
+           ② 删除工程不在这里 —— 那是列表页的动作（在工程页删自己太危险）。
+           ③ 页面动作只剩三个：纪要 / 导出 ▾ / 更多 ⋯；其余入口收进下拉，
+              腾出的宽度全留给第 2 行的工程信息（用户要「看到更多信息」）。
+           ④ 每个按钮内部禁止折行（中文被压成竖排单字是本项目历史高频 bug）。 -->
       <a class="btn ghost back-btn" href="/" title="回到工程列表">← 返回</a>
-      <div class="ph-name">
-        <h1 id="p-name">加载中…</h1>
-        <p class="sub" id="p-sub"></p>
+      <div class="ph-line ph-line-1">
+        <h1 id="p-name" class="ph-title" title="双击可改工程名">加载中…</h1>
+        <span id="p-status" class="ph-status"></span>
       </div>
-      <span id="p-status" class="ph-status"></span>
-      <div class="ph-actions">
-        <button class="btn primary sm" id="btn-export-transcript" title="导出逐字稿：可在弹窗里选 txt / pdf / docx / srt / vtt">导出逐字稿</button>
-        <button class="btn ghost sm" id="btn-notes" title="用你自己的大模型把逐字稿整理成会议纪要">纪要</button>
-        <button class="btn ghost sm" id="btn-rematch" title="重跑一次声纹认名（库里新增了声纹之后常用）">重新认名</button>
-        <button class="btn ghost sm" id="btn-separation" type="button" title="组间相似度矩阵 · 疑似错分清单">分离质检</button>
-        <button class="btn ghost sm" id="btn-info" type="button" title="时长 / 句数 / 费用 / 磁盘占用">工程信息</button>
-        <button class="btn ghost sm" id="btn-replace" type="button" title="批量替换逐字稿文本（如 尹总→颖总）">批量替换文字</button>
-        <button class="btn ghost sm" id="btn-glossary" type="button" title="术语表（热词）：提高人名/专有名词的识别率">术语表（热词）</button>
-        <button class="btn ghost sm" id="btn-export" type="button" title="导出工程包（.vsproj）：换一台机器也能继续用">导出工程包</button>
-        <button class="btn ghost sm" id="btn-open-dir" type="button" title="在 Finder 中打开工程目录">打开工程目录</button>
-        <button class="btn ghost sm" id="btn-rename" type="button">改工程名</button>
-        <button class="btn ghost sm tint-bad" id="btn-delete" type="button" title="删除工程及其音频、逐字稿（不可撤销）">删除工程</button>
+      <div class="ph-line ph-line-2">
+        <p class="sub" id="p-sub"></p>
+        <div class="ph-actions">
+          <button class="btn ghost sm" id="btn-notes" title="用你自己的大模型把逐字稿整理成会议纪要">纪要</button>
+          <!-- 导出 ▾：逐字稿 5 种格式 + 工程包，全部收进这一个下拉（用户：导出的整合到一个下拉中） -->
+          <div class="menu-wrap">
+            <button class="btn primary sm" id="btn-export-menu" type="button"
+              aria-haspopup="menu" aria-expanded="false"
+              title="导出逐字稿（txt / pdf / docx / srt / vtt）或工程包（.vsproj）">导出 ▾</button>
+            <div class="menu-panel" id="menu-export" role="menu" hidden>
+              <div class="menu-note">逐字稿</div>
+              <!-- 五种格式静态列出（只此一处声明），JS 只按 data-fmt 绑动作；
+                   后端 routes_transcript.py 的五个格式一直没动，文件名由它下发。 -->
+              <div id="menu-export-formats">
+                <button class="menu-item" role="menuitem" data-fmt="txt" type="button">
+                  <span class="mi-label">TXT 纯文本</span>
+                  <span class="mi-desc">只要文字，适合复制到聊天 / 邮件里</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-fmt="pdf" type="button">
+                  <span class="mi-label">PDF 文档</span>
+                  <span class="mi-desc">排版好的正式文档，适合打印或转发</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-fmt="docx" type="button">
+                  <span class="mi-label">Word 文档</span>
+                  <span class="mi-desc">同事可以继续批注、修改</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-fmt="srt" type="button">
+                  <span class="mi-label">SRT 字幕</span>
+                  <span class="mi-desc">带时间轴，给视频剪辑软件用</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-fmt="vtt" type="button">
+                  <span class="mi-label">VTT 字幕</span>
+                  <span class="mi-desc">带时间轴，给网页播放器用</span>
+                </button>
+              </div>
+              <div class="menu-sep"></div>
+              <div class="menu-note">整个工程</div>
+              <button class="menu-item" role="menuitem" id="btn-export" type="button">
+                <span class="mi-label" id="export-pkg-label">工程包（.vsproj）</span>
+                <span class="mi-desc">换一台机器也能接着用，含音频与逐字稿</span>
+              </button>
+            </div>
+          </div>
+          <!-- 更多 ⋯：低频动作收纳。这几个按钮就在这里（不是搬走的幽灵节点），
+               JS 照旧 byId 拿得到，只是视觉上折进了菜单。 -->
+          <div class="menu-wrap">
+            <button class="btn ghost sm" id="btn-more-menu" type="button"
+              aria-haspopup="menu" aria-expanded="false" title="更多操作">更多 ⋯</button>
+            <div class="menu-panel" id="menu-more" role="menu" hidden>
+              <button class="menu-item" role="menuitem" id="btn-rematch" type="button">
+                <span class="mi-label">重新认名</span>
+                <span class="mi-desc">库里新增了声纹之后常用</span>
+              </button>
+              <button class="menu-item" role="menuitem" id="btn-replace" type="button">
+                <span class="mi-label">批量替换文字</span>
+                <span class="mi-desc">如 尹总 → 颖总，全篇或按说话人</span>
+              </button>
+              <button class="menu-item" role="menuitem" id="btn-glossary" type="button">
+                <span class="mi-label">术语表（热词）</span>
+                <span class="mi-desc">全系统共用一份，提高人名/专名识别率</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" role="menuitem" id="btn-separation" type="button">
+                <span class="mi-label">分离质检</span>
+                <span class="mi-desc">组间相似度矩阵 · 疑似错分清单</span>
+              </button>
+              <button class="menu-item" role="menuitem" id="btn-info" type="button">
+                <span class="mi-label">工程信息</span>
+                <span class="mi-desc">时长 / 句数 / 费用 / 磁盘占用</span>
+              </button>
+              <button class="menu-item" role="menuitem" id="btn-open-dir" type="button">
+                <span class="mi-label">打开工程目录</span>
+                <span class="mi-desc">在 Finder 中显示这个工程</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -86,10 +154,11 @@
             <div class="filter-tools">
               <input type="text" id="q" placeholder="搜索逐字稿内容…" />
               <span class="small muted" id="q-info"></span>
-              <!-- T-201：按行编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
-                   逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。 -->
+              <!-- T-201：按编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
+                   逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。
+                   v0.16.0：按钮文案从「# 按编码区间改派」收短成「批量改派」（用户：名称太长）。 -->
               <button class="btn sm" id="btn-range-assign"
-                title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人"># 按编码区间改派</button>
+                title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人">批量改派</button>
             </div>
           </div>
           <!-- 多选批量条（T-104）：只在真正勾了句子时出现，没选中就不占地方 -->

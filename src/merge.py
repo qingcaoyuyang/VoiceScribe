@@ -134,12 +134,14 @@ async def merge_projects(settings: Settings, project_ids: list[str]) -> dict[str
         info = await ffmpeg.concat_to_wav([s.audio for s in srcs], dst)
 
         # ---------- 2) 工程行（必须先于逐字稿入库：utterances.project_id 有外键） ----------
+        # v0.16.0：术语表已升级为「全系统一套」（repo_glossary），转写时读的是全局表，
+        # 所以这里不再把第一个工程的 hotwords 抄进新工程 —— 抄了也不会被读到，只会在库里
+        # 留下一条无人消费的旧字段（历史遗留已由迁移 M-22c 并入全局表）。
         repo_projects.create_project(
             pid=pid, name=first.name, source_path=f"{pid}/source.wav",
             source_kind="audio", source_ext="wav", size_bytes=info.size_bytes,
             duration_ms=info.duration_ms, sample_rate=info.sample_rate,
             channels=info.channels, language_hint=first.language_hint,
-            hotwords=list(first.hotwords),
         )
 
         # ---------- 3) 逐字稿：时间平移 + 全局重编号 + speaker_raw 重排 ----------

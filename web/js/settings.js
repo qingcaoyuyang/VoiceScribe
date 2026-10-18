@@ -1,14 +1,15 @@
 /**
  * settings.js —— 设置页（T-053/T-066，H5：阈值在线调参的唯一入口）
  *
- * 左侧 8 个分组（按「你会为什么来改它」分），右侧一次只显示一组：
- *   概览与状态 / 外观与界面 / 声纹与认名 / 纪要与大模型 / 人物画像 / 成本与预算 / 存储与清理 / 隐私与合规
+ * 左侧 9 个分组（按「你会为什么来改它」分），右侧一次只显示一组：
+ *   概览与状态 / 外观与界面 / 声纹与认名 / 术语表（热词）/ 纪要与大模型 / 人物画像 /
+ *   成本与预算 / 存储与清理 / 隐私与合规
  * 其中「可调参数」部分由 FIELDS + GROUPS 两份声明驱动渲染（GET/PUT /api/settings，
  * 白名单 TUNABLE_KEYS，语义非法后端拒绝），其余区块渲染的是实时数据（health / costs /
  * provider / disk / llm-calls / audit），它们没有可搜索的字段。
  *
  * 三条贯穿全页的约定：
- *   · 顶部搜索框（F4）跨全部分组匹配，命中即只留命中项 —— 「找一项」不该先点 8 个分组；
+ *   · 顶部搜索框（F4）跨全部分组匹配，命中即只留命中项 —— 「找一项」不该先点 9 个分组；
  *   · 导出/导入配置（F1）只走 PUT /api/settings 那条既有校验路，不新增端点；
  *   · 金额默认收起（T-190），凭据只显示后端打码摘要（H6）。
  *
@@ -18,6 +19,8 @@
 import {
   VS, costVisible, dialog, el, fmtDate, fmtSize, initChrome, setCostVisible, toast, toastError,
 } from "./api.js";
+
+import { openGlossaryDialog } from "./glossary.js";
 
 const byId = (id) => document.getElementById(id);
 
@@ -125,7 +128,7 @@ const blocksRegistry = [];   // 渲染出来的块：搜索时按块藏/显（�
 
 // ---------------- 设置项搜索（F4）----------------
 //
-// 用户来设置页通常是「我就要改那一项」。8 个分组解决了「乱堆一屏」，但找一项仍要逐个点开看 ——
+// 用户来设置页通常是「我就要改那一项」。分组解决了「乱堆一屏」，但找一项仍要逐个点开看 ——
 // 搜索框把「找」压成一次输入：跨全部分组匹配，命中项所在的分组自动亮起、没命中的整块收起。
 // 匹配面 = 参数名 + 中文标签 + 说明（所以「阈值」「budget」「纪要」都能找到）。
 let searchQuery = "";
@@ -183,12 +186,14 @@ function wireSearch() {
 const GROUP_LABEL = {
   overview: "概览与状态", appearance: "外观与界面", speakers: "声纹与认名", llm: "纪要与大模型",
   profile: "人物画像", cost: "成本与预算", storage: "存储与清理", privacy: "隐私与合规",
+  glossary: "术语表（热词）",
 };
 const GROUP_HINT = {
   overview: "服务状态、凭据配没配全", appearance: "深色 / 浅色",
   speakers: "认名松紧、待确认阈值", llm: "Provider、模型、纪要提示词",
   profile: "画像什么时候自动重算", cost: "预算与 AI 交互记录",
   storage: "磁盘占用与清理", privacy: "数据在哪、怎么删",
+  glossary: "全系统共用的人名 / 专名词表",
 };
 
 // ---------------- 表单渲染 ----------------
@@ -416,7 +421,7 @@ function renderCredSummary(cfg, overrides) {
   host.replaceChildren(dl);
 }
 
-// ---------------- 左侧导航（8 个分组，收放自如）----------------
+// ---------------- 左侧导航（按用途分组，收放自如）----------------
 
 function renderNav() {
   const nav = byId("settings-nav");
@@ -1295,6 +1300,44 @@ function wireShrink() {
 
 // ---------------- ④ TOS 清理 ----------------
 
+// ---------------- ④b 术语表（热词，v0.16.0 起全系统共用）----------------
+
+/** 拉当前那一份全局术语表，渲染「N 条 + 前几个词」的摘要（点「编辑术语表」才打开弹窗）。
+ *
+ *  这里刻意只做摘要不做表格：真正的编辑在 glossary.js 的多行文本框里 —— 真实用法是
+ *  「从会议名单里一次粘 50 个」，逐条增删的表格反而更慢。摘要是为了让用户不用打开弹窗
+ *  就知道「现在到底喂给 ASR 哪些词」，避免「我明明加过」的怀疑。 */
+async function loadGlossary() {
+  const sum = byId("glossary-summary");
+  const prev = byId("glossary-preview");
+  try {
+    const d = await VS.glossary();
+    const items = (d && d.items) || [];
+    const max = (d && d.max) || 200;
+    if (sum) sum.textContent = "当前 " + items.length + " / " + max + " 条";
+    if (prev) {
+      prev.textContent = items.length
+        ? "示例：" + items.slice(0, 12).join("、") + (items.length > 12 ? " …（共 " + items.length + " 条）" : "")
+        : "还是空的。建议先把常出现的领导姓名与内部专名加进来（如「颖总」「四定表」），转写命中率立刻不同。";
+    }
+  } catch (err) {
+    if (sum) sum.textContent = "读取失败";
+    toastError(err);
+  }
+}
+
+function wireGlossary() {
+  byId("btn-glossary-edit").addEventListener("click", () => {
+    const d = openGlossaryDialog({ onSaved: loadGlossary });
+    // 弹窗初始化时才去拉最新值（见 glossary.js：不给 hotwords 就自己 GET），
+    // 所以这里只需等它读完 —— 免得用户一打开就看到上一次的快照。
+    if (d.ready) d.ready.catch(() => {});
+  });
+  byId("btn-glossary-at-project").addEventListener("click", () => { location.href = "/"; });
+}
+
+// ---------------- ④ TOS 清理 ----------------
+
 function wireCleanup() {
   const btn = byId("btn-cleanup");
   const host = byId("cleanup-result");
@@ -1325,7 +1368,7 @@ function wireCleanup() {
 
 async function main() {
   initChrome();
-  renderNav();      // 8 个分组：左侧点一下就切，地址栏带 #分组（可直接分享/直达）
+  renderNav();      // 按用途分组：左侧点一下就切，地址栏带 #分组（可直接分享/直达）
   wireTheme();      // 深色 / 浅色 / 跟随系统
   wireExport();
   wireImport();
@@ -1334,6 +1377,7 @@ async function main() {
   wireDirtyGuard();
   wireCleanup();
   wireShrink();
+  wireGlossary();
   // Provider 编辑弹窗：新增 / 三种模板一键填充（T-124）
   byId("btn-provider-new").addEventListener("click", () => openProviderDialog(null));
   for (const [id, key] of [["btn-preset-ark", "ark"], ["btn-preset-deepseek", "deepseek"],
@@ -1346,7 +1390,8 @@ async function main() {
   byId("btn-audit").addEventListener("click", () => openAuditDialog());
   byId("btn-audit-2").addEventListener("click", () => openAuditDialog());
   byId("btn-goto-speakers").addEventListener("click", () => { location.href = "/speakers.html"; });
-  await Promise.all([loadSettings(), loadOverview(), loadProviders(), loadCosts(), loadDisk()]);
+  await Promise.all([loadSettings(), loadOverview(), loadProviders(), loadCosts(), loadDisk(),
+                     loadGlossary()]);
 }
 
 main().catch((err) => {
