@@ -466,23 +466,41 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
    于是：.filters 吃掉剩余宽度并**横向滚动**（nowrap），工具区宽度随内容自适应。 */
 .filter-row { display: flex; align-items: center; gap: 8px 10px; margin: 12px 0 10px; }
 .filter-row .filters {
-  flex: 1 1 auto; min-width: 0; margin: 0;
+  /* flex-basis 给 0（而不是 auto）：标签区的自然宽度（9 个说话人 chip ≈ 1067px）
+     比整行还宽，若拿它当基准去分配空间，它会跟右边的搜索框抢宽度，把搜索框压到 76px。
+     改成 0 之后分工很干净 —— 标签区只吃「工具区放完后的剩余」，多了就自己横向滚；
+     搜索框的宽度单由下面的 clamp() 决定，谁也不挤谁。 */
+  flex: 1 1 0; min-width: 0; margin: 0;
   flex-wrap: nowrap;                 /* 一行：多了就横向滚，不再折行占高度 */
   overflow-x: auto; overflow-y: hidden;
   scrollbar-width: thin;             /* 滚动条做细：它只是「还有标签」的提示 */
   padding-bottom: 2px;
 }
 .filter-row .filters > * { flex: 0 0 auto; }   /* chip 不许被压扁成竖排单字 */
-.filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; }
-/* 搜索框随可用宽度伸缩：宽屏给足，窄屏自动收，但永远不至于缩成一个点 */
-.filter-tools input[type="text"] { flex: 1 1 180px; width: auto; min-width: 96px; max-width: 320px; }
+/* 工具区（搜索框 + 批量改派）**不参与挤压**：它一缩，搜索框就只剩一条缝。
+   要挤就挤标签区 —— 标签区本来就是可以横向滚动的那个。 */
+.filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; min-width: 0; }
+/* 搜索框宽度跟着窗口变化（用户：搜索框应该随着整体长度来变化）：
+   窗口越宽给得越多，最窄 96px、最宽 320px，不会缩成一个点也不会撑成一大条。 */
+.filter-tools input[type="text"] {
+  flex: 0 1 auto; width: clamp(96px, 18vw, 320px); min-width: 96px; max-width: 320px;
+}
 .filter-tools #q-info { flex: 0 0 auto; white-space: nowrap; }
 @media (max-width: 900px) {
-  /* 极窄屏（含内置预览窗）：筛选行允许折成两行，否则搜索框只剩几十像素 */
-  .filter-row { flex-wrap: wrap; }
-  .filter-row .filters { flex: 1 1 100%; }
-  .filter-tools { flex: 1 1 100%; }
-  .filter-tools input[type="text"] { max-width: none; }
+  /* 极窄屏（含内置预览窗约 400px）：**仍然必须一行** —— 用户的原话是
+     「要确保标签和搜索框及这个批量改派按钮在一行里，如果实在放不下，
+      应该做标签区域左右滚动效果来保证在一行」。
+     所以这里不折行，而是把「工具区」（搜索框 + 批量改派）压到刚好够用的宽度，
+     剩下的全留给标签区横向滚动。搜索框下限放到 76px，够看清「搜索…」提示，
+     点进去获得焦点后仍有浏览器原生的横向滚动可用。 */
+  .filter-row { flex-wrap: nowrap; gap: 6px; }
+  .filter-row .filters { flex: 1 1 0; min-width: 0; }
+  .filter-tools { flex: 0 0 auto; gap: 6px; }
+  .filter-tools input[type="text"] {
+    width: clamp(70px, 15vw, 140px); min-width: 70px; max-width: 140px;
+  }
+  .filter-tools #q-info { display: none; }   /* 极窄屏先隐藏「N 处命中」，字数留位最划算 */
+  .filter-tools .btn { padding: 4px 8px; }
 }
 .chip {
   display: inline-flex; align-items: center; gap: 6px;

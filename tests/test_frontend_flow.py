@@ -511,7 +511,19 @@ def test_project_header_is_exactly_two_lines() -> None:
     assert "overflow-x: auto" in filter_css, "放不下要横向滚动而不是换行"
     chip_css = css.split(".filter-row .filters > * {", 1)[1].split("}", 1)[0]
     assert "flex: 0 0 auto" in chip_css, "chip 不许被压扁成竖排单字"
-    assert 'input[type="text"] { flex: 1 1 180px' in css, "搜索框宽度要随整体伸缩"
+    assert "clamp(96px, 18vw, 320px)" in css, "搜索框宽度要随窗口伸缩（宽屏给足、窄屏收窄）"
+    # 工具区不许参与挤压：它一缩，搜索框就只剩一条缝（v0.16.0 的实际症状是恒 76px）
+    assert ".filter-tools { display: flex; align-items: center; gap: 8px; flex: 0 0 auto" in css, \
+        "工具区宽度要自适应、不被挤压"
+
+    # 窄屏（内置预览窗约 400px）**也必须一行**：用户明确说放不下就让标签区左右滚。
+    # v0.16.0 曾在这里写 flex-wrap: wrap，把「批量改派」挤到第二行 —— 已回退。
+    assert ".filter-row { flex-wrap: nowrap; gap: 6px; }" in css, "窄屏筛选行不许折行"
+    assert ".filter-row .filters { flex: 1 1 0; min-width: 0; }" in css, \
+        "窄屏标签区要吃掉剩余宽度（横向滚动）"
+    assert ".filter-tools { flex: 0 0 auto; gap: 6px; }" in css, "窄屏工具区宽度自适应、不折行"
+    for dead in [".filter-row .filters { flex: 1 1 100%; }", ".filter-tools { flex: 1 1 100%; }"]:
+        assert dead not in css, f"这条会把批量改派挤到第二行，已废弃：{dead}"
 
     # ⑦ 按钮中文一律不许折行（历史高频 bug：中文被压成竖排单字）
     assert "white-space: nowrap" in css.split(".ph-actions .btn {", 1)[1].split("}", 1)[0]
