@@ -298,3 +298,28 @@ CREATE TABLE IF NOT EXISTS speaker_tags (
   PRIMARY KEY (speaker_id, tag_id)
 );
 CREATE INDEX IF NOT EXISTS idx_speaker_tags_tag ON speaker_tags(tag_id);
+
+-- 工程标签（S11 T-232）：工程越攒越多之后，「在列表里找到那个工程」成为主要成本。
+-- 刻意**不复用声纹的 tags 表**：
+--   1) 声纹标签是「人的分类」（部门/角色/内外），工程标签是「事的分类」（客户/季度/评审），
+--      两类语义不同的词表混在一张表里，筛选条上会出现一堆与本域无关的标签；
+--   2) 计数口径不同 —— 声纹标签数「未归档人数」，工程标签数「未删除工程数」，
+--      同一列算不出两个口径。
+-- 命名归一仍是同一把尺子（repo_speakers.name_key → src.util.text.common_key）。
+CREATE TABLE IF NOT EXISTS project_tags (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  name_key   TEXT NOT NULL,
+  color      TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_tags_name_key ON project_tags(name_key);
+
+CREATE TABLE IF NOT EXISTS project_tag_links (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  tag_id     TEXT NOT NULL REFERENCES project_tags(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_project_tag_links_tag ON project_tag_links(tag_id);

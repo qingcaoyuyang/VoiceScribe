@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
 from src import merge
-from src.api.schemas import EmptyProjectBody, MergeProjectsBody, ok, vs
+from src.api.schemas import EmptyProjectBody, MergeProjectsBody, ProjectTagBody, ok, vs
 from src.constants import (
     MAX_IMPORT_ENTRIES,
     MAX_IMPORT_UNCOMPRESSED_BYTES,
@@ -34,7 +34,7 @@ from src.pipeline.errors import (
     VoiceScribeError,
 )
 from src.storage import files as files_mod
-from src.storage import repo_projects, repo_speakers, repo_utterances
+from src.storage import repo_audit, repo_project_tags, repo_projects, repo_speakers, repo_utterances
 from src.util import ffmpeg
 from src.util.color import suggest_color
 from src.util.ids import new_id
@@ -322,16 +322,27 @@ async def merge_projects(request: Request, body: MergeProjectsBody) -> dict[str,
 
 @router.get("/api/projects")
 async def list_projects(
-    request: Request, limit: int = 100, offset: int = 0, status: str | None = None
+    request: Request,
+    limit: int = 100,
+    offset: int = 0,
+    status: str | None = None,
+    tag: str | None = None,
 ) -> dict[str, Any]:
-    rows = repo_projects.list_projects(limit=limit, offset=offset, status=status)
-    total = repo_projects.count_projects(status=status)
-    return ok({
-        "items": [_project_view(r) for r in rows],
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    })
+    """工程清单。tag=<工程标签 id> 时只回贴了该标签的工程（S11 按标签定位工程）。
+
+    标签随卡片一次带回（tags_map 批量查）：卡片上要显示标签，逐个补请求是
+    最容易在工程变多时把列表拖慢的写法。
+    """
+
+    rows = repo_projects.list_projects(limit=limit, offset=offset, status=status, tag=tag)
+    total = repo_projects.count_projects(status=status, tag=tag)
+    tmap = repo_project_tags.tags_map([r.id for r in rows])
+    items = []
+    for r in rows:
+        view = _project_view(r)
+        view["tags"] = [_ptag_view(t) for t in tmap.get(r.id, [])]
+        items.append(view)
+    return ok({"items": items, "total": total, "limit": limit, "offset": offset})
 
 
 @router.get("/api/projects/{pid}")
@@ -341,6 +352,7 @@ async def get_project(request: Request, pid: str) -> dict[str, Any]:
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     view["disk"] = pf.disk_stats() if pf.exists() else None
     view["stages"] = pf.stage_timings() if pf.exists() else []   # T-142 耗时面板
+    view["tags"] = [_ptag_view(t) for t in repo_project_tags.tags_of_project(pid)]
     return ok(view)
 
 
@@ -362,11 +374,28 @@ async def patch_project(request: Request, pid: str, body: dict[str, Any]) -> dic
         if scene not in ("", "meeting", "training", "daily"):
             raise InvalidRequest("scene 只能是 meeting / training / daily 或留空")
         fields["scene"] = scene
-    if not fields:
-        raise InvalidRequest("没有可更新的字段（支持 name / hotwords / scene）")
-    repo_projects.update_project(pid, **fields)
-    log.info("工程更新 project=%s 字段=%s", pid, ",".join(fields))
-    return ok(_project_view(_proj(pid), with_stats=True))
+    # S11：工程标签「整组覆盖」语义 —— 前端提交的是最终选中集合，不是差量。
+    # 单独走 set_project_tags（多对多表），不能混进 update_project 的字段更新里。
+    has_tags = "tags" in body
+    if not fields and not has_tags:
+        raise InvalidRequest("没有可更新的字段（支持 name / hotwords / scene / tags）")
+    if fields:
+        repo_projects.update_project(pid, **fields)
+    if has_tags:
+        raw_tags = body.get("tags")
+        if not isinstance(raw_tags, list) or any(not isinstance(x, str) for x in raw_tags):
+            raise InvalidRequest("tags 必须是字符串数组（工程标签 id）")
+        repo_project_tags.set_project_tags(pid, raw_tags)
+        repo_audit.record(
+            "project_tag_set", target=_proj(pid).name, project_id=pid,
+            detail=f"标签设为 {len(set(raw_tags))} 个",
+        )
+    changed = sorted(set(fields) | ({"tags"} if has_tags else set()))
+    log.info("工程更新 project=%s 字段=%s", pid, ",".join(changed))
+    view = _project_view(_proj(pid), with_stats=True)
+    # 带上 tags，与 GET /api/projects/{pid} 同形：调用方拿到这一次的返回就能直接重绘。
+    view["tags"] = [_ptag_view(t) for t in repo_project_tags.tags_of_project(pid)]
+    return ok(view)
 
 
 MAX_HOTWORDS = 200
@@ -442,6 +471,59 @@ async def open_project_folder(
 
 
 # ---------------- .vsproj 导出 / 导入（T-055 / TC-065）----------------
+
+
+# ---------------- S11 工程标签（T-232）----------------
+# 与声纹标签同一套交互口径：同名（归一后）**返回已有标签**，不是报错。
+# 三个写入口都留审计 —— 标签是「多个工程共用的分类」，谁改了会影响列表的筛选结果。
+
+
+def _ptag_view(t: repo_project_tags.ProjectTagRow) -> dict[str, Any]:
+    return {"id": t.id, "name": t.name, "color": t.color, "count": t.count}
+
+
+@router.get("/api/project-tags")
+async def list_project_tags(request: Request) -> dict[str, Any]:
+    rows = repo_project_tags.list_tags(with_counts=True)
+    return ok({"items": [_ptag_view(t) for t in rows], "total": len(rows)})
+
+
+@router.post("/api/project-tags")
+async def create_project_tag(request: Request, body: ProjectTagBody) -> dict[str, Any]:
+    nm = body.name.strip()
+    if not nm:
+        raise InvalidRequest("标签名不能为空")
+    before = repo_project_tags.get_tag_by_name(nm)
+    t = repo_project_tags.create_tag(nm, color=body.color)
+    if before is None:
+        repo_audit.record("project_tag_create", target=t.name, detail="工程标签 " + t.name)
+    return ok({"tag": _ptag_view(t), "existed": before is not None})
+
+
+@router.patch("/api/project-tags/{tid}")
+async def update_project_tag(request: Request, tid: str, body: ProjectTagBody) -> dict[str, Any]:
+    t = repo_project_tags.get_tag(tid)
+    if t is None:
+        raise ProjectNotFound(f"标签不存在：{tid}")
+    try:
+        updated = repo_project_tags.update_tag(tid, name=body.name, color=body.color)
+    except ValueError as exc:      # 改名撞到别的标签 → 400 + 人话
+        raise InvalidRequest(str(exc)) from None
+    repo_audit.record(
+        "project_tag_rename", target=str(body.name), detail=f"原「{t.name}」→「{body.name}」"
+    )
+    assert updated is not None
+    return ok({"tag": _ptag_view(updated)})
+
+
+@router.delete("/api/project-tags/{tid}")
+async def delete_project_tag(request: Request, tid: str) -> dict[str, Any]:
+    t = repo_project_tags.get_tag(tid)
+    if t is None:
+        raise ProjectNotFound(f"标签不存在：{tid}")
+    n = repo_project_tags.delete_tag(tid)
+    repo_audit.record("project_tag_delete", target=t.name, detail=f"解除 {n} 个工程的关联")
+    return ok({"deleted": tid, "name": t.name, "unlinked": n})
 
 def _utt_line(u: repo_utterances.UttRow) -> dict[str, Any]:
     return {
@@ -612,6 +694,9 @@ def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
         "name": proj.name,
         "utterance_count": len(utts),
         "speaker_count": len(spk_ids),
+        # S11：工程标签随包走。同样存**名字**不存 id（id 是本库语义，换机器就指错了）；
+        # 老包没有这个键 → 导入端按空列表处理，不阻断。
+        "tags": [t.name for t in repo_project_tags.tags_of_project(pid)],
         "files": names,
     }
 
@@ -725,6 +810,16 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
         )
         new_rows = _restore_utterances(zf, pid, name_to_id)
         repo_utterances.bulk_upsert(new_rows)
+        # S11：工程标签按名字还原（老包无该键 → 空列表）。零成本、不阻断导入：
+        # 导入者看到工程时能一眼认出「这是哪个客户的会」。
+        restored_tag_ids: list[str] = []
+        for tname in manifest.get("tags") or []:
+            try:
+                restored_tag_ids.append(repo_project_tags.create_tag(str(tname)).id)
+            except ValueError:
+                continue  # 空名标签：跳过，不因为一个坏标签让整包导入失败
+        if restored_tag_ids:
+            repo_project_tags.set_project_tags(pid, restored_tag_ids)
     except Exception:
         _rollback_import(pid, pf, created_speakers)
         raise

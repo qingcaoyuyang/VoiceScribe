@@ -85,9 +85,17 @@ export const VS = {
     if (params.limit) q.set("limit", params.limit);
     if (params.offset) q.set("offset", params.offset);
     if (params.status) q.set("status", params.status);
+    if (params.tag) q.set("tag", params.tag);
     const s = q.toString();
     return api.get("/api/projects" + (s ? "?" + s : ""));
   },
+  // ---- S11 工程标签（T-232）：与声纹标签同一套交互，但走独立端点（人 vs 事两张表）----
+  /** 全部工程标签（带关联工程数）。 */
+  projectTags: () => api.get("/api/project-tags"),
+  /** 建工程标签。同名（归一后）后端返回已有标签 + existed=true，不是报错。 */
+  createProjectTag: (name, color = "") => api.post("/api/project-tags", { name, color }),
+  patchProjectTag: (tid, body) => api.patch(`/api/project-tags/${tid}`, body),
+  deleteProjectTag: (tid) => api.del(`/api/project-tags/${tid}`),
   createProject: (form) => api.postForm("/api/projects", form),
   getProject: (pid) => api.get(`/api/projects/${pid}`),
   /** S8a：先建空壳（¥0，不入队），之后 importAudio 补音频才开始处理。 */

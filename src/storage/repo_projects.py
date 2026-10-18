@@ -168,23 +168,37 @@ def get_project(pid: str) -> ProjectRow | None:
 
 
 def list_projects(
-    *, limit: int = 100, offset: int = 0, status: str | None = None
+    *, limit: int = 100, offset: int = 0, status: str | None = None, tag: str | None = None
 ) -> list[ProjectRow]:
     from src.storage import db
 
     sql = f"SELECT {_PROJ_COLS} FROM projects"
+    where: list[str] = []
     params: list[Any] = []
     if status:
-        sql += " WHERE status=?"
+        where.append("status=?")
         params.append(status)
+    if tag:
+        # S11（T-232）：按标签筛工程。用 IN 子查询而不是 JOIN —— JOIN 在「一个工程
+        # 贴两个同一标签」时不会重复（主键去重），但 IN 的意图更直白，也更好读。
+        where.append("id IN (SELECT project_id FROM project_tag_links WHERE tag_id=?)")
+        params.append(tag)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     return [ProjectRow.from_row(r) for r in db.query(sql, tuple(params))]
 
 
-def count_projects(status: str | None = None) -> int:
+def count_projects(status: str | None = None, tag: str | None = None) -> int:
     from src.storage import db
 
+    if tag:
+        sql = "SELECT COUNT(*) FROM projects WHERE id IN (SELECT project_id FROM project_tag_links WHERE tag_id=?)"
+        if status:
+            sql += " AND status=?"
+            return int(db.scalar(sql, (tag, status), 0))
+        return int(db.scalar(sql, (tag,), 0))
     if status:
         return int(db.scalar("SELECT COUNT(*) FROM projects WHERE status=?", (status,), 0))
     return int(db.scalar("SELECT COUNT(*) FROM projects", (), 0))

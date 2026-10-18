@@ -232,6 +232,17 @@ class TagBody(BaseModel):
     color: str = ""
 
 
+class ProjectTagBody(BaseModel):
+    """工程标签（S11 T-232）：与 TagBody 同形，但走 /api/project-tags 这一套端点。
+
+    刻意不复用 TagBody：两套标签各自独立（人 vs 事），共用一个模型会让
+    「这个 name 到底写进哪张表」变成隐式约定，改一端容易漏另一端。
+    """
+
+    name: str
+    color: str = ""
+
+
 class ProviderBody(BaseModel):
     """POST/PUT /api/llm/providers：字段全可选，按 model_fields_set 判断「是否传了」。
 

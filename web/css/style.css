@@ -559,6 +559,25 @@ button.chip { font-family: inherit; }
 .merge-order .btn.xs { flex: 0 0 auto; padding: 2px 7px; }
 .merge-order .btn.xs:disabled { opacity: 0.35; cursor: not-allowed; }
 
+/* ---------- 工程列表：清单式 / 按日期分组（S11 三视图） ---------- */
+/* 清单式一屏能看十几行，窄屏时让表格横向滚动而不是把中文压成竖排。 */
+.proj-table-wrap { overflow-x: auto; }
+.proj-table { min-width: 640px; }
+.proj-table .strong { font-weight: 600; }
+.proj-table td .btn { white-space: nowrap; }
+.proj-tr { cursor: pointer; }
+/* 标签条：卡片与清单共用，点标签即筛选（与声纹库同一口径）。 */
+.proj-tagstrip { display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.proj-tagstrip .tag { cursor: pointer; }
+.proj-tagstrip .tag:hover { border-color: var(--edge); color: var(--text); }
+/* 按日期分组：组头用「年月」做锚点，组内仍是倒序卡片。 */
+.proj-groups { display: flex; flex-direction: column; gap: 4px; }
+.proj-group-head { display: flex; align-items: baseline; gap: 10px; margin: 14px 0 8px; }
+.proj-group-head::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.proj-group-title { font-weight: 650; font-size: 14.5px; }
+/* 通用：内联强调（此前只在 JS 里用过 class="strong"，样式一直缺） */
+.strong { font-weight: 600; }
+
 @media (max-width: 680px) {
   .profile-tab-layout { grid-template-columns: 1fr; gap: 10px; }
   .profile-tab-nav { position: static; flex-direction: row; overflow-x: auto; padding-bottom: 2px; }

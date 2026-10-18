@@ -63,6 +63,8 @@ CI（`.github/workflows/ci.yml`）在 push 到 `master` 时跑同一套。
 |---|---|
 | 需求与设计 | `docs/01-系统架构设计方案.md`、`docs/02-全局开发计划.md` |
 | 当前进度与计划 | `docs/05-全量版详细开发计划.md`、`docs/06-画像与实时录音开发计划.md` |
+| 产品化与发行（待开发） | `docs/07-产品化与发行计划.md` |
+| 网盘同步（待授权） | `docs/08-工程同步与网盘绑定方案.md` |
 | 日常命令 | [COMMANDS.md](COMMANDS.md) |
 | 版本台账 | [CHANGELOG.md](CHANGELOG.md) |
 | 用户视角说明 | [README.md](README.md) |

@@ -33,6 +33,11 @@ ACTIONS: dict[str, str] = {
     "tag_create": "新建标签",
     "tag_rename": "重命名标签",
     "tag_delete": "删除标签",
+    # S11（T-232）：工程标签。与声纹标签分开记，事后能分清「这 5 个标签是给工程的」。
+    "project_tag_create": "新建工程标签",
+    "project_tag_rename": "重命名工程标签",
+    "project_tag_delete": "删除工程标签",
+    "project_tag_set": "调整工程标签",
     "profile_generate": "生成画像",
     "profile_correct": "纠正画像",
     "project_merge": "合并工程",

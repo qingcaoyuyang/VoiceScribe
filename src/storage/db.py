@@ -42,6 +42,8 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "speaker_profiles",
     "tags",
     "speaker_tags",
+    "project_tags",
+    "project_tag_links",
 )
 
 
@@ -104,6 +106,23 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "PRIMARY KEY (speaker_id, tag_id))",
     ),
     ("M-20d", "CREATE INDEX IF NOT EXISTS idx_speaker_tags_tag ON speaker_tags(tag_id)"),
+    # S11（T-232）：工程标签。工程越攒越多之后，「在列表里找到那个工程」是主要成本。
+    # 与声纹标签分成两张表（语义域与计数口径都不同，见 schema.sql 注释），
+    # 但「同名归一」复用 repo_speakers.name_key 这一把尺子。
+    (
+        "M-21a",
+        "CREATE TABLE IF NOT EXISTS project_tags (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+        "name_key TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    ),
+    ("M-21b", "CREATE UNIQUE INDEX IF NOT EXISTS idx_project_tags_name_key ON project_tags(name_key)"),
+    (
+        "M-21c",
+        "CREATE TABLE IF NOT EXISTS project_tag_links (project_id TEXT NOT NULL, "
+        "tag_id TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "PRIMARY KEY (project_id, tag_id))",
+    ),
+    ("M-21d", "CREATE INDEX IF NOT EXISTS idx_project_tag_links_tag ON project_tag_links(tag_id)"),
 )
 
 
