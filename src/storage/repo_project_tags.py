@@ -178,12 +178,41 @@ def set_project_tags(pid: str, tag_ids: list[str]) -> None:
     wanted = [str(t) for t in tag_ids]
     with db.transaction() as c:
         c.execute("DELETE FROM project_tag_links WHERE project_id=?", (pid,))
+        # 只挂库里面真有的标签：关联表两侧都是 ON DELETE CASCADE 的外键，
+        # 传一个已不存在的 tag_id（别处刚把它删了、旧页面拿着过期清单提交）会
+        # 撞 FOREIGN KEY constraint failed → 冒成 500「服务内部错误」。
+        # 这里按「最终选中集合」的本意做收敛：不存在的项直接忽略，不阻断其余标签落库。
+        wanted = _existing_tag_ids(c, wanted)
         ts = now_sec()
         for tid in wanted:
             c.execute(
                 "INSERT OR IGNORE INTO project_tag_links(project_id,tag_id,created_at) VALUES(?,?,?)",
                 (pid, tid, ts),
             )
+
+
+def _existing_tag_ids(c: Any, wanted: list[str]) -> list[str]:
+    """过滤掉库里面已不存在的 tag_id（顺带去重，保持用户给的顺序）。
+
+    为什么不在路由层拦成 400：用户提交的是「最终选中集合」，其中混进一个
+    *已经被删掉* 的标签（多标签页都开着、在别处删了它）是最正常的操作路径，
+    把它变成一次报错让整组标签都存不进去，比忽略它更糟。真正非法的输入
+    （不是字符串数组）在路由层已经拦下了。
+    """
+
+    if not wanted:
+        return []
+    uniq: list[str] = []
+    seen: set[str] = set()
+    for tid in wanted:
+        if tid not in seen:
+            seen.add(tid)
+            uniq.append(tid)
+    # 占位符个数由参数个数决定（全是 "?"），没有用户输入拼进 SQL 的机会
+    sql = "SELECT id FROM project_tags WHERE id IN (" + ",".join("?" * len(uniq)) + ")"
+    rows = c.execute(sql, uniq)
+    alive = {str(r["id"]) for r in rows}
+    return [tid for tid in uniq if tid in alive]
 
 
 def project_ids_with_tag(tag_id: str) -> list[str]:

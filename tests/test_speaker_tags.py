@@ -135,6 +135,23 @@ def test_set_speaker_tags_is_full_overwrite(tmp_db: Path) -> None:
     assert repo_speakers.tags_of_speaker(sid) == []
 
 
+def test_set_speaker_tags_ignores_stale_tag_id(tmp_db: Path) -> None:
+    """已被删掉的标签 id 要忽略，不能让整组标签保存失败（与工程标签同一口径）。
+
+    修复前：DELETE FROM speaker_tags 之后 INSERT 一个死 tag_id 会撞 ON DELETE CASCADE
+    外键，冒成 500「服务内部错误」。多标签页里拿着过期清单提交是正常路径，
+    该忽略而不是报错。
+    """
+
+    sid = _mk("过期标签人")
+    alive = repo_speakers.create_tag("活着的").id
+    doomed = repo_speakers.create_tag("待删的").id
+    repo_speakers.delete_tag(doomed)
+
+    repo_speakers.set_speaker_tags(sid, [alive, doomed, "never-existed"])
+    assert [t.id for t in repo_speakers.tags_of_speaker(sid)] == [alive]
+
+
 def test_tags_map_is_batched_and_speaker_ids_with_tag_filters_archived(tmp_db: Path) -> None:
     """列表页用的批量取标签 + 按标签筛人（默认排除归档）。"""
 

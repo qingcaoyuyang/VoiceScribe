@@ -173,3 +173,40 @@ def test_api_unknown_tag_filter_returns_empty(client: TestClient) -> None:
     got = _data(client.get("/api/projects", params={"tag": "nosuchtag"}))
     assert got["items"] == [] and got["total"] == 0
 
+
+def test_api_stale_tag_id_is_ignored_not_500(client: TestClient) -> None:
+    """贴一个**已被删掉**的标签 id：忽略它，其余标签照常落库。
+
+    真实路径：用户开着两个标签页，在 A 页删掉某标签，回 B 页保存（B 页的清单是旧的）。
+    修复前这里会撞 FOREIGN KEY constraint failed，冒成 500「服务内部错误」，整组标签全存不进去。
+    断言的正是「合法标签不受牵连」：只忽略那一个死 id，不是整单失败。
+    """
+
+    pid = _mk_project("API-过期标签")
+    alive = _data(client.post("/api/project-tags", json={"name": "S11还活着"}))["tag"]["id"]
+    doomed = _data(client.post("/api/project-tags", json={"name": "S11待删"}))["tag"]["id"]
+    _data(client.request("DELETE", "/api/project-tags/" + doomed))
+
+    payload = {"tags": [alive, doomed, "never-existed"]}
+    resp = client.patch("/api/projects/" + pid, json=payload)
+    assert resp.status_code == 200, str(resp.status_code) + " " + resp.text[:300]
+    got = _data(client.patch("/api/projects/" + pid, json=payload))
+    assert [x["id"] for x in got["tags"]] == [alive]
+    # 死 id 不该被写进关联表（写进去也指不到任何标签，筛选条会永远空一个）
+    assert _data(client.get("/api/projects", params={"tag": doomed}))["items"] == []
+
+
+def test_set_project_tags_dedupes_keeping_order(tmp_db: Path) -> None:
+    """重复提交同一个标签只留一条（关联表是复合主键，靠 INSERT OR IGNORE 兜底）。
+
+    注意 tags_of_project 是按标签名排序返回的（不是插入序），所以比集合而不是比序列。
+    """
+
+    p1 = _mk_project("去重")
+    a = repo_project_tags.create_tag("甲标签").id
+    b = repo_project_tags.create_tag("乙标签").id
+    repo_project_tags.set_project_tags(p1, [a, b, a, b, a])
+    got = repo_project_tags.tags_of_project(p1)
+    assert sorted(t.id for t in got) == sorted([a, b])
+    assert len(got) == 2      # 重复项没变成 5 行
+

@@ -763,12 +763,34 @@ def set_speaker_tags(sid: str, tag_ids: list[str]) -> None:
     wanted = [str(t) for t in tag_ids]
     with db.transaction() as c:
         c.execute("DELETE FROM speaker_tags WHERE speaker_id=?", (sid,))
+        # 与工程标签同口径：只挂库里真有的 tag_id。传一个已被删掉的标签会
+        # 撞 ON DELETE CASCADE 外键 → 500「服务内部错误」，而「多标签页中
+        # 有一个过期清单」是正常操作路径，不该整组失败。非字符串数组已在路由层拦下。
+        wanted = _existing_tag_ids(c, wanted)
         ts = now_sec()
         for tid in wanted:
             c.execute(
                 "INSERT OR IGNORE INTO speaker_tags(speaker_id,tag_id,created_at) VALUES(?,?,?)",
                 (sid, tid, ts),
             )
+
+
+def _existing_tag_ids(c: Any, wanted: list[str]) -> list[str]:
+    """过滤掉库里面已不存在的 tag_id（顺带去重，保持用户给的顺序）。"""
+
+    if not wanted:
+        return []
+    uniq: list[str] = []
+    seen: set[str] = set()
+    for tid in wanted:
+        if tid not in seen:
+            seen.add(tid)
+            uniq.append(tid)
+    # 占位符个数由参数个数决定（全是 "?"），没有用户输入拼进 SQL 的机会
+    sql = "SELECT id FROM tags WHERE id IN (" + ",".join("?" * len(uniq)) + ")"
+    rows = c.execute(sql, uniq)
+    alive = {str(r["id"]) for r in rows}
+    return [tid for tid in uniq if tid in alive]
 
 
 def speaker_ids_with_tag(tag_id: str, *, include_archived: bool = False) -> list[str]:
