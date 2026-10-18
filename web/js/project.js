@@ -27,6 +27,23 @@ import { openGlossaryDialog } from "./glossary.js";
 const PID = pidFromUrl();
 const byId = (id) => document.getElementById(id);
 
+/** 说话人栏展开/收起（v0.14.0）：版面紧张时把右侧整栏让给逐字稿。
+ *  偏好存 localStorage —— 这是「我怎么用这个页面」的选择，不该每次重来。 */
+const RAIL_KEY = "vs_project_rail";           // "1" = 展开（默认），"0" = 收起
+function railOpen() { try { return localStorage.getItem(RAIL_KEY) !== "0"; } catch { return true; } }
+function setRailOpen(on) {
+  const d = document.querySelector(".detail");
+  if (d) d.classList.toggle("rail-hidden", !on);
+  const btn = byId("btn-toggle-rail");
+  if (btn) {
+    btn.textContent = on ? "收起说话人" : "展开说话人";
+    btn.title = on ? "收起右侧说话人面板，把版面全留给逐字稿" : "展开右侧说话人面板";
+  }
+  try { localStorage.setItem(RAIL_KEY, on ? "1" : "0"); } catch { /* 存不下只在本次会话生效 */ }
+  // 面板宽度变了 → 虚拟列表要按新宽度重算每行占几行文字，否则行高会整体偏一格
+  if (S.list) setTimeout(() => S.list.resize(), 30);
+}
+
 /** 触发浏览器下载（导出逐字稿/纪要/工程包共用）。 */
 function saveBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -858,8 +875,9 @@ async function renderSeparation() {
 
   const btnRecheck = el("button", { class: "btn xs ghost", text: "复核错分", title: "逐句比对各组中心，标出「这句更像说话人N」（纯本地，不花钱）" });
   const btnListen = el("button", { class: "btn xs", text: "逐个听判" });
-  const head = el("div", { class: "row" }, [
-    el("h2", { style: { margin: "0" }, text: "分离质检" }),
+  // 标题由外层 <details> 的 summary 承担，这里只放动作，避免「分离质检」出现两次
+  const head = el("div", { class: "row", style: { marginTop: "2px" } }, [
+    el("span", { class: "small muted", text: "只提示、不动手：复核要你自己点。" }),
     el("span", { class: "spacer", style: { flex: "1" } }),
     btnRecheck,
   ]);
@@ -867,6 +885,13 @@ async function renderSeparation() {
   const flagged = ((S.transcript && S.transcript.utterances) || []).filter((u) => u.recheck_flag);
   const q = pendingCards();
   const nodes = [head];
+  // 折叠着也能看出「有没有事」：疑似错分多少句、多少组待听判
+  const hint = byId("separation-hint");
+  if (hint) {
+    hint.textContent = (flagged.length || q.length)
+      ? "疑似错分 " + flagged.length + " 句 · 待听判 " + q.length + " 组"
+      : "组间相似度矩阵 · 暂无异常";
+  }
 
   // ① 听判入口：百分比低于 60% 就不替用户拍板（优化点4）
   nodes.push(el("div", { class: "row", style: { marginTop: "8px" } }, [
@@ -1041,7 +1066,13 @@ function renderInfo() {
     kv.appendChild(el("dt", { text: k }));
     kv.appendChild(el("dd", { text: String(v) }));
   }
-  const nodes = [el("h2", { style: { marginTop: "0" }, text: "工程信息" }), kv];
+  // 标题由外层 <details> 的 summary 承担，这里不再重复一个 h2
+  const nodes = [kv];
+  const infoHint = byId("info-hint");
+  if (infoHint) {
+    infoHint.textContent = fmtDur(p.duration_ms) + " · " + (st ? st.utterance_count + " 句" : "—") +
+      " · " + (st ? st.speaker_count + " 人" : "—");
+  }
 
   // 阶段耗时（T-142）：数据来自 stage_<n>.json；S4 之前的老工程没有耗时，就整块不显示
   const stages = (p.stages || []).filter((s) => s.elapsed_ms !== null && s.elapsed_ms !== undefined);
@@ -1272,6 +1303,27 @@ function openReplaceDialog() {
   setTimeout(() => findIn.focus(), 60);
   return d;
 }
+/** 「更多 ▾」菜单：点开/收起，点空白或按 Esc 关闭。 */
+function wireMoreMenu() {
+  const btn = byId("btn-more");
+  const menu = byId("more-menu");
+  if (!btn || !menu) return;
+  const close = () => {
+    menu.classList.add("hidden");
+    btn.setAttribute("aria-expanded", "false");
+  };
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = menu.classList.toggle("hidden");
+    btn.setAttribute("aria-expanded", String(!open));
+  });
+  menu.addEventListener("click", close);
+  document.addEventListener("click", (e) => {
+    if (!menu.classList.contains("hidden") && !menu.contains(e.target) && e.target !== btn) close();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+}
+
 function wireHeader() {
   // 导出逐字稿（第 3 项优化）：顶部只留一个入口，点开再选格式。
   // 后端五个格式一直在（routes_transcript.py:499-600），文件名由后端 content-disposition 下发。
@@ -1431,6 +1483,12 @@ function wireHeader() {
       toast(r.revealed ? "已在 Finder 中打开：" + r.path : "工程目录：" + r.path, "ok", 6000);
     } catch (err) { toastError(err); } finally { btn.disabled = false; }
   });
+
+  wireMoreMenu();
+  // 说话人栏：工具栏按钮与栏内「收起」都走同一个开关（口径一致）
+  byId("btn-toggle-rail").addEventListener("click", () => setRailOpen(!railOpen()));
+  byId("btn-rail-hide").addEventListener("click", () => setRailOpen(false));
+  setRailOpen(railOpen());
 }
 
 function wireSearch() {

@@ -182,6 +182,48 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
 .page-head { display: flex; align-items: flex-end; gap: 14px; margin-bottom: 16px; }
 .page-head .spacer { flex: 1; }
 
+/* ---------- 工程详情页头：标题行 + 动作行（v0.14.0 紧凑化）----------
+   以前 9 个动作按钮和标题挤在同一行，窄屏时 flex 会把按钮里的中文压成竖排单字
+   （「导出逐字稿」变四行）。现在固定两行：第一行标题+状态，第二行动作，
+   动作行里只有 3 个常驻按钮，其余进「更多」菜单。 */
+.page-head.ph-stacked { display: block; margin-bottom: 12px; }
+.ph-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ph-title { align-items: flex-start; }
+.ph-title .ph-name { flex: 1; min-width: 0; }
+.ph-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-title .sub { margin: 0; }
+/* 状态标签允许换行（它本身是多个小徽章），但不许把单个徽章压成竖排 */
+.ph-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.ph-actions { margin-top: 10px; row-gap: 8px; }
+/* 动作按钮一律不折行：中文在窄容器里被压成竖排是历史高频 bug */
+.ph-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+
+/* 「更多」下拉：点开才出现，点空白/选完即收 */
+.menu-wrap { position: relative; flex: 0 0 auto; }
+.menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60;
+  min-width: 176px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.menu-item {
+  appearance: none; border: 1px solid transparent; background: transparent;
+  color: var(--text); text-align: left; font: inherit; font-size: 13px;
+  padding: 7px 10px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+}
+.menu-item:hover:not(:disabled) { background: var(--panel-2); }
+.menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.menu-item.danger { color: var(--bad); }
+.menu-item.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.12); }
+
+@media (max-width: 720px) {
+  .ph-title { align-items: center; }
+  .ph-status { justify-content: flex-start; }
+  /* 窄屏（含内置预览窗 ~394px）下工程名宁可折成两行，也不要被截成「AIOS周会 实时录…」 */
+  .ph-title h1 { white-space: normal; overflow: visible; }
+}
+
 .grid { display: grid; gap: 14px; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 
@@ -311,8 +353,27 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 /* ---------- 工程详情布局 ---------- */
-.detail { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
+.detail { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
 @media (max-width: 1180px) { .detail { grid-template-columns: minmax(0, 1fr); } }
+/* 说话人栏收起：整栏不占位置，逐字稿直接吃满宽度（#btn-toggle-rail / #btn-rail-hide）。
+   记忆在 localStorage，用户不用每次进来都收一遍。 */
+.detail.rail-hidden { grid-template-columns: minmax(0, 1fr); }
+.detail.rail-hidden .detail-rail { display: none; }
+.detail-rail { position: sticky; top: 56px; }
+.rail-collapse { margin-left: auto; }
+
+/* 逐字稿下方的折叠面板（分离质检 / 工程信息）—— 默认收起，点开才占版面 */
+.sub-card { margin-top: 14px; padding: 0; overflow: hidden; }
+.sub-card-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  cursor: pointer; padding: 10px 16px; list-style: none; user-select: none;
+}
+.sub-card-head::-webkit-details-marker { display: none; }
+.sub-card-head:hover { background: var(--hover-soft); }
+.sub-card-title { font-weight: 650; font-size: 13.5px; }
+.sub-card-head::after { content: "▾"; margin-left: auto; color: var(--muted); font-size: 12px; }
+.sub-card[open] .sub-card-head::after { content: "▴"; }
+.sub-card > div { padding: 0 16px 14px; }
 
 .player-panel { position: sticky; top: 56px; z-index: 20; }
 .wave-box { position: relative; margin: 8px 0 4px; }
@@ -338,7 +399,7 @@ button.chip { font-family: inherit; }
 
 /* ---------- 逐字稿（虚拟滚动） ---------- */
 .scroller {
-  height: min(64vh, 760px);
+  height: min(70vh, 900px);
   overflow-y: auto;
   position: relative;
   background: var(--bg-soft);
