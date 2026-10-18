@@ -158,7 +158,10 @@ export const VS = {
   /** 逐句复核（T-111）：kind=recheck，纯本地计算，永远 ¥0。 */
   recheck: (pid) => api.post(`/api/projects/${pid}/recheck`, {}),
 
-  speakers: (includeArchived = false) => api.get(`/api/speakers?include_archived=${includeArchived}`),
+  /** 声纹库清单。tag=<标签id> 时只回该标签下的人（S10 按标签筛选取人）。 */
+  speakers: (includeArchived = false, tag = "") =>
+    api.get(`/api/speakers?include_archived=${includeArchived}`
+      + (tag ? `&tag=${encodeURIComponent(tag)}` : "")),
   speaker: (sid) => api.get(`/api/speakers/${sid}`),
   sampleAudioUrl: (sid, sampleId) => `/api/speakers/${sid}/samples/${sampleId}/audio`,
   patchSpeaker: (sid, body) => api.patch(`/api/speakers/${sid}`, body),
@@ -170,6 +173,15 @@ export const VS = {
   eraseSpeaker: (sid) => api.post(`/api/speakers/${sid}/erase`, {}),
   /** 审计日志（T-164）：建档 / 确认 / 改派 / 合并 / 拆分 / 抹除 / 导出。 */
   auditLog: (limit = 100) => api.get(`/api/audit-log?limit=${limit}`),
+  // ---- S10 标签管理（T-220）----
+  /** 全部标签（带未归档关联人数）。标签是选人时的筛选维度。 */
+  tags: () => api.get("/api/tags"),
+  /** 建标签。同名（归一后）后端返回已有标签 + existed=true，不是报错。 */
+  createTag: (name, color = "") => api.post("/api/tags", { name, color }),
+  patchTag: (tid, body) => api.patch(`/api/tags/${tid}`, body),
+  deleteTag: (tid) => api.del(`/api/tags/${tid}`),
+  /** 整库重排配色：库大了旧口径会撞色，给一个可人工触发的重排开关。 */
+  recolorSpeakers: () => api.post("/api/speakers/recolor", {}),
   // ---- S7-new：人物画像（人格/性格分析 + 金句沉淀）----
   /** 读画像：没生成过也是 200，exists=false（前端据此显示「生成画像」）。 */
   profile: (sid) => api.get(`/api/speakers/${sid}/profile`),

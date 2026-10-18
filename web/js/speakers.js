@@ -12,22 +12,30 @@
 
 import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, qs, toast, toastError,
          costVisible, cssColor } from "./api.js";
-import { COLOR_CHOICES, dupSpeakerHint, findDupSpeaker } from "./annotate.js";
+import { COLOR_CHOICES, dupSpeakerHint, findDupSpeaker, invalidateTags, loadTags,
+         speakerAttrInputs, tagPicker, suggestColor } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
-const S = { items: [], showArchived: false, overview: null };
+const S = { items: [], showArchived: false, overview: null, tags: [], tagFilter: "" };
 
 // ---------------- 加载与渲染 ----------------
 
 async function refresh({ silent = false } = {}) {
   try {
-    const data = await VS.speakers(S.showArchived);
+    const data = await VS.speakers(S.showArchived, S.tagFilter);
     S.items = data.items || [];
     renderSummary();
     renderList();
   } catch (err) {
     if (!silent) toastError(err);
   }
+  // 标签清单：筛选条与编辑弹窗都要它。失败不影响卡片列表（拿旧的也比全页报错好）。
+  try {
+    S.tags = await loadTags();
+  } catch {
+    S.tags = S.tags || [];
+  }
+  renderTagBar();
   // 画像总览单独拉：它读的是「已认名发言的覆盖情况」，与声纹列表是两份数据，
   // 失败也不该影响卡片列表（所以放在自己的 try 里）。
   try {
@@ -38,7 +46,57 @@ async function refresh({ silent = false } = {}) {
   renderOverview();
 }
 
+/** 标签筛选条：库大了之后「翻十几屏找一个人」是主要痛点，标签就是索引。 */
+function renderTagBar() {
+  const host = byId("tag-bar");
+  if (!host) return;
+  const tags = S.tags || [];
+  if (!tags.length) {
+    host.replaceChildren(el("span", { class: "small muted",
+      text: "还没有标签 —— 在「编辑」里可以给人员打标签，之后就能在这里筛选。" }));
+    return;
+  }
+  const chip = (label, value, count) => {
+    const on = String(S.tagFilter) === String(value);
+    const c = el("span", {
+      class: "tag" + (on ? " auto" : ""),
+      style: { cursor: "pointer", opacity: on ? "1" : "0.7" },
+      text: label + (count === undefined || count === null ? "" : " " + count),
+    });
+    c.addEventListener("click", () => {
+      S.tagFilter = on ? "" : value;
+      refresh({ silent: true });
+    });
+    return c;
+  };
+  const total = S.items.length;
+  host.replaceChildren(
+    el("span", { class: "small muted", text: "标签筛选：" }),
+    chip("全部", "", total),
+    ...tags.map((t) => chip(t.name, t.id, t.count)),
+  );
+}
+
 // ---------------- 画像总览（S7-new2 T-195）----------------
+
+/**
+ * 重新分配配色（T-221）：颜色撞了 / 看着分不清时，一条命令让全库重排。
+ * 算法在后端（src/util/color.py）：每挑一个色都取「离库中已有色最远」的那个，
+ * 所以撞色会显著变少；颜色只是显示层语义，不影响任何识别结果。
+ */
+async function doRecolor() {
+  const n = S.items.filter((x) => !x.archived).length;
+  if (!n) { toast("声纹库还没有可分配的对象", "error"); return; }
+  if (!window.confirm("将重排 " + n + " 个人的显示配色？\n\n"
+    + "只是换颜色、便于肉眼区分，不影响声纹与识别结果。")) return;
+  try {
+    const r = await VS.recolorSpeakers();
+    toast("配色已重排：改了 " + (r.changed || 0) + " / " + (r.total || 0) + " 个");
+    await refresh({ silent: true });
+  } catch (err) {
+    toastError(err);
+  }
+}
 
 /**
  * 「人物画像」的总入口：一张卡片回答两个问题 —— 谁还没做、谁的过期了要补。
@@ -182,6 +240,27 @@ function card(s) {
     s.last_seen_project ? el("span", { text: "最近工程 " + String(s.last_seen_project).slice(0, 8) }) : null,
     el("span", { class: "mono", text: s.model_version || "" }),
   ]));
+  // S10：属性与标签（性别必填、其余选填）。标签做成可点的筛选入口 ——
+  // 在卡片上看到一个标签、想「看看还有谁是这个标签」，点一下就该出结果。
+  const attrBits = [];
+  if (s.gender) {
+    attrBits.push(el("span", { class: "small muted",
+      text: " " + (GENDER_LABELS[s.gender] || s.gender) }));
+  }
+  if (s.birthday) attrBits.push(el("span", { class: "small muted", text: " " + s.birthday }));
+  if (s.hobbies) attrBits.push(el("span", { class: "small muted", text: " " + s.hobbies }));
+  const tagBits = (s.tags || []).map((t) => {
+    const c = el("span", { class: "tag", style: { cursor: "pointer" }, text: t.name });
+    c.addEventListener("click", () => {
+      S.tagFilter = t.id;
+      refresh({ silent: true });
+    });
+    return c;
+  });
+  if (attrBits.length || tagBits.length) {
+    node.appendChild(el("div", { class: "row", style: { gap: "6px", marginTop: "6px", flexWrap: "wrap" } },
+      [...tagBits, ...attrBits]));
+  }
   if (s.note) node.appendChild(el("div", { class: "small muted", style: { marginTop: "6px" }, text: "备注：" + s.note }));
 
   const acts = el("div", { class: "acts" });
@@ -242,6 +321,8 @@ const PROFILE_STATE_LABEL = { missing: "未生成", pending: "排队中", runnin
                               ok: "已是最新", stale: "待更新", insufficient: "语料不足",
                               failed: "生成失败" };
 const BASIS_FALLBACK = "性格与风格依据发言文本推断，非临床诊断；语速、音色等声学线索不参与判断。";
+/** 性别的展示口径（与 src/api/routes_speakers.py 的 GENDER_VALUES 同口径）。 */
+const GENDER_LABELS = { male: "男", female: "女", other: "其他" };
 /** 画像作业的调用用途标签（与 settings.js / project.js 的「AI 交互记录」同口径）。 */
 const PROFILE_CALL_LABEL = {
   connectivity_test: "连通测试",
@@ -1168,26 +1249,43 @@ function openEditDialog(s) {
     return dup;
   };
   nameInput.addEventListener("input", checkDup);
-  let color = s.color || COLOR_CHOICES[0];
-  const colorRow = el("div", { class: "row", style: { gap: "6px" } });
+  // T-221：默认色 = 离库里其他人最近色最远的那个（不含自己）。用户不动就不提交 color。
+  const others = S.items.filter((x) => x.id !== s.id).map((x) => x.color).filter(Boolean);
+  let color = s.color || suggestColor(others);
+  let colorTouched = false;
+  const colorRow = el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } });
   const swatches = [];
-  for (const c of COLOR_CHOICES) {
+  for (const c of [color, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== String(color).toUpperCase())]) {
     const sw = el("span", { class: "swatch",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
                outline: c.toLowerCase() === String(color).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" } });
     sw.addEventListener("click", () => {
       color = c;
+      colorTouched = true;
+      autoHint.textContent = "";
       for (const n of swatches) n.style.outline = "none";
       sw.style.outline = "2px solid var(--swatch-ring, #fff)";
     });
     swatches.push(sw);
     colorRow.appendChild(sw);
   }
+  const autoHint = el("div", { class: "small muted", style: { marginTop: "4px" } });
+  if (!s.color) autoHint.textContent = "当前颜色按「离库里已有色最远」自动分配";
+  // S10：属性 + 标签。性别必填（界面把关）；标签在这里可创建/匹配/删除。
+  const attr = speakerAttrInputs({
+    gender: s.gender, birthday: s.birthday, hobbies: s.hobbies, requireGender: true,
+  });
+  const tagPick = tagPicker({
+    tags: S.tags, selected: (s.tags || []).map((t) => t.id), manage: true,
+  });
   const body = el("div", {}, [
     el("label", { class: "field" }, [el("span", { text: "姓名（同名唯一）" }), nameInput]),
     dupHint,
     el("label", { class: "field" }, [el("span", { text: "备注" }), noteInput]),
     el("label", { class: "field" }, [el("span", { text: "颜色" }), colorRow]),
+    autoHint,
+    attr.host,
+    tagPick.host,
   ]);
   const btnSave = el("button", { class: "btn primary", text: "保存" });
   const d = dialog("编辑人员档案", body, {
@@ -1199,11 +1297,18 @@ function openEditDialog(s) {
     // T-215：同名先拦（后端也会 409），提示直接指向「合并人员」
     const dup = checkDup();
     if (dup) { toastError(new Error(dupSpeakerHint(dup))); nameInput.focus(); return; }
+    // S10：性别必填（界面把关；后端只做白名单，不因此挡老档案）
+    if (!attr.gender.value) { toast("请选择性别（必填）", "error"); attr.gender.focus(); return; }
     btnSave.disabled = true;
     try {
-      await VS.patchSpeaker(s.id, { name: nm, note: noteInput.value.trim(), color });
+      const patch = { name: nm, note: noteInput.value.trim(), ...attr.values(),
+                      tags: tagPick.selected() };
+      // 没动过颜色就不提交：让后端保留原色（而不是把「自动算出来的预览色」当成用户的选择写死）。
+      if (colorTouched && color) patch.color = color;
+      await VS.patchSpeaker(s.id, patch);
       toast("已保存", "ok");
       d.close();
+      invalidateTags();
       refresh({ silent: true });
     } catch (err) {
       // 清单可能已被别处改动：后端 409 也走同一条人话
@@ -1404,6 +1509,7 @@ async function main() {
     refresh({ silent: true });
   });
   byId("btn-merge").addEventListener("click", openGlobalMerge);
+  byId("btn-recolor").addEventListener("click", doRecolor);
   byId("btn-audit").addEventListener("click", openAuditDialog);
   await refresh();
   // 从工程详情页点「🧠 画像」会带着 ?profile=<sid> 跳过来：这里直接把这个人的画像弹开，

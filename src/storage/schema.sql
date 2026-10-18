@@ -71,6 +71,12 @@ CREATE TABLE IF NOT EXISTS speakers (
   last_seen_project  TEXT,
   owner_id         TEXT DEFAULT 'local',
   archived         INTEGER NOT NULL DEFAULT 0,  -- 软删除，保留历史关联
+  -- S10（声纹属性）：据以做更完整的人物画像。性别必填（建/改档案时由业务层把关），
+  -- 生日与爱好选填。**都存空串而不是 NULL** —— 老库 ADD COLUMN 带默认值后不用回填，
+  -- 读取端也不必到处判 None（与 note/role/org 同一口径）。
+  gender           TEXT NOT NULL DEFAULT '',   -- male | female | other | 空（历史档案未填）
+  birthday         TEXT NOT NULL DEFAULT '',   -- YYYY-MM-DD（只到「哪天生日」，不存年份也允许）
+  hobbies          TEXT NOT NULL DEFAULT '',   -- 自由文本：爱好 / 兴趣 / 关注点
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL
 );
@@ -267,3 +273,28 @@ CREATE TABLE IF NOT EXISTS speaker_profiles (
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
 );
+
+-- S10 标签（T-223）：声纹库越攒越大之后，「在选人时找到某个人」变成主要成本。
+-- 标签是**全局**的（不绑定工程）：部门、项目组、外部/内部、常联系……由用户自己定义。
+-- 名称唯一走 name_key 归一（NFKC + 去空白 + 小写，与 repo_speakers.name_key 同一把尺子）：
+-- 否则会出现「客户」「客户 」两张看着一样的标签在筛选条上并排，用户不知道该点哪个。
+CREATE TABLE IF NOT EXISTS tags (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  name_key   TEXT NOT NULL,
+  color      TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_name_key ON tags(name_key);
+
+-- 人员 ↔ 标签 多对多。两侧都 ON DELETE CASCADE：
+--   删标签 → 关联自然消失（不该留下指不到标签的孤儿行）；
+--   抹除人员 → 关联跟着走（speakers 物理删除时不会因为外键被挡下）。
+CREATE TABLE IF NOT EXISTS speaker_tags (
+  speaker_id TEXT NOT NULL REFERENCES speakers(id) ON DELETE CASCADE,
+  tag_id     TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (speaker_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_speaker_tags_tag ON speaker_tags(tag_id);

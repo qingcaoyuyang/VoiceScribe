@@ -23,6 +23,323 @@ export const COLOR_CHOICES = [
   "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1",
 ];
 
+/* ---------------- 自动配色引擎（T-221，与 src/util/color.py 是同一份算法）----------------
+ *
+ * 为什么前端也要有一份：用户在标注弹窗里能看到「系统将要给他分配的颜色」，
+ * 若这个预览色与后端真正存下的颜色不一致，用户就会看到「预览一个色、存完另一个色」。
+ * 所以这里**逐行照抄** colorsys.hls_to_rgb 的公式与 δE 的算法，保证同一输入同一输出
+ * （tests/test_frontend_flow.py 有 node ↔ python 的逐值比对）。
+ *
+ * 改动纪律：这一段任何一个常数或运算顺序变了，src/util/color.py 必须同步改。 */
+
+const GOLDEN_ANGLE = 137.508;   // 色相铺开步长：任意前缀两两都不会挤在一起
+const PALETTE_SAT = 0.62;       // 与后端 _SAT 同值
+const PALETTE_LIGHT = 0.52;     // 与后端 _LIGHT 同值
+const HUE_STEP = 6;             // 候选色相步长（60 个候选）
+
+/** Python 的 % 语义（结果恒非负）。JS 的 % 对负数返回负数，直接用会让色相落到环外。 */
+function pyMod(a, b) { return ((a % b) + b) % b; }
+
+/** 0~1 → 0~255，四舍五入（.5 向上）。与 Python int(v+0.5) 同口径。 */
+function channelToByte(v) {
+  return Math.floor(Math.max(0, Math.min(1, v)) * 255 + 0.5);
+}
+
+const ONE_THIRD = 1.0 / 3.0;
+const ONE_SIXTH = 1.0 / 6.0;
+const TWO_THIRD = 2.0 / 3.0;
+
+/** colorsys._v 的移植。参数顺序与 Python 一致：(m1, m2, hue)。 */
+function hueChannel(m1, m2, hue) {
+  const h = pyMod(hue, 1.0);
+  if (h < ONE_SIXTH) return m1 + (m2 - m1) * h * 6.0;
+  if (h < 0.5) return m2;
+  if (h < TWO_THIRD) return m1 + (m2 - m1) * (TWO_THIRD - h) * 6.0;
+  return m1;
+}
+
+/** colorsys.hls_to_rgb 的逐行移植。 */
+function hlsToRgb(h, l, s) {
+  if (s === 0.0) return [l, l, l];
+  const m2 = l <= 0.5 ? l * (1.0 + s) : l + s - (l * s);
+  const m1 = 2.0 * l - m2;
+  return [hueChannel(m1, m2, h + ONE_THIRD), hueChannel(m1, m2, h), hueChannel(m1, m2, h - ONE_THIRD)];
+}
+
+function bytesToHex(rgb) {
+  return "#" + rgb.map(channelToByte).map((v) => v.toString(16).toUpperCase().padStart(2, "0")).join("");
+}
+
+/** 色相 0-360 + 饱和/明度 → '#RRGGBB'（与后端 hls_to_hex 同值）。 */
+export function hlsToHex(hue, sat, light) {
+  return bytesToHex(hlsToRgb(pyMod(hue, 360.0) / 360.0, light, sat));
+}
+
+function parseHex(color) {
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(String(color == null ? "" : color).trim());
+  if (!m) return null;
+  const h = m[1];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+function srgbLinear(c) {
+  const x = c / 255.0;
+  return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+}
+
+function labF(t) {
+  const d = 6.0 / 29.0;
+  return t > Math.pow(d, 3) ? Math.pow(t, 1.0 / 3.0) : t / (3.0 * d * d) + 4.0 / 29.0;
+}
+
+/** '#RRGGBB' → CIELAB(D65)。非法输入按中灰（与后端一致）。 */
+export function hexToLab(color) {
+  const rgb = parseHex(color);
+  if (!rgb) return [50.0, 0.0, 0.0];
+  const [r, g, b] = rgb.map(srgbLinear);
+  const x = r * 0.4124 + g * 0.3576 + b * 0.1805;
+  const y = r * 0.2126 + g * 0.7152 + b * 0.0722;
+  const z = r * 0.0193 + g * 0.1192 + b * 0.9505;
+  const fx = labF(x / 0.95047);
+  const fy = labF(y / 1.0);
+  const fz = labF(z / 1.08883);
+  return [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)];
+}
+
+function labDistance(a, b) {
+  const d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
+  return Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+}
+
+/** CIE76 色差。 */
+export function deltaE(a, b) { return labDistance(hexToLab(a), hexToLab(b)); }
+
+const PALETTE_CANDIDATES = (() => {
+  const out = [];
+  for (let hue = 0; hue < 360; hue += HUE_STEP) out.push(hlsToHex(hue, PALETTE_SAT, PALETTE_LIGHT));
+  return out;
+})();
+const PALETTE_CANDIDATE_LABS = PALETTE_CANDIDATES.map(hexToLab);
+
+/** 按序号稳定取色（黄金角铺开）。仅用于「空库的第一个色」与老包的兜底回填 ——
+ *  正常分配走 suggestColor / distinctColors 的贪心（见下），那个更能分开人。 */
+export function paletteColorAt(index) {
+  return hlsToHex(pyMod(Number(index) * GOLDEN_ANGLE, 360.0), PALETTE_SAT, PALETTE_LIGHT);
+}
+
+/** 在候选色里挑「到 labs 的最小距离最大」的那一个（平手取下标靠前，无随机数）。 */
+function farthestFrom(labs) {
+  if (!labs.length) return paletteColorAt(0);
+  let best = paletteColorAt(0);
+  let bestScore = -1.0;
+  for (let i = 0; i < PALETTE_CANDIDATES.length; i += 1) {
+    const lc = PALETTE_CANDIDATE_LABS[i];
+    let score = Infinity;
+    for (const le of labs) {
+      const d0 = lc[0] - le[0], d1 = lc[1] - le[1], d2 = lc[2] - le[2];
+      score = Math.min(score, Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2));
+    }
+    if (score > bestScore) { bestScore = score; best = PALETTE_CANDIDATES[i]; }
+  }
+  return best;
+}
+
+/** 整库重排：n 个尽量互不相撞的颜色。**与后端 distinct_colors 同算法**（逐轮贪心），
+ *  不是「第 i 个 = 黄金角第 i 步」—— 后者 25 人时最坏一对色差只有 6.6（会看错人）。
+ *  与自动配色共用同一条路径，纯自动分配长起来的库点重排时不会有人的颜色被改。 */
+export function distinctColors(n) {
+  const out = [];
+  const labs = [];
+  for (let i = 0; i < Math.max(0, Math.floor(n)); i += 1) {
+    const pick = farthestFrom(labs);
+    out.push(pick);
+    labs.push(hexToLab(pick));
+  }
+  return out;
+}
+
+/** 从候选色里挑「离既有色最远」的一个（最大化**最小**色差）。平手取下标靠前者 — 无随机数。
+ *  @param {string|Array<string>|null} existing 库里已用的颜色 */
+export function suggestColor(existing) {
+  let pairs;
+  // 认不出的脏色直接淘汰：它若按中灰参与计算，就是一个假的「已占用」竞争者。
+  if (typeof existing === "string" || existing == null) pairs = parseHex(existing) ? [existing] : [];
+  else pairs = Array.from(existing).filter((c) => c && parseHex(c));
+  if (!pairs.length) return paletteColorAt(0);
+  const labs = pairs.map(hexToLab);
+  return farthestFrom(labs);
+}
+
+/* ---------------- 声纹属性 + 标签（S10 T-222/T-223）----------------
+ *
+ * 属性（性别/生日/爱好）与标签在两个「新建人员」入口（工程页整组弹窗、单句建档）
+ * 和声纹库编辑弹窗里都要出现。三处各写一遍必然长歪（一处说「男」一处说「男性」），
+ * 所以表单主体只在这里实现一次，各入口按需挂载。
+ *
+ * 性别标「必填」：它是画像分析里区分「同一个人」的强特征，也是用户最容易填的一项；
+ * 生日/爱好/标签留空都行。但**必填只在界面把关**（后端不强制）—— 库里在性别字段
+ * 出现之前建的档案都还没有它，在数据层硬性要求会让老库直接不可用。
+ */
+
+export const GENDER_OPTIONS = [
+  { value: "", label: "请选择" },
+  { value: "male", label: "男" },
+  { value: "female", label: "女" },
+  { value: "other", label: "其他" },
+];
+
+/**
+ * 标签清单的短时缓存（3 秒）。
+ *
+ * 为什么要有缓存：整组弹窗、单句建档、声纹库筛选条三处都要这份清单，而用户常常
+ * 连着开好几个弹窗。每次现拉一遍既慢又会让「刚建的标签」在某些弹窗里看不到。
+ * 3 秒足够覆盖「连续操作」这个场景，又不会让别处的新标签长时间不出现。
+ * 建/改/删标签后由调用方 invalidateTags() 主动失效，保证即刻可见。
+ */
+let _tagsCache = { at: 0, items: null };
+const TAGS_TTL_MS = 3000;
+
+export async function loadTags(force = false) {
+  const now = Date.now();
+  if (!force && _tagsCache.items && now - _tagsCache.at < TAGS_TTL_MS) return _tagsCache.items;
+  try {
+    const r = await VS.tags();
+    _tagsCache = { at: now, items: (r.items || []) };
+  } catch {
+    _tagsCache = { at: now, items: _tagsCache.items || [] };
+  }
+  return _tagsCache.items;
+}
+
+export function invalidateTags() { _tagsCache = { at: 0, items: null }; }
+
+/** 性别下拉。必填与否只影响placeholder文案，校验在调用方。 */
+export function genderSelect(value) {
+  const sel = el("select", {});
+  for (const o of GENDER_OPTIONS) sel.appendChild(el("option", { value: o.value, text: o.label }));
+  sel.value = String(value || "");
+  return sel;
+}
+
+/** 属性输入组（性别 / 生日 / 爱好）。返回 { host, values() } —— 调用方只管取值。 */
+export function speakerAttrInputs(o) {
+  const opts = o || {};
+  const gender = genderSelect(opts.gender);
+  const birthday = el("input", { type: "text", value: opts.birthday || "",
+    placeholder: "例：1985-03-12 或 03-12（可只填月日）" });
+  const hobbies = el("input", { type: "text", value: opts.hobbies || "",
+    placeholder: "可选：跑步、围棋、摄影…" });
+  const host = el("div", {}, [
+    el("label", { class: "field" }, [
+      el("span", { text: "性别" + (opts.requireGender ? "（必填）" : "") }), gender,
+    ]),
+    el("label", { class: "field" }, [el("span", { text: "生日" }), birthday]),
+    el("label", { class: "field" }, [el("span", { text: "爱好" }), hobbies]),
+  ]);
+  return {
+    host,
+    gender,
+    values: () => ({
+      gender: gender.value,
+      birthday: birthday.value.trim(),
+      hobbies: hobbies.value.trim(),
+    }),
+  };
+}
+
+/**
+ * 标签选择器：可多选、可现场新建、可删除（删除是全局的，会问一次）。
+ *
+ * @param {object} o
+ * @param {Array}  o.tags      全部标签 [{id,name,count}]
+ * @param {Array}  [o.selected] 已选标签 id
+ * @param {boolean}[o.manage]   是否显示「删除标签」（编辑档案时给，选人时不给）
+ * @returns {{host: HTMLElement, selected: () => Array<string>}}
+ */
+export function tagPicker(o) {
+  const opts = o || {};
+  const store = { all: (opts.tags || []).slice() };
+  const chosen = new Set((opts.selected || []).map(String));
+  const chipBox = el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } });
+  const input = el("input", { type: "text", placeholder: "新标签名", style: { width: "120px" } });
+  const btnAdd = el("button", { class: "btn xs ghost", type: "button", text: "＋ 新建" });
+  const hint = el("div", { class: "small muted", style: { marginTop: "6px" } });
+
+  const render = () => {
+    chipBox.replaceChildren();
+    if (!store.all.length) {
+      chipBox.appendChild(el("span", { class: "small muted", text: "还没有标签 —— 在右侧输入名字新建一个。" }));
+    }
+    for (const t of store.all) {
+      const on = chosen.has(String(t.id));
+      const chip = el("span", {
+        class: "tag" + (on ? " auto" : ""),
+        style: { cursor: "pointer", opacity: on ? "1" : "0.65" },
+        text: t.name + (t.count ? " " + t.count : ""),
+        title: on ? "点击取消选择" : "点击选中",
+      });
+      chip.addEventListener("click", () => {
+        if (on) chosen.delete(String(t.id)); else chosen.add(String(t.id));
+        render();
+      });
+      if (opts.manage) {
+        const x = el("span", { style: { marginLeft: "4px", cursor: "pointer", opacity: "0.7" },
+          text: "✕", title: "删除这个标签（所有人身上都会被移除）" });
+        x.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          if (!window.confirm("删除标签「" + t.name + "」？它会从所有人员身上移除（人员本身不受影响）。")) return;
+          try {
+            await VS.deleteTag(t.id);
+            invalidateTags();
+            store.all = store.all.filter((x2) => String(x2.id) !== String(t.id));
+            chosen.delete(String(t.id));
+            hint.textContent = "已删除标签「" + t.name + "」";
+            render();
+          } catch (err) { toastError(err); }
+        });
+        chip.appendChild(x);
+      }
+      chipBox.appendChild(chip);
+    }
+  };
+  const addTag = async () => {
+    const nm = input.value.trim();
+    if (!nm) { toast("请先填标签名", "info"); return; }
+    btnAdd.disabled = true;
+    try {
+      // 后端对同名标签返回已有那一个（existed=true）：用户「新建」了一个已存在的名字，
+      // 意图是「用这个标签」，所以这里直接选中它，而不是报一个错。
+      const r = await VS.createTag(nm);
+      invalidateTags();
+      const t = r && r.tag ? r.tag : null;
+      if (t) {
+        if (!store.all.some((x) => String(x.id) === String(t.id))) store.all.push(t);
+        chosen.add(String(t.id));
+        hint.textContent = r.existed ? "「" + t.name + "」已存在，已为你选中" : "已新建标签「" + t.name + "」";
+      }
+      input.value = "";
+      render();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnAdd.disabled = false;
+    }
+  };
+  btnAdd.addEventListener("click", addTag);
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); addTag(); }
+  });
+  render();
+  const host = el("div", {}, [
+    el("div", { class: "small", text: "标签（用于选人时快速筛选）", style: { marginBottom: "6px" } }),
+    chipBox,
+    el("div", { class: "row", style: { gap: "6px", marginTop: "8px", alignItems: "center" } },
+      [input, btnAdd]),
+    hint,
+  ]);
+  return { host, selected: () => Array.from(chosen) };
+}
+
 /**
  * 同名判定的尺子（与后端 repo_speakers.name_key 同口径：NFKC + 去掉全部空白 + 大小写不敏感）。
  *
@@ -275,6 +592,9 @@ export async function openSpeakerDialog(o) {
   // T-215：重名即时提示。后端也会拦（409），但「敲完名字当场告诉我」比「填完表单再被退回来」好得多。
   const dupHint = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "4px" } });
   const pickNew = () => { mode = "new"; newRadio.checked = true; };
+  // S10：属性（性别必填 / 生日 / 爱好）与标签。三处建档入口共用同一套控件。
+  const attr = speakerAttrInputs({ requireGender: true });
+  const tagPick = tagPicker({ tags: await loadTags(), selected: [] });
   const checkDup = () => {
     const dup = findDupSpeaker(nameInput.value, lib);
     dupHint.textContent = dup ? dupSpeakerHint(dup) : "";
@@ -286,18 +606,24 @@ export async function openSpeakerDialog(o) {
   newRadio.addEventListener("change", () => { mode = "new"; });
   // raw 可能是 0（ASR 没给 speaker 字段时 stage_parse 默认 0）：JS 的 -1 % 10 是 -1，
   // 会取到 undefined —— 色板一个都不亮、新建档用什么颜色看不见。取模后归一到非负。
-  const colorIdx = ((raw - 1) % COLOR_CHOICES.length + COLOR_CHOICES.length) % COLOR_CHOICES.length;
-  let chosenColor = card.color || COLOR_CHOICES[colorIdx];
-  const colorRow = el("div", { class: "row", style: { marginTop: "8px", gap: "6px" } });
+  // T-221：默认色改成「离库里已有色最远」（不再是 10 色循环 —— 第 11 个人会和第 1 个撞色，
+  // 工程页上两行色块一样，用户就分不出谁是谁了）。用户不动就**不提交颜色**，
+  // 由后端在入库那一刻现算 —— 连开两个弹窗时，第二个拿到的仍是「含第一个」的分配结果。
+  const libColors = lib.map((s) => s.color).filter(Boolean);
+  let chosenColor = card.color || suggestColor(libColors);
+  let colorTouched = !!card.color;
+  const colorRow = el("div", { class: "row", style: { marginTop: "8px", gap: "6px", flexWrap: "wrap" } });
   const swatches = [];
-  for (const c of COLOR_CHOICES) {
+  for (const c of [chosenColor, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== chosenColor.toUpperCase())]) {
     const sw = el("span", {
       class: "swatch",
+      title: c === chosenColor && !colorTouched ? "系统按「离库里已有色最远」自动分配" : "",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
                outline: c.toLowerCase() === String(chosenColor).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" },
     });
     sw.addEventListener("click", () => {
       chosenColor = c;
+      colorTouched = true;
       for (const n of swatches) n.style.outline = "none";
       sw.style.outline = "2px solid var(--swatch-ring, #fff)";
       pickNew();
@@ -311,7 +637,11 @@ export async function openSpeakerDialog(o) {
       el("div", { text: "这是新的人 → 建档到本地声纹库" }),
       nameInput,
       dupHint,
+      el("div", { class: "small muted", style: { marginTop: "8px" },
+        text: "颜色（默认按「离库里已有色最远」自动分配）" }),
       colorRow,
+      attr.host,
+      tagPick.host,
     ]),
   ]));
 
@@ -374,9 +704,19 @@ export async function openSpeakerDialog(o) {
       // T-215：同名一律不许建（后端也会 409，这里先拦，省一次往返和一次「为什么被拒」的困惑）
       const dup = checkDup();
       if (dup) { toastError(new Error(dupSpeakerHint(dup))); nameInput.focus(); return; }
+      // S10：性别必填由界面把关（后端只做白名单校验，不强制 —— 老档案没有这个字段）。
+      if (!attr.gender.value) {
+        toast("请选择性别（必填）", "error");
+        attr.gender.focus();
+        return;
+      }
       payload.action = "new";
       payload.name = nm;
-      payload.color = chosenColor;
+      // 没改过颜色就不提交 color：入库那一刻由后端按当时的库现算，
+      // 避免「连开两个弹窗都自动 → 两个人都拿到同一个色」。
+      if (colorTouched && chosenColor) payload.color = chosenColor;
+      Object.assign(payload, attr.values());
+      payload.tags = tagPick.selected();
     } else if (mode === "unassign") {
       payload.action = "unassign";
     } else if (mode === "no_need") {
@@ -526,7 +866,7 @@ export async function openUttDialog(o) {
   body.appendChild(enrollHost);
 
   /** 展开建档小表单：new = 用这一句建新人员；confirm = 把这一句补进既有人员。 */
-  const openEnrollForm = (mode) => {
+  const openEnrollForm = async (mode) => {
     const errBox = el("div", { class: "small", style: { color: "var(--bad)", marginTop: "6px" } });
     const nameInput = el("input", { type: "text", placeholder: "姓名 / 代号（例：张总、说话人2-李工）" });
     // T-215：与整组弹窗同一把尺子 —— 开录时就知道这个名字库里有没有，别等提交被退回
@@ -534,13 +874,18 @@ export async function openUttDialog(o) {
     const spkSel = el("select", {});
     for (const s of lib) spkSel.appendChild(el("option", { value: s.id, text: s.name }));
     const consent = el("input", { type: "checkbox" });
-    const picked = { color: COLOR_CHOICES[0] };
-    const swatches = el("div", { class: "row", style: { gap: "4px" } },
-      COLOR_CHOICES.map((c) => {
+    // S10：单句建档同样要收属性与标签（与整组弹窗同一套控件）。
+    const attr = speakerAttrInputs({ requireGender: true });
+    const tagPick = tagPicker({ tags: await loadTags(), selected: [] });
+    // T-221：自动配色。用户不动就不提交颜色，由后端入库时现算。
+    const picked = { color: suggestColor(lib.map((s) => s.color).filter(Boolean)), touched: false };
+    const swatches = el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
+      [picked.color, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== picked.color.toUpperCase())].map((c) => {
         const b = el("i", { style: { background: c, width: "16px", height: "16px", cursor: "pointer",
           borderRadius: "3px" } });
         b.addEventListener("click", () => {
           picked.color = c;
+          picked.touched = true;
           for (const n of swatches.children) n.style.outline = "";
           b.style.outline = "2px solid var(--swatch-ring, #fff)";
         });
@@ -551,7 +896,10 @@ export async function openUttDialog(o) {
     if (mode === "new") {
       rows.push(el("div", { class: "field" }, [el("span", { text: "姓名" }), nameInput]));
       rows.push(dupHint);
-      rows.push(el("div", { class: "field" }, [el("span", { text: "颜色" }), swatches]));
+      rows.push(el("div", { class: "field" }, [
+        el("span", { text: "颜色（默认自动分配）" }), swatches]));
+      rows.push(attr.host);
+      rows.push(tagPick.host);
     } else {
       rows.push(el("div", { class: "field" }, [el("span", { text: "存进谁" }), spkSel]));
     }
@@ -578,11 +926,15 @@ export async function openUttDialog(o) {
       const payload = { action: mode, consent: consent.checked };
       if (mode === "new") {
         payload.name = nameInput.value.trim();
-        payload.color = picked.color;
         if (!payload.name) { errBox.textContent = "请填写姓名"; return; }
         // T-215：同名一律不许建（与整组弹窗、后端三处校验同一口径）
         const dup = checkDup();
         if (dup) { errBox.textContent = dupSpeakerHint(dup); return; }
+        // S10：性别必填（界面把关；后端只做白名单，老档案不因此被挡）
+        if (!attr.gender.value) { errBox.textContent = "请选择性别（必填）"; return; }
+        if (picked.touched && picked.color) payload.color = picked.color;
+        Object.assign(payload, attr.values());
+        payload.tags = tagPick.selected();
       } else {
         payload.speaker_id = spkSel.value;
         if (!payload.speaker_id) { errBox.textContent = "声纹库里还没有人，请用「＋ 新建人员」"; return; }
@@ -606,10 +958,10 @@ export async function openUttDialog(o) {
       } finally { btnGo.disabled = false; }
     });
   };
-  btnEnrollNew.addEventListener("click", () => openEnrollForm("new"));
+  btnEnrollNew.addEventListener("click", () => { openEnrollForm("new").catch(toastError); });
   btnEnrollAdd.addEventListener("click", () => {
     if (!lib.length) { toast("声纹库还是空的，先点「＋ 新建人员」", "info"); return; }
-    openEnrollForm("confirm");
+    openEnrollForm("confirm").catch(toastError);
   });
 
   // ---- 无需识别（T-207，与整组弹窗 T-202 同语义）----

@@ -175,7 +175,11 @@ ASR_CODE_PROCESSING: Final[str] = "20000001"   # 处理中
 ASR_CODE_URL_EXPIRED: Final[str] = "45000006"  # 预签名 URL 失效 → 自动重签重提交
 
 
-# 说话人配色板：同一人跨工程颜色一致（存 speakers.color），raw 编号先按序取色
+# 说话人配色板（T-221）：同一人跨工程颜色一致（存 speakers.color）。
+# S10 起取色改由 src/util/color.py 负责 —— 库大了之后 10 色循环会撞色，
+# 谁和谁同色用户一眼就分不出来。这里保留一个固定的「参考色板」只为两件事：
+#   1. 前端同序假设的兜底（未认名的 raw 组仍按序取色，前后端必须同序）；
+#   2. 老库/老导出包里的历史颜色值仍然认识。
 SPEAKER_PALETTE: Final[tuple[str, ...]] = (
     "#3B82F6",
     "#10B981",
@@ -199,6 +203,12 @@ class SampleSource(StrEnum):
 
 
 def palette_color(index: int) -> str:
-    """按序号稳定取色，超出调色板则循环（10 人以内场景足够）。"""
+    """按序号稳定取色。S10 起改由 util/color 用黄金角铺开（不再 10 色循环撞色）。
 
-    return SPEAKER_PALETTE[index % len(SPEAKER_PALETTE)]
+    保留这个转发入口是为了不打散既有调用方（routes_speakers 的未认名兜底、
+    老导出包回填等），实现只有 util/color.palette_color 一处。
+    """
+
+    from src.util.color import palette_color as _impl
+
+    return _impl(index)

@@ -8,10 +8,13 @@ H4：只与 center_embedding 比对；H5：阈值只从 Settings 读。
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import datetime
+import re
+from typing import Any, Final
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from src.api.schemas import (
     GroupMergeBody,
@@ -20,6 +23,7 @@ from src.api.schemas import (
     ResolveBody,
     SpeakerMergeBody,
     SpeakerPatchBody,
+    TagBody,
     UttEnrollBody,
     ok,
     vs,
@@ -45,6 +49,7 @@ from src.profile import sync as profile_sync
 from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb, emb_to_blob
 from src.util import ffmpeg
+from src.util.color import norm_hex, suggest_color
 from src.util.ids import new_id
 from src.voice import matcher
 from src.voice import split as split_mod
@@ -130,6 +135,85 @@ def _require_project(pid: str) -> repo_projects.ProjectRow:
     return proj
 
 
+# ---------------- S10 声纹属性校验 ----------------
+# 「性别必填」的落点。为什么不在 Pydantic / SQL 层强制：
+#   1. 库里 25 条历史档案是在性别字段存在之前建的，数据层 NOT NULL 会让老库直接起不来；
+#   2. 建档接口的老调用方（脚本化导入、.vsproj 还原、既有测试）都没这个字段，
+#      在这里硬性要求会大面积破坏「不带属性也能建档」这条既有契约。
+# 所以口径是：**不传 = 保持现状（兼容历史档案）；传了空值 = 用户明确要清空/没选，
+# 这时才算错**。界面表单把「必填」摆在明面上，用户不会走到这一步。
+
+GENDER_VALUES: Final[tuple[str, ...]] = ("male", "female", "other")
+
+
+def _check_gender(value: str, *, required: bool) -> str:
+    """性别白名单校验。required=True 时空值即错（建档路径上「显式传了空性别」的情形）。"""
+
+    v = str(value or "").strip().lower()
+    if not v:
+        if required:
+            raise InvalidRequest("性别为必填项，请选择男 / 女 / 其他")
+        return ""
+    if v not in GENDER_VALUES:
+        raise InvalidRequest("性别只能是 male / female / other（收到：" + v + "）")
+    return v
+
+
+def _check_birthday(value: str) -> str:
+    """生日：允许 YYYY-MM-DD 或 MM-DD（只记得月日的人很多，不该因此不填）。
+
+    分隔符 `-` 与 `/` 都收（用户按习惯敲「1985/3/12」不该被退回来），月日补零后
+    统一存 YYYY-MM-DD / MM-DD —— 下游画像 prompt 只认这一种形式。
+    """
+
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    # 年份段与月日段都必须「自带分隔符」：写 `[-/]?` 会让「198503-12」这种
+    # 粘连的输入被悄悄读成 1985-03-12（用户没打算这么填）。
+    m = re.match(r"^(?:(\d{4})[-/])?(\d{1,2})[-/](\d{1,2})$", v)
+    if not m:
+        raise InvalidRequest("生日格式：YYYY-MM-DD 或 MM-DD（例：1985-03-12 / 03-12）")
+    month, day = int(m.group(2)), int(m.group(3))
+    full = m.group(1)
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        raise InvalidRequest("生日不是一个合法日期：" + v)
+    if full:
+        try:
+            datetime.date(int(full), month, day)      # 2 月 30 日这类要挡掉
+        except ValueError:
+            raise InvalidRequest("生日不是一个合法日期：" + v) from None
+        return f"{full}-{month:02d}-{day:02d}"
+    return f"{month:02d}-{day:02d}"
+
+
+def _gender_required(body: BaseModel) -> bool:
+    """这个请求是不是**显式带了** gender 字段？
+
+    区分「没传」与「传了空值」是这里唯一要紧的事：
+      * 没传 —— 脚本化导入、导出包还原、以及性别字段出现之前就写好的调用方，
+        一律放行（老库里 25 条档案建库时根本没有这一列，硬性要求会连启动都过不去）；
+      * 传了空值 —— 那就是表单漏选，按「必填」拒掉，别让它悄悄存成空档。
+
+    前端表单同样把关（提交前就拦住），这里是不依赖界面的一道兜底。
+    """
+
+    return "gender" in body.model_fields_set
+
+
+def _norm_color(value: str | None) -> str | None:
+    """颜色规范化：空值返回 None（调用方据此改走 suggest_color 自动配色）。
+
+    非法值直接报错而不是静默吞掉 —— 配色是用户能看见的东西，悄悄换成一个
+    他没选的颜色比报错更让人困惑。"""
+
+    v = str(value or "").strip()
+    if not v:
+        return None
+    out = norm_hex(v)
+    if not out:
+        raise InvalidRequest("颜色格式应为 #RRGGBB（收到：" + v + "）")
+    return out
 # ---------------- 工程内说话人卡片 ----------------
 
 @router.get("/api/projects/{pid}/speakers")
@@ -418,11 +502,20 @@ def _do_new(
         raise NoEnrollableSegment(f"说话人 {raw} 没有 ≥1.5s 的可建库片段，无法建档")
 
     sid = new_id()
-    color = body.color or palette_color(raw - 1)
+    # S10：不传颜色就按「离库里已有色最远」自动分配（旧口径是 10 色循环，
+    # 第 11 个人会和第 1 个人同色 —— 用户就再也分不出这两行了）。
+    color = _norm_color(body.color) or suggest_color(repo_speakers.colors_in_use())
     repo_speakers.create_speaker(
         sid=sid, name=name, center=centroid, color=color, model_version=model_version,
         note=body.note or "", first_seen_project=pid, last_seen_project=pid,
+        # 「必填」的口径见 _gender_required：显式传了空性别才拒，没传就放行
+        # （脚本化导入、导出包还原、以及性别字段出现之前的历史档案都不带它）。
+        gender=_check_gender(body.gender, required=_gender_required(body)),
+        birthday=_check_birthday(body.birthday),
+        hobbies=body.hobbies.strip(),
     )
+    if body.tags:
+        repo_speakers.set_speaker_tags(sid, body.tags)
     repo_utterances.bulk_update_match(
         pid, raw, speaker_id=sid, match_state=MatchState.AUTO.value,
         confidence=None, candidates=None,
@@ -561,10 +654,15 @@ async def enroll_utterance(
         sid = new_id()
         repo_speakers.create_speaker(
             sid=sid, name=name, center=vec,
-            color=body.color or palette_color(int(u.speaker_raw) - 1),
+            # S10：不传颜色走自动配色（与 _do_new 同口径），不再按 speaker_raw 取模上色。
+            color=_norm_color(body.color) or suggest_color(repo_speakers.colors_in_use()),
             model_version=st.settings.model_version, note=body.note or "",
             first_seen_project=pid, last_seen_project=pid,
+            gender=_check_gender(body.gender, required=_gender_required(body)),
+            birthday=_check_birthday(body.birthday), hobbies=body.hobbies.strip(),
         )
+        if body.tags:
+            repo_speakers.set_speaker_tags(sid, body.tags)
         source = SampleSource.USER_CREATED.value
         audit_action = "speaker_create"
     else:
@@ -844,6 +942,7 @@ def _speaker_view(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
     return {
         "id": s.id, "name": s.name, "note": s.note, "color": s.color,
         "role": s.role, "org": s.org,
+        "gender": s.gender, "birthday": s.birthday, "hobbies": s.hobbies,
         "center_version": s.center_version, "total_dur_ms": s.total_dur_ms,
         "sample_count": s.sample_count, "model_version": s.model_version,
         "first_seen_project": s.first_seen_project, "last_seen_project": s.last_seen_project,
@@ -851,12 +950,96 @@ def _speaker_view(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
     }
 
 
+def _tag_view(t: repo_speakers.TagRow) -> dict[str, Any]:
+    return {"id": t.id, "name": t.name, "color": t.color, "count": t.count}
+
+
 @router.get("/api/speakers")
-async def list_speakers(request: Request, include_archived: bool = False) -> dict[str, Any]:
+async def list_speakers(
+    request: Request, include_archived: bool = False, tag: str | None = None
+) -> dict[str, Any]:
+    """声纹库清单。tag=<标签id> 时只回该标签下的人（S10 按标签筛选取人）。
+
+    标签随卡片一起返回（tags_map 一次查完）：前端要在卡片上显示标签，
+    让 N+1 次请求去逐个补是最容易在库变大时把列表拖慢的写法。
+    """
+
     rows = repo_speakers.list_speakers(include_archived=include_archived)
-    return ok({"items": [_speaker_view(s) for s in rows], "total": len(rows)})
+    if tag:
+        allowed = set(repo_speakers.speaker_ids_with_tag(tag, include_archived=include_archived))
+        rows = [s for s in rows if s.id in allowed]
+    tmap = repo_speakers.tags_map([s.id for s in rows])
+    items = []
+    for s in rows:
+        view = _speaker_view(s)
+        view["tags"] = [_tag_view(t) for t in tmap.get(s.id, [])]
+        items.append(view)
+    return ok({"items": items, "total": len(items)})
 
 
+# ---------------- S10 标签（T-220）----------------
+# 标签是声纹库的全局属性，作为选人时的筛选维度。三个入口都写审计：
+# 标签是「多人共用的分类」，谁改了会影响所有人，事后要查得到。
+
+
+@router.get("/api/tags")
+async def list_tags(request: Request) -> dict[str, Any]:
+    rows = repo_speakers.list_tags(with_counts=True)
+    return ok({"items": [_tag_view(t) for t in rows], "total": len(rows)})
+
+
+@router.post("/api/tags")
+async def create_tag(request: Request, body: TagBody) -> dict[str, Any]:
+    """建标签。同名（归一后）**返回已有标签**而不是报错 —— 用户的意图是「用这个标签」。"""
+
+    nm = body.name.strip()
+    if not nm:
+        raise InvalidRequest("标签名不能为空")
+    before = repo_speakers.get_tag_by_name(nm)
+    t = repo_speakers.create_tag(nm, color=body.color)
+    if before is None:
+        repo_audit.record("tag_create", target=t.name, detail="标签 " + t.name)
+    return ok({"tag": _tag_view(t), "existed": before is not None})
+
+
+@router.patch("/api/tags/{tid}")
+async def update_tag(request: Request, tid: str, body: TagBody) -> dict[str, Any]:
+    t = repo_speakers.get_tag(tid)
+    if t is None:
+        raise SpeakerNotFound(f"标签不存在：{tid}")
+    try:
+        updated = repo_speakers.update_tag(tid, name=body.name, color=body.color)
+    except ValueError as exc:      # 改名撞到别的标签 → 400 + 人话
+        raise InvalidRequest(str(exc)) from None
+    repo_audit.record("tag_rename", target=str(body.name), detail=f"原「{t.name}」→「{body.name}」")
+    assert updated is not None
+    return ok({"tag": _tag_view(updated)})
+
+
+@router.delete("/api/tags/{tid}")
+async def delete_tag(request: Request, tid: str) -> dict[str, Any]:
+    t = repo_speakers.get_tag(tid)
+    if t is None:
+        raise SpeakerNotFound(f"标签不存在：{tid}")
+    n = repo_speakers.delete_tag(tid)
+    repo_audit.record("tag_delete", target=t.name, detail=f"解除 {n} 处关联")
+    return ok({"deleted": tid, "name": t.name, "unlinked": n})
+
+
+@router.post("/api/speakers/recolor")
+async def recolor_speakers(request: Request) -> dict[str, Any]:
+    """整库重排配色（S10）：库大了之后旧口径会撞色，给一个人工可控的重排开关。
+
+    只改 speakers.color，不动任何声纹数据与工程标注 —— 因此不需要确认流程，
+    但写审计（用户之后发现「颜色怎么变了」有个可查的解释）。
+    """
+
+    result = repo_speakers.recolor_speakers(include_archived=False)
+    repo_audit.record(
+        "speaker_recolor", target="声纹库",
+        detail=f"重排 {result['total']} 人，改色 {result['changed']} 人",
+    )
+    return ok(result)
 @router.get("/api/speakers/{sid}")
 async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
     s = repo_speakers.get_speaker(sid)
@@ -865,6 +1048,7 @@ async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
     samples = repo_speakers.list_samples(sid)
     return ok({
         **_speaker_view(s),
+        "tags": [_tag_view(t) for t in repo_speakers.tags_of_speaker(sid)],
         "consents": repo_speakers.list_consents(sid),   # T-162：同意记录可查
         "samples": [
             {"id": sm.id, "project_id": sm.project_id, "utterance_id": sm.utterance_id,
@@ -903,7 +1087,7 @@ async def sample_audio(request: Request, sid: str, sample_id: str) -> StreamingR
 
 @router.patch("/api/speakers/{sid}")
 async def patch_speaker(request: Request, sid: str, body: SpeakerPatchBody) -> dict[str, Any]:
-    """重命名 / 备注 / 颜色（T-049）。同名唯一约束生效（TC-056）。"""
+    """重命名 / 备注 / 颜色 / 属性 / 标签（T-049，S10 扩展）。同名唯一约束生效（TC-056）。"""
 
     s = repo_speakers.get_speaker(sid)
     if s is None:
@@ -920,14 +1104,40 @@ async def patch_speaker(request: Request, sid: str, body: SpeakerPatchBody) -> d
     if body.note is not None:
         fields["note"] = body.note
     if body.color is not None:
-        fields["color"] = body.color
+        # 归一存储：非法色值不收（否则前端 style 里会出现一个渲染不出来的颜色，
+        # 看起来像「这人的色块丢了」）。空串 = 用库里的自动配色重新分配。
+        if body.color == "":
+            fields["color"] = suggest_color(repo_speakers.colors_in_use())
+        else:
+            normalized = norm_hex(body.color)
+            if normalized is None:
+                raise InvalidRequest(f"颜色格式不对（要 #RRGGBB）：{body.color}")
+            fields["color"] = normalized
     if body.role is not None:
         fields["role"] = body.role.strip()
     if body.org is not None:
         fields["org"] = body.org.strip()
+    if body.gender is not None:
+        fields["gender"] = _check_gender(body.gender, required=False)
+    if body.birthday is not None:
+        fields["birthday"] = _check_birthday(body.birthday)
+    if body.hobbies is not None:
+        fields["hobbies"] = body.hobbies.strip()
     if fields:
         repo_speakers.update_speaker(sid, **fields)
-    return ok(_speaker_view(repo_speakers.get_speaker(sid) or s))
+    if body.tags is not None:
+        repo_speakers.set_speaker_tags(sid, body.tags)
+    changed = sorted(set(fields) | ({"tags"} if body.tags is not None else set()))
+    if changed:
+        repo_audit.record(
+            "speaker_update", target=f"{s.name}({sid})", detail="改：" + "、".join(changed),
+        )
+    # 带上 tags，与 GET /api/speakers/{sid} 同形：调用方拿到这一次的返回就能直接重绘，
+    # 不必为了看标签再补一次请求（PATCH 的响应与 GET 不同形是最容易让人写错的地方）。
+    fresh = repo_speakers.get_speaker(sid) or s
+    view = {**_speaker_view(fresh),
+            "tags": [_tag_view(t) for t in repo_speakers.tags_of_speaker(sid)]}
+    return ok(view)
 
 
 @router.post("/api/speakers/merge")

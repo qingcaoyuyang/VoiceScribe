@@ -374,3 +374,41 @@ def test_dup_name_precheck_wired_in_both_speaker_entrypoints() -> None:
     assert "findDupSpeaker(nameInput.value, S.items, { excludeId: s.id })" in spk
     # 后端 409 也要被翻成人话（清单可能已被别处改动）
     assert "DUPLICATE_SPEAKER_NAME" in ann and "DUPLICATE_SPEAKER_NAME" in spk
+
+
+def test_palette_js_matches_backend() -> None:
+    """T-221：前端配色引擎与 src/util/color.py 必须逐值同结果。
+
+    回归场景（这条测试就是为了拦住它）：标注弹窗里给用户看的「系统将要分配的色」
+    是前端算的，真正入库的色是后端算的。两边只要差一位十六进制，用户就会看到
+    「预览一个色、存完另一个色」——反过来更糟：用户按预览色记住了谁是谁。
+    两份实现（Python colorsys + CIE76 / JS 逐行移植）本来就是同算法的两处代码，
+    这个比对是它们之间的唯一黏合剂。
+    """
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前后端配色一致性检查")
+
+    cases = {"palette": [0, 1, 5, 10, 25, 39], "distinct": [0, 1, 3, 10, 25, 40],
+             "suggest": [[], ["#D03939"], ["#D03939", "#39D065", "#9139D0", "#3975D0"],
+                         ["#3B82F6", "#3B82F6", "#3B82F6"], ["", "junk", "#GGGGGG"], None]}
+    js = ("import('file://' + process.argv[1]).then(m => {"
+          "  const c = JSON.parse(process.argv[2]);"
+          "  process.stdout.write(JSON.stringify({"
+          "    palette: c.palette.map(i => m.paletteColorAt(i)),"
+          "    distinct: c.distinct.map(n => m.distinctColors(n)),"
+          "    suggest: c.suggest.map(x => m.suggestColor(x)),"
+          "  }));"
+          "});")
+    r = subprocess.run([node, "-e", js, str(WEB / "js" / "annotate.js"),
+                        json.dumps(cases, ensure_ascii=False)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"前端配色函数跑不起来：{r.stderr[:400]}"
+    front = json.loads(r.stdout)
+
+    from src.util import color as back
+
+    assert front["palette"] == [back.palette_color_at(i) for i in cases["palette"]]
+    assert front["distinct"] == [back.distinct_colors(n) for n in cases["distinct"]]
+    assert front["suggest"] == [back.suggest_color(x) for x in cases["suggest"]]

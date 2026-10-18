@@ -120,6 +120,9 @@ class SpeakerRow:
     owner_id: str
     role: str
     org: str
+    gender: str
+    birthday: str
+    hobbies: str
     enc_version: int
     archived: bool
     created_at: int
@@ -142,6 +145,9 @@ class SpeakerRow:
             owner_id=r["owner_id"] or "local",
             role=r["role"] or "",
             org=r["org"] or "",
+            gender=r["gender"] or "",
+            birthday=r["birthday"] or "",
+            hobbies=r["hobbies"] or "",
             enc_version=int(r["enc_version"] or 0),
             archived=bool(r["archived"]),
             created_at=r["created_at"],
@@ -184,8 +190,8 @@ class SampleRow:
 
 _SPK_COLS = (
     "id,name,note,color,center_embedding,center_version,total_dur_ms,sample_count,model_version,"
-    "first_seen_project,last_seen_project,owner_id,role,org,enc_version,archived,created_at,"
-    "updated_at"
+    "first_seen_project,last_seen_project,owner_id,role,org,gender,birthday,hobbies,"
+    "enc_version,archived,created_at,updated_at"
 )
 
 
@@ -203,6 +209,9 @@ def create_speaker(
     last_seen_project: str | None = None,
     role: str = "",
     org: str = "",
+    gender: str = "",
+    birthday: str = "",
+    hobbies: str = "",
 ) -> SpeakerRow:
     from src.storage import db
 
@@ -229,6 +238,9 @@ def create_speaker(
             "local",
             role,
             org,
+            gender,
+            birthday,
+            hobbies,
             enc_ver,    # 0=明文（无密钥环境）1=AES-GCM（S6）
             0,
             ts,
@@ -586,3 +598,237 @@ def delete_consents(speaker_id: str) -> int:
     with db.transaction() as c:
         cur = c.execute("DELETE FROM consents WHERE speaker_id=?", (speaker_id,))
         return cur.rowcount or 0
+
+
+# ---------------- S10 标签（T-223）----------------
+# 标签是声纹库的**全局**属性（不绑工程）：库涨到几十上百人之后，选人时「找到他」
+# 比「认出他」更费时间。名称唯一性用 name_key 判（与姓名同一把尺子），
+# 所以「客户」「客户 」不会变成两个标签。
+
+
+@dataclass
+class TagRow:
+    id: str
+    name: str
+    color: str
+    created_at: int
+    updated_at: int
+    count: int = 0      # 关联的（未归档）人数，列表页直接显示
+
+    @classmethod
+    def from_row(cls, r: sqlite3.Row) -> TagRow:
+        keys = set(r.keys())
+        return cls(
+            id=str(r["id"]),
+            name=str(r["name"]),
+            color=str(r["color"] or ""),
+            created_at=int(r["created_at"]),
+            updated_at=int(r["updated_at"]),
+            count=int(r["count"]) if "count" in keys else 0,
+        )
+
+
+def list_tags(*, with_counts: bool = True) -> list[TagRow]:
+    """全部标签（按名称排序）。count = 未归档关联人数（归档的人不计入，避免「标签下有 5 人」却只数得出 3 个）。"""
+
+    from src.storage import db
+
+    if not with_counts:
+        return [TagRow.from_row(r) for r in db.query("SELECT * FROM tags ORDER BY name")]
+    rows = db.query(
+        """SELECT t.*, (
+               SELECT COUNT(*) FROM speaker_tags st
+               JOIN speakers s ON s.id=st.speaker_id
+               WHERE st.tag_id=t.id AND s.archived=0) AS count
+           FROM tags t ORDER BY t.name"""
+    )
+    return [TagRow.from_row(r) for r in rows]
+
+
+def get_tag(tag_id: str) -> TagRow | None:
+    from src.storage import db
+
+    r = db.query_one("SELECT * FROM tags WHERE id=?", (tag_id,))
+    return TagRow.from_row(r) if r else None
+
+
+def get_tag_by_name(name: str) -> TagRow | None:
+    from src.storage import db
+
+    key = name_key(name)
+    if not key:
+        return None
+    r = db.query_one("SELECT * FROM tags WHERE name_key=?", (key,))
+    return TagRow.from_row(r) if r else None
+
+
+def create_tag(name: str, color: str = "") -> TagRow:
+    """新建标签。**同名（归一后）直接复用已有标签** —— 界面上「新建」敲了一个已存在的名字，
+    用户的意图是「用这个标签」，不是「再造一个重名的」。返回的就是那个已有标签。
+    """
+
+    from src.storage import db
+
+    nm = str(name or "").strip()
+    if not nm:
+        raise ValueError("标签名不能为空")
+    key = name_key(nm)
+    existing = get_tag_by_name(nm)
+    if existing is not None:
+        return existing
+    tid = new_id()
+    ts = now_sec()
+    db.execute(
+        "INSERT INTO tags(id,name,name_key,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+        (tid, nm, key, str(color or ""), ts, ts),
+    )
+    row = get_tag(tid)
+    assert row is not None
+    return row
+
+
+def update_tag(tag_id: str, *, name: str | None = None, color: str | None = None) -> TagRow | None:
+    """改名 / 改色。改名撞到别的标签（归一后同名）→ ValueError（由路由转成人话）。"""
+
+    from src.storage import db
+
+    fields: dict[str, Any] = {}
+    if name is not None:
+        nm = str(name).strip()
+        if not nm:
+            raise ValueError("标签名不能为空")
+        dup = get_tag_by_name(nm)
+        if dup is not None and dup.id != tag_id:
+            raise ValueError(f"已经有「{dup.name}」这个标签了")
+        fields["name"] = nm
+        fields["name_key"] = name_key(nm)
+    if color is not None:
+        fields["color"] = str(color)
+    if fields:
+        fields["updated_at"] = now_sec()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        db.execute(f"UPDATE tags SET {cols} WHERE id=?", (*fields.values(), tag_id))
+    return get_tag(tag_id)
+
+
+def delete_tag(tag_id: str) -> int:
+    """删标签 + 全部关联（speaker_tags 有 CASCADE，这里显式删一次是为了拿到条数回报）。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute("DELETE FROM speaker_tags WHERE tag_id=?", (tag_id,))
+        n = cur.rowcount or 0
+        c.execute("DELETE FROM tags WHERE id=?", (tag_id,))
+    return n
+
+
+def tags_of_speaker(sid: str) -> list[TagRow]:
+    from src.storage import db
+
+    rows = db.query(
+        """SELECT t.* FROM tags t JOIN speaker_tags st ON st.tag_id=t.id
+           WHERE st.speaker_id=? ORDER BY t.name""",
+        (sid,),
+    )
+    return [TagRow.from_row(r) for r in rows]
+
+
+def tags_map(speaker_ids: list[str]) -> dict[str, list[TagRow]]:
+    """批量取标签（列表页用）。一次查询代替 N+1 —— 库大时列表接口是热点。"""
+
+    from src.storage import db
+
+    out: dict[str, list[TagRow]] = {sid: [] for sid in speaker_ids}
+    if not speaker_ids:
+        return out
+    marks = ",".join("?" * len(speaker_ids))
+    rows = db.query(
+        f"""SELECT st.speaker_id AS sid, t.* FROM speaker_tags st
+            JOIN tags t ON t.id=st.tag_id
+            WHERE st.speaker_id IN ({marks}) ORDER BY t.name""",
+        tuple(speaker_ids),
+    )
+    for r in rows:
+        sid = str(r["sid"])
+        out.setdefault(sid, []).append(TagRow.from_row(r))
+    return out
+
+
+def set_speaker_tags(sid: str, tag_ids: list[str]) -> None:
+    """整组覆盖某人标签（前端提交的是「最终选中集合」，不是差量）。幂等。"""
+
+    from src.storage import db
+
+    wanted = [str(t) for t in tag_ids]
+    with db.transaction() as c:
+        c.execute("DELETE FROM speaker_tags WHERE speaker_id=?", (sid,))
+        ts = now_sec()
+        for tid in wanted:
+            c.execute(
+                "INSERT OR IGNORE INTO speaker_tags(speaker_id,tag_id,created_at) VALUES(?,?,?)",
+                (sid, tid, ts),
+            )
+
+
+def speaker_ids_with_tag(tag_id: str, *, include_archived: bool = False) -> list[str]:
+    from src.storage import db
+
+    sql = """SELECT st.speaker_id AS sid FROM speaker_tags st
+             JOIN speakers s ON s.id=st.speaker_id WHERE st.tag_id=?"""
+    if not include_archived:
+        sql += " AND s.archived=0"
+    return [str(r["sid"]) for r in db.query(sql, (tag_id,))]
+
+
+# ---------------- S10 自动配色（T-221）----------------
+# 取色算法本身在 src/util/color.py（纯函数、可单测），这里只做数据层面的两件事：
+# 「从库里取出已经用掉的色」与「把整库重排一次」。
+
+
+def colors_in_use(*, include_archived: bool = False) -> list[str]:
+    """库里已经用掉的颜色（供 suggest_color 算「离谁最远」）。
+
+    默认只算活跃档案：归档的人不会再出现在工程页的说话人卡片上，
+    把他们的颜色也算成「已占用」只会白白压缩新人的选色空间。
+    """
+
+    from src.storage import db
+
+    sql = "SELECT color FROM speakers WHERE color IS NOT NULL AND color<>''"
+    if not include_archived:
+        sql += " AND archived=0"
+    return [str(r["color"]) for r in db.query(sql)]
+
+
+def recolor_speakers(*, include_archived: bool = False) -> dict[str, int]:
+    """整库重排配色：按建档顺序重新分配一组尽量互不相撞的颜色。
+
+    按 created_at 而不是 updated_at 排序：用户对「张总是蓝色」是有记忆的，
+    重排要尽量少变。按建档顺序时，每个人的新色只与「库里有几个人、他排第几」有关，
+    结果稳定可预期；按 updated_at 排会让重排结果随着改名、加样本天天在跳。
+
+    返回 {"changed": 改了几个人, "total": 参与重排的人数}。
+    """
+
+    from src.storage import db
+    from src.util.color import distinct_colors
+
+    sql = "SELECT id,color FROM speakers"
+    if not include_archived:
+        sql += " WHERE archived=0"
+    sql += " ORDER BY created_at, id"
+    rows = db.query(sql)
+    palette = distinct_colors(len(rows))
+    changed = 0
+    with db.transaction() as c:
+        ts = now_sec()
+        for row, color in zip(rows, palette, strict=True):
+            if str(row["color"] or "") == color:
+                continue
+            c.execute(
+                "UPDATE speakers SET color=?, updated_at=? WHERE id=?",
+                (color, ts, str(row["id"])),
+            )
+            changed += 1
+    return {"changed": changed, "total": len(rows)}

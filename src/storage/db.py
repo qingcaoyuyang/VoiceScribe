@@ -40,6 +40,8 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "consents",
     "audit_log",
     "speaker_profiles",
+    "tags",
+    "speaker_tags",
 )
 
 
@@ -83,6 +85,25 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     # 因为用户要的是「每一版都跑出详细纪要和简洁纪要」—— 版本号共享，清单上仍是一行一版。
     ("M-17", "ALTER TABLE notes ADD COLUMN markdown_brief TEXT"),
     ("M-18", "ALTER TABLE notes ADD COLUMN brief_error TEXT NOT NULL DEFAULT ''"),
+    # S10：声纹属性（性别必填在业务层把关，列本身允许空串以兼容 25 条历史档案）+
+    # 标签两张表。表的 CREATE 与 schema.sql 完全同文，重复执行是幂等的。
+    ("M-19a", "ALTER TABLE speakers ADD COLUMN gender TEXT NOT NULL DEFAULT ''"),
+    ("M-19b", "ALTER TABLE speakers ADD COLUMN birthday TEXT NOT NULL DEFAULT ''"),
+    ("M-19c", "ALTER TABLE speakers ADD COLUMN hobbies TEXT NOT NULL DEFAULT ''"),
+    (
+        "M-20a",
+        "CREATE TABLE IF NOT EXISTS tags (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+        "name_key TEXT NOT NULL, color TEXT NOT NULL DEFAULT '', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    ),
+    ("M-20b", "CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_name_key ON tags(name_key)"),
+    (
+        "M-20c",
+        "CREATE TABLE IF NOT EXISTS speaker_tags (speaker_id TEXT NOT NULL, "
+        "tag_id TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "PRIMARY KEY (speaker_id, tag_id))",
+    ),
+    ("M-20d", "CREATE INDEX IF NOT EXISTS idx_speaker_tags_tag ON speaker_tags(tag_id)"),
 )
 
 

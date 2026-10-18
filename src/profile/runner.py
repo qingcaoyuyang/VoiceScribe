@@ -234,6 +234,10 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     # 八维基线**先本地算**（¥0、确定性）：语料不足时它就是全部内容，够门槛时它是模型的尺子。
     local_axes = axes.local_axes(corpus)
     axis_hint = axes.render_local_axes(local_axes)
+    # S10：建档时填的性别/生日/爱好作为「背景已知信息」随语料一起给模型（自述事实，非证据）。
+    speaker_info = prompts.render_speaker_info({
+        "gender": speaker.gender, "birthday": speaker.birthday, "hobbies": speaker.hobbies,
+    })
     corpus_ms = sum(max(0, int(c["end_ms"]) - int(c["start_ms"])) for c in corpus)
     proj_names = _proj_names(list(by_project))
     emit(0.05, {"stage": "prepare", "sentences": len(corpus), "projects": len(by_project)})
@@ -292,14 +296,16 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 partials.append(llm_prompts.parse_json(res.text))
             emit(0.7, {"stage": "reduce"})
             res = await chat(
-                prompts.build_reduce_messages(partials, local, proj_names, axis_hint=axis_hint),
+                prompts.build_reduce_messages(partials, local, proj_names, axis_hint=axis_hint,
+                                              speaker_info=speaker_info),
                 settings=ctx.settings, provider=provider, project_id=None,
                 purpose="profile_reduce",
             )
         else:
             emit(0.35, {"stage": "call"})
             res = await chat(
-                prompts.build_messages(corpus, local, proj_names, extra=extra, axis_hint=axis_hint),
+                prompts.build_messages(corpus, local, proj_names, extra=extra, axis_hint=axis_hint,
+                                        speaker_info=speaker_info),
                 settings=ctx.settings, provider=provider, project_id=None,
                 purpose="profile_final",
             )

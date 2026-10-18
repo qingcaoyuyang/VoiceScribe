@@ -36,6 +36,7 @@ from src.pipeline.errors import (
 from src.storage import files as files_mod
 from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.util import ffmpeg
+from src.util.color import suggest_color
 from src.util.ids import new_id
 from src.voice import hotwords
 
@@ -460,6 +461,10 @@ def _spk_line(s: repo_speakers.SpeakerRow) -> dict[str, Any]:
         "center_b64": base64.b64encode(repo_speakers.emb_to_blob(s.center)).decode(),
         "center_version": s.center_version, "total_dur_ms": s.total_dur_ms,
         "model_version": s.model_version,
+        # S10 新增：属性与标签随包走。老包没有这些键 → 下面 _restore_speakers 走默认值。
+        # 标签存**名字列表**而不是 id：id 是本库自增语义，换一台机器就指错了人。
+        "gender": s.gender, "birthday": s.birthday, "hobbies": s.hobbies,
+        "tags": [t.name for t in repo_speakers.tags_of_speaker(s.id)],
     }
 
 
@@ -488,6 +493,16 @@ def _jsonl_lines(zf: zipfile.ZipFile, name: str) -> list[str]:
     return [ln for ln in zf.read(name).decode("utf-8").splitlines() if ln.strip()]
 
 
+def _restore_gender(raw: Any) -> str:
+    """导入时的性别兜底：不在白名单里的一律当「未填」。
+
+    导入的是别人发来的包，里面可能有手改过的字段；为一个脏值让整包失败不划算，
+    但也不能把脏值写进库 —— 画像 prompt 会读它，脏值会污染分析结论。"""
+
+    v = str(raw or "").strip().lower()
+    return v if v in ("male", "female", "other") else ""
+
+
 def _restore_speakers(
     zf: zipfile.ZipFile,
     pid: str,
@@ -514,12 +529,27 @@ def _restore_speakers(
             continue
         sid = new_id()
         repo_speakers.create_speaker(
-            sid=sid, name=nm, center=center, color=str(s.get("color") or "#3B82F6"),
+            # color 兜底走自动配色：写死 #3B82F6 会让多个包的默认档全撞成一个颜色。
+            sid=sid, name=nm, center=center,
+            color=str(s.get("color") or "") or suggest_color(repo_speakers.colors_in_use()),
             model_version=str(s.get("model_version") or model_version),
             note=str(s.get("note") or ""), total_dur_ms=int(s.get("total_dur_ms") or 0),
             first_seen_project=pid, last_seen_project=pid,
+            # 老包缺这三个键 → 空串，等于「未填」，不阻断导入（与 _do_new 同口径）。
+            gender=_restore_gender(s.get("gender")), birthday=str(s.get("birthday") or ""),
+            hobbies=str(s.get("hobbies") or ""),
         )
         created.append(sid)
+        # 先收齐再整组写：set_speaker_tags 是「整组覆盖」语义，逐个调用会把前面的覆盖掉。
+        tag_ids: list[str] = []
+        for tname in s.get("tags") or []:
+            try:
+                tag = repo_speakers.create_tag(str(tname))
+            except ValueError:
+                continue  # 空名标签：跳过，不因为一个坏标签让整包导入失败
+            tag_ids.append(tag.id)
+        if tag_ids:
+            repo_speakers.set_speaker_tags(sid, tag_ids)
         name_to_id[str(s["id"])] = sid
     return name_to_id
 

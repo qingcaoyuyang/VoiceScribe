@@ -47,6 +47,11 @@ class ResolveBody(BaseModel):
     name: str | None = None
     note: str = ""
     color: str | None = None
+    # S10：建档时就可以带上属性与标签（工程页的整组建名弹窗）。改档案走 PATCH /api/speakers/{sid}。
+    gender: str = ""
+    birthday: str = ""
+    hobbies: str = ""
+    tags: list[str] | None = None
     consent: bool = False   # T-162：confirm / new 会入库样本，必须为 true（未同意 → 400）
 
 
@@ -188,15 +193,43 @@ class UttEnrollBody(BaseModel):
     speaker_id: str | None = None
     note: str = ""
     color: str | None = None
+    # S10：单句建档也能带属性/标签 —— 用户在逐字稿里就地听到「这是新来的李工」，
+    # 不该被迫先建档、再去声纹库页补性别。
+    gender: str = ""
+    birthday: str = ""
+    hobbies: str = ""
+    tags: list[str] | None = None
     consent: bool = False
 
 
 class SpeakerPatchBody(BaseModel):
+    """PATCH /api/speakers/{sid}：改档案。**字段缺省 = 不动这一列**（与 RestoreItem 同口径）。
+
+    S10 新增性别/生日/爱好：这三项会作为「背景已知信息」注入画像提示词，
+    让年龄阶段（由生日推算）与兴趣领域参与判断 —— 但提示词里写明它们是**自述事实**，
+    不是人格证据（否则就违反了 X2：不得依据文本之外的信息下人格结论）。
+
+    gender 必填只在**界面表单**与「建档时显式传了空值」这一种情形下把关（见 routes_speakers），
+    不在 schema/DB 层强制：库里的 25 条历史档案建库时还没有这个字段，
+    在数据层强加 NOT NULL 会让老库连启动都过不去。
+    """
+
     name: str | None = None
     note: str | None = None
     color: str | None = None
     role: str | None = None      # T-130 角色（主持人/参会人…）
     org: str | None = None       # T-130 单位/职务
+    gender: str | None = None     # S10：male | female | other（"" = 未填）
+    birthday: str | None = None   # S10：YYYY-MM-DD 或 MM-DD
+    hobbies: str | None = None    # S10：自由文本
+    tags: list[str] | None = None  # S10：整组覆盖的标签 id 集合
+
+
+class TagBody(BaseModel):
+    """POST /api/tags 与 PATCH /api/tags/{tid}：标签名（必填，建/改都要）+ 可选颜色。"""
+
+    name: str
+    color: str = ""
 
 
 class ProviderBody(BaseModel):

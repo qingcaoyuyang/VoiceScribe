@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import unicodedata
 from typing import Any
@@ -65,6 +66,10 @@ PROFILE_SYSTEM_PROMPT = """你是一名严谨的人物画像分析助理。你�
    不要堆形容词，不要「是一个非常优秀的人」这种废话。
 10. communication 必须根据八功能与实际发言，给出有效沟通方式、应避免的方式、会议沟通模板；
     每一条都必须有 cites，并可在 functions 中列出支撑它的功能键。
+11. 用户有时会附上**说话人的背景已知信息**（性别、生日、爱好等，用户建档时填写）。
+    这些只是帮你理解语境的**自述事实**，不是从发言里读出来的证据：
+    不得据此下任何人格结论，也不得把它当 cites 之外的支撑理由；
+    若背景信息与发言给人的印象冲突，一律**以发言为准**。
 
 输出 JSON 结构（字段必须齐全；没有内容的数组就留空 []）：
 {"portrait": "一句话画像",
@@ -170,6 +175,55 @@ def render_corpus(corpus: list[dict[str, Any]], proj_names: dict[str, str] | Non
     return "\n".join(out).strip()
 
 
+GENDER_LABELS: dict[str, str] = {"male": "男", "female": "女", "other": "其他"}
+
+
+def _age_from_birthday(birthday: str, *, today: datetime.date | None = None) -> int | None:
+    """由 YYYY-MM-DD 生日推年龄；只填了 MM-DD（没年份）时推不出来，返回 None。
+
+    刻意不猜：年龄会显著影响「这个人的表达为什么是这样」的判断，猜错比不填更糟。"""
+
+    s = str(birthday or "").strip()
+    if len(s) < 10:
+        return None
+    try:
+        born = datetime.date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+    now = today or datetime.date.today()
+    return max(0, now.year - born.year - ((now.month, now.day) < (born.month, born.day)))
+
+
+def render_speaker_info(attrs: dict[str, Any] | None) -> str:
+    """声纹属性 → 「背景已知信息」段落。
+
+    这些是**用户建档时自己填的自述事实**，不是从发言里读出来的。摆出来的用途只有一个：
+    让模型知道「说话人」是谁，避免把性别、年龄这类背景当成从文本推出来的结论写进画像。
+    提示词里已明令不得据文本之外的信息下人格结论。"""
+
+    if not attrs:
+        return ""
+    gender = GENDER_LABELS.get(str(attrs.get("gender") or "").lower(), "")
+    birthday = str(attrs.get("birthday") or "").strip()
+    hobbies = str(attrs.get("hobbies") or "").strip()
+    age = _age_from_birthday(birthday)
+    lines: list[str] = []
+    if gender:
+        lines.append("- 性别：" + gender)
+    if birthday:
+        lines.append("- 生日：" + birthday + ("（约 " + str(age) + " 岁）" if age else ""))
+    if hobbies:
+        lines.append("- 爱好：" + hobbies)
+    if not lines:
+        return ""
+    return (
+        "\n\n【说话人的背景已知信息（建档时用户填写）】\n"
+        + "\n".join(lines)
+        + "\n（以上是**用户提供的自述事实**，只用于理解语境；"
+        "不得把它们当作从发言中推出的证据，也不要据此下人格结论。）"
+    )
+
+
 def render_local(local: dict[str, Any]) -> str:
     """本地统计 → 背景段落。
 
@@ -206,12 +260,14 @@ def build_messages(
     *,
     extra: str = "",
     axis_hint: str = "",
+    speaker_info: str = "",
 ) -> list[dict[str, str]]:
     """一次性归纳（语料不长时走这条路）。"""
 
     user = (
         "【本地统计（仅供背景参考，不得作为人格证据）】\n"
         + render_local(local)
+        + speaker_info
         + _axis_block(axis_hint)
         + "\n\n【这个人的全部发言】\n"
         + render_corpus(corpus, proj_names)
@@ -263,6 +319,7 @@ def build_reduce_messages(
     proj_names: dict[str, str] | None = None,
     *,
     axis_hint: str = "",
+    speaker_info: str = "",
 ) -> list[dict[str, str]]:
     """map-reduce 的 reduce 段：分段素材 → 最终画像 JSON。"""
 
@@ -272,6 +329,7 @@ def build_reduce_messages(
     )
     user = (
         "【本地统计（仅供背景参考，不得作为人格证据）】\n" + render_local(local)
+        + speaker_info
         + _axis_block(axis_hint)
         + "\n\n【分段提取结果】\n" + body
     )
