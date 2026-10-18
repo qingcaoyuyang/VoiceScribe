@@ -222,6 +222,9 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
   .ph-status { justify-content: flex-start; }
   /* 窄屏（含内置预览窗 ~394px）下工程名宁可折成两行，也不要被截成「AIOS周会 实时录…」 */
   .ph-title h1 { white-space: normal; overflow: visible; }
+  /* 窄屏重排：第一行「返回 + 状态」，第二行标题与副标题占满 —— 否则「← 返回」会被
+     挤到标题和副标题中间，看起来像标题的一部分。 */
+  .ph-title .ph-name { order: 3; flex-basis: 100%; }
 }
 
 .grid { display: grid; gap: 14px; }
