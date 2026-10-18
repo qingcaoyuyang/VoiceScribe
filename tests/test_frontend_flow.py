@@ -1,7 +1,7 @@
 """前端静态契约测试（《03》§5 T-070~T-073 的离线部分）。
 
 不跑浏览器（MVP 无 Playwright 依赖，H2：不引入额外服务），改为三层静态验证：
-  1. 文件齐全 + node --check 语法过关（有 node 才跑，没有则跳过语法层）；
+  1. 文件齐全 + ES module 语法过关（有 node 才跑，没有则跳过语法层）；
   2. JS 里引用的 DOM id 必须真实存在于对应 HTML（wireToolbar 的映射也算引用）；
   3. 全部前端资源同源：不允许出现任何外部 http(s)/CDN 引用（离线可用，H7）。
 再用 TestClient 验证 FastAPI 静态挂载真的把 5 个页面 + /js + /css /vendor 挂上了。
@@ -45,15 +45,45 @@ def test_web_files_exist() -> None:
 
 
 def test_js_syntax_with_node() -> None:
-    """node --check：13 个自研 JS 全部语法过关（vendor 压缩件豁免）。"""
+    """13 个自研 JS 必须能以 **ES module** 解析通过。
+
+    这里刻意走 stdin + ``--input-type=module``，而不是 ``node --check 文件.js``：
+    后者对 ``.js`` 一律按 CommonJS script 解析，遇到 ES module 的 ``import`` 会直接放弃，
+    于是**括号不配对这类真正的语法错误根本不会被报出来**。v0.11.0 的事故就是这么漏的 ——
+    ``settings.js`` 里多了一个 ``)``，``node --check`` 报 exit 0，浏览器却整页 SyntaxError，
+    设置页所有动态渲染（导航/表单/搜索）全死。用 module 模式解析才是浏览器真实的判定口径。
+    """
 
     node = shutil.which("node")
     if node is None:
         pytest.skip("本机没有 node，跳过语法检查")
+    failures: list[str] = []
     for js in JS_FILES:
         p = WEB / "js" / js
-        r = subprocess.run([node, "--check", str(p)], capture_output=True, text=True)
-        assert r.returncode == 0, f"{js} 语法错误：\n{r.stderr[:500]}"
+        src = p.read_text(encoding="utf-8")
+        r = subprocess.run(
+            [node, "--check", "--input-type=module"],
+            input=src, capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            failures.append(f"{js}：\n{r.stderr[:400]}")
+    assert not failures, "以下脚本无法按 ES module 解析（浏览器里会整页白屏）：\n" + "\n".join(failures)
+
+
+def test_gate_scripts_check_js_as_es_module() -> None:
+    """门禁本身不许退回归：release.sh 与 CI 必须以 ES module 口径查前端语法。
+
+    v0.11.0 的事故根因在门禁，而不只在那一行代码：三处门禁都写的是
+    「node --check 文件.js」，对 .js 一律按 CommonJS 解析，遇到 import 直接放弃，
+    于是多出来的一个右括号被静默吞掉 —— 发版全绿，浏览器却整页 SyntaxError。
+    这里把「门禁必须用 module 模式」钉死，防止哪天有人图省事再改回去。
+    """
+
+    for rel in ["release.sh", ".github/workflows/ci.yml"]:
+        body = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "node --check --input-type=module" in body, (
+            f"{rel} 的前端语法检查退回了 script 模式，会再次漏掉 ES module 语法错误"
+        )
 
 
 def test_no_external_urls_in_frontend() -> None:

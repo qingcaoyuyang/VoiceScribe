@@ -32,9 +32,11 @@ jobs:
       - name: 类型检查（mypy strict）
         run: uv run mypy src
 
-      - name: 前端语法（node --check）
+      - name: 前端语法（node --check，按 ES module 解析）
         run: |
-          for f in web/js/*.js; do node --check "$f"; done
+          # 必须 --input-type=module：node --check 对 .js 走 CommonJS 模式，遇到 import 就放弃，
+          # 括号不配对这类真错会被吞掉（v0.11.0 设置页整页白屏就是这么漏出去的）。
+          for f in web/js/*.js; do node --check --input-type=module < "$f"; done
 
       - name: 凭据泄漏扫描
         run: uv run python scripts/check_no_secrets.py --workdir

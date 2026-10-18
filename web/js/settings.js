@@ -261,7 +261,7 @@ function buildForms() {
           el("summary", { class: "small muted", text: b.title + "（点开）" }),
           b.note ? el("div", { class: "xs muted", style: { margin: "8px 0" }, text: b.note }) : null,
           grid,
-        ]));
+        ]);
         form.appendChild(wrap);
         blocksRegistry.push({ node: wrap, keys: b.keys, group: g.group });
       } else {

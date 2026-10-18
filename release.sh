@@ -77,7 +77,9 @@ echo "── 1/6 门禁检查 ────────────────�
 $PY -m ruff check src tests scripts
 $PY -m mypy src
 if command -v node >/dev/null 2>&1; then
-  for f in web/js/*.js; do node --check "$f"; done
+  # 必须按 ES module 解析：node --check 对 .js 走 CommonJS script 模式，遇到 import 就放弃，
+  # 括号不配对这类真错会被吞掉（v0.11.0 设置页整页白屏就是这么漏出去的）。
+  for f in web/js/*.js; do node --check --input-type=module < "${f}"; done
   echo "✓ 前端语法检查通过（$(ls web/js/*.js | wc -l | tr -d " ") 个 JS）"
 else
   echo "… 本机没有 node，跳过前端语法检查" >&2
