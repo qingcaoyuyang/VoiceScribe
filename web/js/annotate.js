@@ -196,7 +196,7 @@ export async function openSpeakerDialog(o) {
     if (!mode) {
       candHost.appendChild(el("div", { class: "small", style: {
         marginBottom: "8px", padding: "6px 10px", borderRadius: "6px",
-        background: "rgba(245,158,11,0.12)", color: "#f5c14e",
+        background: "rgba(245,158,11,0.12)", color: "var(--warn-fg, #f5c14e)",
       }, text: "相似度太低（Top-1 仅 " + topPct.toFixed(0) + "%），系统不替你猜。请先听上面的代表片段，再决定是下面某个人还是新建档。" }));
     }
     for (const c of cands) {
@@ -294,12 +294,12 @@ export async function openSpeakerDialog(o) {
     const sw = el("span", {
       class: "swatch",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
-               outline: c.toLowerCase() === String(chosenColor).toLowerCase() ? "2px solid #fff" : "none" },
+               outline: c.toLowerCase() === String(chosenColor).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" },
     });
     sw.addEventListener("click", () => {
       chosenColor = c;
       for (const n of swatches) n.style.outline = "none";
-      sw.style.outline = "2px solid #fff";
+      sw.style.outline = "2px solid var(--swatch-ring, #fff)";
       pickNew();
     });
     swatches.push(sw);
@@ -542,11 +542,11 @@ export async function openUttDialog(o) {
         b.addEventListener("click", () => {
           picked.color = c;
           for (const n of swatches.children) n.style.outline = "";
-          b.style.outline = "2px solid var(--fg)";
+          b.style.outline = "2px solid var(--swatch-ring, #fff)";
         });
         return b;
       }));
-    swatches.children[0].style.outline = "2px solid var(--fg)";
+    swatches.children[0].style.outline = "2px solid var(--swatch-ring, #fff)";
     const rows = [];
     if (mode === "new") {
       rows.push(el("div", { class: "field" }, [el("span", { text: "姓名" }), nameInput]));

@@ -1174,11 +1174,11 @@ function openEditDialog(s) {
   for (const c of COLOR_CHOICES) {
     const sw = el("span", { class: "swatch",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
-               outline: c.toLowerCase() === String(color).toLowerCase() ? "2px solid #fff" : "none" } });
+               outline: c.toLowerCase() === String(color).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" } });
     sw.addEventListener("click", () => {
       color = c;
       for (const n of swatches) n.style.outline = "none";
-      sw.style.outline = "2px solid #fff";
+      sw.style.outline = "2px solid var(--swatch-ring, #fff)";
     });
     swatches.push(sw);
     colorRow.appendChild(sw);

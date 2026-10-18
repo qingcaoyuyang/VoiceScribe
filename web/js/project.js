@@ -503,7 +503,14 @@ function renderHeader() {
       (p.source_kind === "video" ? "视频（已抽音轨）" : "音频") + " · " +
       (st ? st.speaker_count + " 个说话人 · " + st.utterance_count + " 句" : "") +
       " · 创建于 " + fmtDate(p.created_at);
-  const pending = S.spkCards ? S.spkCards.pending_count : 0;
+  // 头部「x 段待确认」的口径必须和「待确认」筛选、右侧面板完全一致，否则会出现
+  // 用户报过的「标注 3 条、点进去只看到 2 条」——看起来像筛错了，其实是两个接口
+  // 各自算了一遍。这里统一以逐字稿（同一个请求里的 match_states）为准，
+  // 右侧面板的 pending_count 只用于交叉核对，不再单独驱动这个标签。
+  const msAll = (S.transcript && S.transcript.match_states) || {};
+  const pending = (msAll.candidate || 0) + (msAll.new || 0);
+  const pendTitle = "点击筛出这 " + pending + " 句待确认的发言（候选 " +
+    (msAll.candidate || 0) + " 句 · 未匹配上任何声纹的新人 " + (msAll.new || 0) + " 句）";
   // 优化点1：原生 replaceChildren(null) 会把 null 字符串化成 "null" 文本节点，
   // 所以条件项先组数组再 .filter(Boolean)，杜绝「待确认nullnull」这类幽灵字。
   // 优化点2：状态标签旁加 ❓，弹窗说明七态判定条件（文案来自后端单一事实源）。
@@ -519,7 +526,7 @@ function renderHeader() {
     pending ? el("span", {
       class: "tag candidate", text: pending + " 段待确认",
       style: { cursor: "pointer" },
-      title: "点击筛出这 " + pending + " 句待确认的发言",
+      title: pendTitle,
       onclick: () => setFilter({ kind: "pending", value: null }),
     }) : null,
     // T-190：金额默认收起，跟着设置页的开关走（超预算预警不受影响，见下）
