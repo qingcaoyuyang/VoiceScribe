@@ -78,79 +78,148 @@ const FIELDS = [
 ];
 
 const inputs = new Map();
-let currentTunable = {};
+let currentTunable = {};        // 当前生效值（GET/PUT /api/settings 的 tunable）
+let factoryDefaults = {};       // 出厂默认值（GET /api/settings 的 defaults）
+const dirtyKeys = new Set();    // 有未保存改动的键：只在非空时拦「离开页面」
 
-// ---------------- ① 阈值表单 ----------------
+const FIELDS_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
 
-function buildForm() {
-  const form = byId("form-thresholds");
-  form.replaceChildren();
-  const grid = el("div", { class: "grid grid-2", style: { gap: "10px" } });
-  for (const f of FIELDS) {
-    const wrap = el("label", { class: "field" }, [
-      el("span", { text: f.label }),
-    ]);
-    let input;
-    if (f.multiline) {
-      input = el("textarea", { rows: "6", style: { width: "100%" } });
-    } else if (f.type === "bool") {
-      input = el("select", {});
-      input.appendChild(el("option", { value: "true", text: "开启" }));
-      input.appendChild(el("option", { value: "false", text: "关闭" }));
-    } else {
-      input = el("input", {
-        type: f.type === "text" ? "text" : "number",
-        step: f.step || null, min: f.min !== undefined ? String(f.min) : null,
-        max: f.max !== undefined ? String(f.max) : null,
-      });
-    }
-    inputs.set(f.key, input);
-    wrap.appendChild(input);
-    wrap.appendChild(el("div", { class: "xs muted", text: f.hint }));
-    grid.appendChild(wrap);
+// ---------------- 分组：改哪一项 -> 去哪个区块 ----------------
+//
+// 分组依据是「用户为什么来改它」，不是后端参数的分类。认名松紧可能天天要动，
+// 聚类内部参数一年动一次 —— 把两者堆在同一屏，正是此前「设置页很乱」的来源。
+// 每组的 form 是 HTML 里的空 <form id="...">，这里负责把控件渲染进去。
+const GROUPS = [
+  { form: "form-interface", blocks: [
+    { keys: ["karaoke_enabled"] },
+  ] },
+  { form: "form-speakers", blocks: [
+    { title: "认名松紧（日常只需要动这几档）",
+      keys: ["threshold_high", "threshold_low", "auto_confirm_pct", "min_pct_show", "auto_name_min_ms"] },
+    { title: "高级调参", fold: true,
+      note: "默认值来自实测校准。这里动一项，影响的是「宁可多问你一次」还是「乱安人名」；不确定就别改。",
+      keys: ["topk", "softmax_t", "emb_update_w", "min_seg_sec", "merge_hint_cos",
+             "split_cos", "split_min_sec", "recheck_margin", "max_concurrent_tasks", "ssd_version"] },
+  ] },
+  { form: "form-llm", blocks: [
+    { title: "生成行为", keys: ["auto_notes", "notes_chunk_chars", "llm_calls_keep"] },
+    { title: "提示词", keys: ["notes_prompt_template", "notes_brief_prompt_template"] },
+  ] },
+  { form: "form-profile", blocks: [
+    { keys: ["profile_auto_update", "profile_auto_create"] },
+  ] },
+  { form: "form-cost", blocks: [
+    { keys: ["monthly_budget_yuan"] },
+  ] },
+  { form: "form-storage", blocks: [
+    { keys: ["keep_minimal_slices", "disk_warn_gb"] },
+  ] },
+];
+
+const GROUP_KEYS = new Map(GROUPS.map((g) => [g.form, g.blocks.flatMap((b) => b.keys)]));
+
+// 左侧导航的显示名（按区块的 data-group 取；HTML 里区块是固定的 8 个）
+const GROUP_LABEL = {
+  overview: "概览与状态", appearance: "外观与界面", speakers: "声纹与认名", llm: "纪要与大模型",
+  profile: "人物画像", cost: "成本与预算", storage: "存储与清理", privacy: "隐私与合规",
+};
+const GROUP_HINT = {
+  overview: "服务状态、凭据配没配全", appearance: "深色 / 浅色",
+  speakers: "认名松紧、待确认阈值", llm: "Provider、模型、纪要提示词",
+  profile: "画像什么时候自动重算", cost: "预算与 AI 交互记录",
+  storage: "磁盘占用与清理", privacy: "数据在哪、怎么删",
+};
+
+// ---------------- 表单渲染 ----------------
+
+/** 出厂默认值的展示文案（bool 说「开/关」，空文本说「内置」）。 */
+function defaultText(f) {
+  const v = factoryDefaults[f.key];
+  if (v === undefined || v === null) return "未知";
+  if (f.type === "bool") return v ? "开" : "关";
+  const s = String(v);
+  return s === "" ? "内置" : s;
+}
+
+function makeControl(f) {
+  let input;
+  if (f.multiline) {
+    input = el("textarea", { rows: "6", style: { width: "100%" } });
+  } else if (f.type === "bool") {
+    input = el("select", {});
+    input.appendChild(el("option", { value: "true", text: "开启" }));
+    input.appendChild(el("option", { value: "false", text: "关闭" }));
+  } else {
+    input = el("input", {
+      type: f.type === "text" ? "text" : "number",
+      step: f.step || null, min: f.min !== undefined ? String(f.min) : null,
+      max: f.max !== undefined ? String(f.max) : null,
+    });
   }
-  form.appendChild(grid);
+  const touch = () => dirtyKeys.add(f.key);
+  input.addEventListener("input", touch);
+  input.addEventListener("change", touch);
+  return input;
+}
 
-  const foot = el("div", { class: "row", style: { marginTop: "14px" } });
-  const btnSave = el("button", { class: "btn primary", type: "button", text: "保存并生效" });
-  const btnReset = el("button", { class: "btn ghost", type: "button", text: "还原为当前值" });
-  const status = el("span", { class: "small muted" });
-  foot.append(btnSave, btnReset, status);
-  form.appendChild(foot);
-
-  btnSave.addEventListener("click", async () => {
-    const values = {};
-    for (const f of FIELDS) {
-      const raw = String(inputs.get(f.key).value).trim();
-      // 多行文本（提示词模板）允许清空 = 还原内置默认，所以空值也要提交
-      if (raw === "" && !f.multiline) continue;
-      if (f.type === "bool") values[f.key] = raw === "true";
-      else if (f.type === "int") values[f.key] = parseInt(raw, 10);
-      else if (f.type === "float") values[f.key] = parseFloat(raw);
-      else values[f.key] = raw;
-    }
-    // 前端先拦一道语义冲突（后端还会再验，双保险，H5）
-    if (values.threshold_high !== undefined && values.threshold_low !== undefined &&
-        values.threshold_low >= values.threshold_high) {
-      toast("低阈值必须小于高阈值", "error");
-      return;
-    }
-    btnSave.disabled = true;
-    status.textContent = "保存中…";
-    try {
-      const r = await VS.putSettings(values);
-      currentTunable = r.tunable;
-      fillForm(currentTunable);
-      status.textContent = "已生效（写库，重启不丢）";
-      toast("设置已保存", "ok");
-    } catch (err) {
-      status.textContent = "";
-      toastError(err);
-    } finally {
-      btnSave.disabled = false;
-    }
+function makeField(f) {
+  const input = makeControl(f);
+  inputs.set(f.key, input);
+  const btnDft = el("button", {
+    class: "btn xs ghost", type: "button", text: "恢复默认",
+    title: "把这一项改回出厂默认并立即生效",
   });
-  btnReset.addEventListener("click", () => { fillForm(currentTunable); status.textContent = ""; });
+  btnDft.addEventListener("click", () => restoreKeys([f.key]));
+  const head = el("div", { class: "field-head" }, [
+    el("span", { class: "field-name", text: f.label }),
+    el("span", { class: "field-default", text: "默认 " + defaultText(f) }),
+    btnDft,
+  ]);
+  return el("div", { class: "field-block" }, [
+    head, input, el("div", { class: "xs muted", text: f.hint }),
+  ]);
+}
+
+function buildForms() {
+  for (const g of GROUPS) {
+    const form = byId(g.form);
+    if (!form) continue;
+    form.replaceChildren();
+    for (const b of g.blocks) {
+      const grid = el("div", { class: "grid grid-2", style: { gap: "10px" } });
+      for (const k of b.keys) {
+        const f = FIELDS_BY_KEY.get(k);
+        if (f) grid.appendChild(makeField(f));
+      }
+      if (b.fold) {
+        form.appendChild(el("details", { class: "subsection" }, [
+          el("summary", { class: "small muted", text: b.title + "（点开）" }),
+          b.note ? el("div", { class: "xs muted", style: { margin: "8px 0" }, text: b.note }) : null,
+          grid,
+        ]));
+      } else {
+        if (b.title) form.appendChild(el("h3", { class: "sub-title", text: b.title }));
+        form.appendChild(grid);
+      }
+    }
+    form.appendChild(groupFooter(g.form));
+  }
+}
+
+/** 每个区块自己的「保存 / 还原 / 本区恢复默认」——只提交本区的键。 */
+function groupFooter(formId) {
+  const keys = GROUP_KEYS.get(formId) || [];
+  const btnSave = el("button", { class: "btn primary", type: "button", text: "保存本区并生效" });
+  const btnUndo = el("button", { class: "btn ghost", type: "button", text: "还原为当前值" });
+  const btnDft = el("button", { class: "btn ghost", type: "button", text: "本区恢复默认" });
+  const status = el("span", { class: "small muted" });
+  btnSave.addEventListener("click", () => saveKeys(keys, btnSave, status));
+  btnUndo.addEventListener("click", () => {
+    fillForm(currentTunable);
+    status.textContent = "已还原为当前生效值";
+  });
+  btnDft.addEventListener("click", () => restoreKeys(keys));
+  return el("div", { class: "row group-foot" }, [btnSave, btnUndo, btnDft, status]);
 }
 
 function fillForm(tunable) {
@@ -160,23 +229,111 @@ function fillForm(tunable) {
     if (!input || v === undefined) continue;
     input.value = f.type === "bool" ? String(!!v) : String(v);
   }
+  dirtyKeys.clear();
+}
+
+function collectKeys(keys) {
+  const values = {};
+  for (const k of keys) {
+    const f = FIELDS_BY_KEY.get(k);
+    const input = inputs.get(k);
+    if (!f || !input) continue;
+    const raw = String(input.value).trim();
+    // 提示词模板清空 = 还原内置默认，所以空值也要提交；其余项留空视为「不改这一项」
+    if (raw === "" && !f.multiline) continue;
+    if (f.type === "bool") values[k] = raw === "true";
+    else if (f.type === "int") values[k] = parseInt(raw, 10);
+    else if (f.type === "float") values[k] = parseFloat(raw);
+    else values[k] = raw;
+  }
+  return values;
+}
+
+/** 前端先拦一道语义冲突（后端还会再验，双保险：H5）。 */
+function pairLooksValid(values) {
+  if (values.threshold_high !== undefined && values.threshold_low !== undefined &&
+      values.threshold_low >= values.threshold_high) {
+    toast("「候选阈值（低）」必须小于「自动认名阈值（高）」", "error");
+    return false;
+  }
+  return true;
+}
+
+async function saveKeys(keys, btn, status) {
+  const values = collectKeys(keys);
+  if (!pairLooksValid(values)) return false;
+  if (!Object.keys(values).length) {
+    if (status) status.textContent = "本区没有需要保存的改动";
+    return false;
+  }
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = "保存中…";
+  try {
+    const r = await VS.putSettings(values);
+    currentTunable = r.tunable || currentTunable;
+    if (r.defaults) factoryDefaults = r.defaults;
+    fillForm(currentTunable);
+    if (status) status.textContent = "已生效（写库，重启不丢）";
+    toast("已保存 " + Object.keys(values).length + " 项", "ok");
+    return true;
+  } catch (err) {
+    if (status) status.textContent = "";
+    toastError(err);
+    return false;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 恢复出厂默认：先写进控件，再直接提交 —— 「恢复默认」点完就该是生效状态。 */
+async function restoreKeys(keys) {
+  const values = {};
+  for (const k of keys) {
+    const f = FIELDS_BY_KEY.get(k);
+    const input = inputs.get(k);
+    if (!f || !input || factoryDefaults[k] === undefined) continue;
+    input.value = f.type === "bool" ? String(!!factoryDefaults[k]) : String(factoryDefaults[k]);
+    values[k] = factoryDefaults[k];
+  }
+  if (!Object.keys(values).length) {
+    toast("没有可恢复的默认值", "info");
+    return;
+  }
+  try {
+    const r = await VS.putSettings(values);
+    currentTunable = r.tunable || currentTunable;
+    if (r.defaults) factoryDefaults = r.defaults;
+    fillForm(currentTunable);
+    toast("已恢复默认（" + Object.keys(values).length + " 项）", "ok");
+  } catch (err) {
+    // 例如只恢复「低阈值」会和当前生效的高阈值冲突 —— 后端会说清是哪两项，如实转达
+    toastError(err);
+    fillForm(currentTunable);
+  }
 }
 
 async function loadSettings() {
   try {
     const data = await VS.settings();
     currentTunable = data.tunable || {};
-    fillForm(currentTunable);
-    renderConfigSummary(data.config || {}, data.overrides || {});
+    factoryDefaults = data.defaults || {};
+    buildForms();   // 先拿到默认值再渲染，才能显示「默认 0.80」与「恢复默认」
+    fillForm(currentTunable);   // 必须晚于 buildForms：控件是它建出来的
+    renderCredSummary(data.config || {}, data.overrides || {});
   } catch (err) {
     toastError(err);
   }
 }
 
-function renderConfigSummary(cfg, overrides) {
-  const host = byId("health-detail");
+/** 凭据摘要（H6：只显示后端已打码的串，前端绝不拼接明文）。 */
+function renderCredSummary(cfg, overrides) {
+  const host = byId("cred-summary");
+  if (!host) return;
   const dl = el("dl", { class: "kv" });
-  const add = (k, v) => { dl.appendChild(el("dt", { text: k })); dl.appendChild(el("dd", { class: "mono", text: String(v) })); };
+  const add = (k, v) => {
+    dl.appendChild(el("dt", { text: k }));
+    dl.appendChild(el("dd", { class: "mono", text: String(v) }));
+  };
   add("语音 API Key", cfg.speech_api_key || "(未配置)");
   add("TOS AK", cfg.tos_ak || "(未配置)");
   add("TOS SK", cfg.tos_sk || "(未配置)");
@@ -185,25 +342,173 @@ function renderConfigSummary(cfg, overrides) {
   add("模型文件", cfg.model_exists ? "已就位" : "缺失！");
   add("服务端口", cfg.port);
   const nOver = Object.keys(overrides).length;
-  add("在线调参", nOver ? nOver + " 项已覆盖 .env 默认值" : "全部使用 .env 默认值");
+  add("在线调参", nOver ? nOver + " 项已覆盖默认值" : "全部使用默认值");
   host.replaceChildren(dl);
-  // 异步补 /api/health 的运行态（裸字典，不走信封）
-  VS.health().then((h) => {
-    const dl2 = el("dl", { class: "kv", style: { marginTop: "10px" } });
-    const add2 = (k, v) => { dl2.appendChild(el("dt", { text: k })); dl2.appendChild(el("dd", { class: "mono", text: String(v) })); };
-    add2("状态", h.status === "ok" ? "ok" : "异常");
-    add2("ffmpeg", h.ffmpeg || "-");
-    add2("Python", h.python || "-");
-    add2("sherpa-onnx", h.sherpa_onnx || "-");
-    add2("numpy", h.numpy || "-");
-    add2("SQLite", h.sqlite || "-");
-    add2("平台", h.platform || "-");
-    add2("数据目录", h.data_dir || "-");
-    const q = h.queue || {};
-    add2("任务队列", "排队 " + (q.queue_size || 0) + " · 运行中 " + Object.keys(q.running || {}).length);
-    host.appendChild(dl2);
-  }).catch(() => { /* 顶栏指示灯已提示服务不可达 */ });
 }
+
+// ---------------- 左侧导航（8 个分组，收放自如）----------------
+
+function renderNav() {
+  const nav = byId("settings-nav");
+  if (!nav) return;
+  const panes = Array.from(document.querySelectorAll(".settings-pane[data-group]"));
+  if (!panes.length) return;
+  nav.replaceChildren();
+  const items = [];
+  for (const pane of panes) {
+    const group = pane.getAttribute("data-group");
+    const btn = el("button", { class: "settings-nav-btn", type: "button" }, [
+      el("span", { class: "nav-name", text: GROUP_LABEL[group] || group }),
+      GROUP_HINT[group] ? el("span", { class: "nav-hint", text: GROUP_HINT[group] }) : null,
+    ].filter(Boolean));
+    items.push({ btn: btn, pane: pane, group: group });
+    btn.addEventListener("click", () => showGroup(group));
+    nav.appendChild(btn);
+  }
+  // 直接操作 DOM 节点（v0.6.0 画像页签事故：包成对象再取属性就点不动了）
+  function showGroup(group) {
+    for (const it of items) {
+      const on = it.group === group;
+      it.pane.hidden = !on;
+      it.btn.classList.toggle("active", on);
+    }
+    if (location.hash !== "#" + group) history.replaceState(null, "", "#" + group);
+    window.scrollTo({ top: 0 });
+  }
+  const wanted = String(location.hash || "").replace(/^#/, "");
+  const hit = items.some((it) => it.group === wanted);
+  showGroup(hit ? wanted : items[0].group);
+}
+
+// ---------------- 主题开关（外观与界面）----------------
+
+function wireTheme() {
+  const host = byId("theme-modes");
+  const T = window.VSTheme;
+  if (!host) return;
+  if (!T) {
+    host.appendChild(el("span", { class: "small muted", text: "主题脚本未加载（请硬刷新 Cmd+Shift+R）" }));
+    return;
+  }
+  const paintChips = () => {
+    const cur = T.mode();
+    host.replaceChildren();
+    for (const m of T.MODES) {
+      const chip = el("button", {
+        class: "chip" + (m === cur ? " on" : ""), type: "button",
+        text: T.icon(m) + " " + T.label(m),
+      });
+      chip.addEventListener("click", () => { T.set(m); paint(); });
+      host.appendChild(chip);
+    }
+  };
+  // 顶栏那颗主题按钮由 api.js 的 initTheme() 统一接管，这里只画分组内的三个 chip，
+  // 避免同一颗按钮被绑两次、点一下跳两档。
+  const paint = () => { paintChips(); };
+  T.subscribe(paint);
+  paint();
+}
+
+// ---------------- 操作审计（T-164）----------------
+
+/** 谁在什么时候动了谁的声纹 / 改了哪几项设置。 */
+async function openAuditDialog() {
+  const body = el("div");
+  const d = dialog("操作审计日志", body, { wide: true });
+  body.appendChild(el("div", { class: "small muted", text: "加载中…" }));
+  try {
+    const items = (await VS.auditLog(200)).items || [];
+    if (!items.length) {
+      body.replaceChildren(el("div", { class: "small muted", text: "还没有记录。" }));
+      return d;
+    }
+    const nodes = [el("div", { class: "small muted", style: { marginBottom: "8px" },
+      text: "最近 " + items.length + " 条 · 只记动作与计数，不含逐字稿原文与音频" })];
+    for (const it of items) {
+      nodes.push(el("div", { class: "listen-row" }, [
+        el("span", { class: "small muted mono", text: fmtDate(it.created_at) }),
+        el("span", { class: "tag", text: it.label || it.action }),
+        el("div", { class: "grow" }, [
+          el("div", { text: it.target || "—" }),
+          it.detail ? el("div", { class: "small muted", text: it.detail }) : null,
+        ]),
+      ]));
+    }
+    body.replaceChildren(...nodes);
+  } catch (err) {
+    body.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
+    toastError(err);
+  }
+  return d;
+}
+
+// ---------------- 导出配置 / 恢复出厂默认 / 离开拦截 ----------------
+
+/** 导出可调参数（含出厂默认，便于比对）。凭据不在其中。 */
+function wireExport() {
+  const btn = byId("btn-export-config");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      const data = await VS.settings();
+      const payload = {
+        exported_at: new Date().toISOString(),
+        tunable: data.tunable || {},
+        factory_defaults: data.defaults || {},
+        db_overrides: data.overrides || {},
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = el("a", { href: url, download: "voicescribe-settings.json" });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast("配置已导出（不含凭据）", "ok");
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+function wireResetAll() {
+  const btn = byId("btn-reset-defaults");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const okGo = confirm(
+      "把全部可调参数恢复为出厂默认？\n\n" +
+      "凭据、Provider、声纹库、逐字稿、纪要都不受影响；只有这些可调项会被改回去。"
+    );
+    if (!okGo) return;
+    await restoreKeys(Array.from(FIELDS_BY_KEY.keys()));
+  });
+}
+
+/** 有未保存改动时拦一次离开（只在真的脏了才拦，避免正常浏览被弹窗烦到）。 */
+function wireDirtyGuard() {
+  window.addEventListener("beforeunload", (e) => {
+    if (!dirtyKeys.size) return undefined;
+    e.preventDefault();
+    e.returnValue = "";
+    return "";
+  });
+}
+
+/** 存储区顶部一行摘要（与「存储与清理」区块同屏，避免两处看数字）。 */
+let lastDisk = null;
+
+function paintStorageTop() {
+  const host = byId("storage-top");
+  if (!host || !lastDisk) return;
+  const d = lastDisk;
+  host.textContent = "数据目录合计 " + fmtSize(d.total_bytes) + " · 工程 " + d.projects_count +
+    " 个（" + fmtSize(d.projects_bytes) + "）· " +
+    (d.warn_bytes ? "告警阈值 " + fmtSize(d.warn_bytes) : "未设告警阈值");
+}
+
 
 // ---------------- ⓪ 概览（T-155）----------------
 
@@ -722,6 +1027,8 @@ async function loadDisk() {
   const host = byId("disk");
   try {
     const d = await VS.disk();
+    lastDisk = d;
+    paintStorageTop();
     const dl = el("dl", { class: "kv" });
     const add = (k, v) => {
       dl.appendChild(el("dt", { text: k }));
@@ -825,7 +1132,11 @@ function wireCleanup() {
 
 async function main() {
   initChrome();
-  buildForm();
+  renderNav();      // 8 个分组：左侧点一下就切，地址栏带 #分组（可直接分享/直达）
+  wireTheme();      // 深色 / 浅色 / 跟随系统
+  wireExport();
+  wireResetAll();
+  wireDirtyGuard();
   wireCleanup();
   wireShrink();
   // Provider 编辑弹窗：新增 / 三种模板一键填充（T-124）
@@ -836,6 +1147,10 @@ async function main() {
   }
   // AI 交互记录（T-125）：设置页看全量，工程页看到的就是本工程那些
   byId("btn-calls").addEventListener("click", () => openCallsDialog(null));
+  // 操作审计（T-164）：成本区与隐私区各留一个入口，指向同一份日志
+  byId("btn-audit").addEventListener("click", () => openAuditDialog());
+  byId("btn-audit-2").addEventListener("click", () => openAuditDialog());
+  byId("btn-goto-speakers").addEventListener("click", () => { location.href = "/speakers.html"; });
   await Promise.all([loadSettings(), loadOverview(), loadProviders(), loadCosts(), loadDisk()]);
 }
 

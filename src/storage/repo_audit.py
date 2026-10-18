@@ -29,6 +29,7 @@ ACTIONS: dict[str, str] = {
     "profile_correct": "纠正画像",
     "project_merge": "合并工程",
     "export": "导出",
+    "settings_update": "修改设置",
 }
 
 

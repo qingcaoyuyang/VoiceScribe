@@ -442,6 +442,52 @@ export function setCostVisible(on) {
   window.dispatchEvent(new CustomEvent("vs-cost-visible", { detail: !!on }));
 }
 
+// ---------------- 主题色读取（画布 / 内联样式用）----------------
+
+/**
+ * 读当前主题下的 CSS 变量值（如 cssColor("--wave") → "rgb(58, 69, 87)"）。
+ *
+ * 为什么需要它：SVG / canvas / wavesurfer 的配置只吃具体颜色字符串，不认 var()。
+ * 硬编码一个深色值就会在浅色主题下糊成一片 —— 统一从这里取，主题一变就跟着变。
+ * 变量没定义或取到空串时返回 fallback（保证画出来的东西至少可见）。
+ */
+export function cssColor(name, fallback = "") {
+  try {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name);
+    const t = (v || "").trim();
+    return t || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 顶栏主题按钮（v0.9.0）：所有页面共用，点一下按 跟随系统 → 浅色 → 深色 循环。
+ *
+ * 主题本身由 theme.js 在 <head> 里同步写好（避免首帧闪白），这里只负责按钮的
+ * 文案/图标与点击。没有按钮的页面（尚未加进顶栏）静默跳过，不算错误。
+ */
+export function initTheme() {
+  const T = window.VSTheme;
+  const btn = document.getElementById("theme-btn");
+  if (!T) return null;
+  if (btn) {
+    btn.addEventListener("click", () => { T.cycle(); paintThemeButton(); });
+  }
+  T.subscribe(paintThemeButton);
+  return T;
+}
+
+function paintThemeButton() {
+  const T = window.VSTheme;
+  if (!T) return;
+  const ic = document.getElementById("theme-icon");
+  const lb = document.getElementById("theme-label");
+  const m = T.mode();
+  if (ic) ic.textContent = T.icon(m);
+  if (lb) lb.textContent = T.label(m);
+}
+
 /**
  * 顶栏健康指示灯：所有页面共用（H7：同源同端口，只探测 /api/health）。
  * 顺带把「服务不可达」变成一句人话，而不是让页面各处各自失败。
@@ -449,6 +495,7 @@ export function setCostVisible(on) {
 export async function initChrome(opts = {}) {
   const pill = document.getElementById("health");
   const txt = document.getElementById("health-text");
+  initTheme();
   const paint = (state, label) => {
     if (!pill || !txt) return;
     pill.className = "health-pill " + (state === "ok" ? "ok" : state === "bad" ? "bad" : "");

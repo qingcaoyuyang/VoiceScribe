@@ -14,7 +14,7 @@
 
 import {
   STATE_LABEL, STATUS_LABEL, VS, dialog, el, fmtClock, fmtDate, fmtDur, fmtSize,
-  costVisible, initChrome, pidFromUrl, toast, toastError,
+  costVisible, cssColor, initChrome, pidFromUrl, toast, toastError,
 } from "./api.js";
 import { createPlayer } from "./player.js";
 import { createProgressPanel } from "./progress.js";
@@ -907,7 +907,8 @@ async function renderSeparation() {
         const hot = i !== j && v >= rep.merge_hint_cos;
         tr.appendChild(el("td", {
           style: { padding: "2px 6px", textAlign: "right",
-                   color: hot ? "#f5c14e" : (i === j ? "#4b5563" : "inherit") },
+                   color: hot ? cssColor("--grid-hot", "#f5c14e")
+                              : (i === j ? cssColor("--grid-line", "#4b5563") : "inherit") },
           text: v.toFixed(2),
         }));
       });
@@ -1098,6 +1099,12 @@ async function initPlayer() {
       if (hit) S.list.scrollToUtt(hit.id);
     }, 0);
   });
+  // 主题切换后把波形重新染一遍（颜色画在 canvas 上，CSS 变量管不到）
+  if (window.VSTheme && window.VSTheme.subscribe) {
+    window.VSTheme.subscribe(() => {
+      if (S.player && S.player.setThemeColors) S.player.setThemeColors();
+    });
+  }
   renderRegions();
 
   byId("opt-karaoke").addEventListener("change", (e) => S.list && S.list.setKaraoke(e.target.checked));

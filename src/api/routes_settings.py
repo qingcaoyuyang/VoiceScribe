@@ -14,10 +14,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
 from src.api.schemas import SettingsPutBody, ok, vs
-from src.config import TUNABLE_KEYS, apply_db_overrides
+from src.config import TUNABLE_KEYS, Settings, apply_db_overrides
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest
-from src.storage import db, repo_llm, repo_projects, repo_utterances
+from src.storage import db, repo_audit, repo_llm, repo_projects, repo_utterances
 from src.storage.files import global_disk_stats, shrink_legacy_derived
 from src.util.ids import now_sec
 
@@ -56,11 +56,25 @@ def _tunable_view(st: Any) -> dict[str, Any]:
     }
 
 
+def _factory_defaults() -> dict[str, Any]:
+    """出厂默认值：Settings 的 dataclass 默认（**不是** .env、不是 settings 表）。
+
+    用途只有一个 —— 设置页「恢复默认」要在界面上显示「改回去是多少」。
+    刻意不用 load_settings()：那样会把 .env 与库里的覆盖一起读进来，
+    用户点「恢复默认」等于什么都没恢复。
+    """
+
+    base = Settings()
+    return {k: getattr(base, k) for k in TUNABLE_KEYS}
+
+
 @router.get("/api/settings")
 async def get_settings(request: Request) -> dict[str, Any]:
     """当前生效阈值 + 凭据打码摘要（H6）。"""
 
-    return ok(_tunable_view(vs(request)))
+    view = _tunable_view(vs(request))
+    view["defaults"] = _factory_defaults()
+    return ok(view)
 
 
 @router.put("/api/settings")
@@ -90,8 +104,15 @@ async def put_settings(request: Request, body: SettingsPutBody) -> dict[str, Any
             (k, str(v), now_sec()),
         )
     st.reload_settings()
+    # 审计：谁在什么时候把哪几项设置改成了什么（只记键与值，不记凭据 —— 凭据不在白名单里）。
+    # 设置直接决定认名松紧与花费，改完不留痕会让「为什么这次老是认错」无从回溯。
+    repo_audit.record(
+        "settings_update", target=",".join(sorted(accepted)),
+        detail="; ".join(f"{k}={getattr(candidate, k)}" for k in sorted(accepted)),
+    )
     log.info("更新设置 keys=%s rejected=%s", list(accepted), rejected)
     view = _tunable_view(st)
+    view["defaults"] = _factory_defaults()
     view["rejected"] = rejected
     view["validated"] = {k: getattr(candidate, k) for k in accepted}
     return ok(view)

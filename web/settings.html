@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>VoiceScribe · 设置</title>
   <link rel="stylesheet" href="/css/style.css" />
+  <!-- 主题必须在首帧之前写进 <html>，所以用普通脚本放在 <head>（不是 module） -->
+  <script src="/js/theme.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -15,6 +17,7 @@
       <a href="/settings.html" class="active">设置</a>
     </nav>
     <span class="spacer"></span>
+    <button class="btn ghost sm theme-toggle" id="theme-btn" type="button" title="切换主题（跟随系统 / 浅色 / 深色）"><span id="theme-icon">◐</span><span id="theme-label">跟随系统</span></button>
     <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
   </header>
 
@@ -22,64 +25,44 @@
     <div class="page-head">
       <div>
         <h1>设置</h1>
-        <p class="sub">阈值可在线调整并立即生效（重启不丢）。凭据只在 .env 中，此处仅显示打码摘要。</p>
+        <p class="sub">左侧按「你会为什么来改它」分组。改动分两步：改完点该区块底部的<b>保存</b>才生效（写本地库，重启不丢）。凭据只在 .env 里，此处只显示打码摘要。</p>
       </div>
     </div>
 
-    <div class="grid grid-2">
-      <!-- 概览（T-155）：一眼看清系统状态，全部复用既有只读端点，不新增后端 -->
-      <section class="card" id="card-overview" style="grid-column:1 / -1;">
-        <h2 style="margin-top:0;">概览</h2>
+    <div class="settings-layout">
+      <nav class="settings-nav" id="settings-nav" aria-label="设置分组"></nav>
+      <div class="settings-body" id="settings-body">
+
+      <!-- ① 概览与状态 -->
+      <section class="card settings-pane" data-group="overview" id="pane-overview">
+        <h2 class="pane-title">概览与状态</h2>
+        <p class="small muted">这台机器/service 现在是什么状态、凭据配没配全、队列忙不忙。改动设置前先看这一屏，能省掉很多「为什么没反应」。</p>
         <div id="overview"></div>
       </section>
 
-      <section class="card">
-        <h2 style="margin-top:0;">声纹判定阈值</h2>
-        <p class="small muted">
-          三档判定：得分 ≥ 高阈值 → 自动认名；低阈值~高阈值 → 待你确认；&lt; 低阈值 → 新说话人。
-          默认值来自《01》§11.4 实测校准（FAR≈4%），调松会增加误认风险。
-        </p>
-        <form id="form-thresholds"></form>
-      </section>
-
-      <section class="card">
-        <h2 style="margin-top:0;">运行与健康</h2>
-        <div id="health-detail"></div>
-      </section>
-
-      <section class="card">
-        <h2 style="margin-top:0;">云端成本审计</h2>
-        <p class="small muted">
-          转写按 0.8 元/小时计费，重试已归档的工程不重复付费；纪要按你的 Provider 单价计费。
-          「本月合计」只算 AI（大模型）花费，超过下面的月度预算会在工程页顶部提示。
-          金额默认收起（避免刷屏）：点「显示费用数字」再展开，选择记忆在本机浏览器。
-        </p>
-        <div id="costs"></div>
-        <div class="row" style="margin-top:10px;">
-          <button class="btn ghost sm" id="btn-calls" title="回看每次 AI 调用的请求与回复">AI 交互记录</button>
+      <!-- ② 外观与界面 -->
+      <section class="card settings-pane" data-group="appearance" id="pane-appearance" hidden>
+        <h2 class="pane-title">外观与界面</h2>
+        <p class="small muted">主题是本地浏览器设置（不上传、不进库），换台机器互不影响。</p>
+        <div class="field-block">
+          <span class="field-label">界面主题</span>
+          <div class="row" id="theme-modes"></div>
+          <div class="xs muted">「跟随系统」会跟着 macOS / Windows 的深色浅色自动切；选浅色/深色则固定。</div>
         </div>
+        <form id="form-interface"></form>
       </section>
 
-      <!-- Provider 自备（T-124）：纪要走你自己的大模型，密钥加密落库 -->
-      <section class="card">
-        <h2 style="margin-top:0;">隐私与合规</h2>
-        <p class="small muted">
-          录了什么、存在哪、存多久、怎么删 —— 一页看完。声纹向量加密落库，
-          建档 / 确认认名前的「已获得同意」勾选会留痕可查，随时可一键抹除。
-        </p>
-        <a class="btn ghost sm" href="/privacy" target="_blank" rel="noopener">查看隐私声明</a>
+      <!-- ③ 声纹与认名 -->
+      <section class="card settings-pane" data-group="speakers" id="pane-speakers" hidden>
+        <h2 class="pane-title">声纹与认名</h2>
+        <p class="small muted">右上的问题决定「系统敢不敢自作主张认名」。默认值来自实测校准（FAR≈4%）。<b>拿不准就别动</b>：宁可多几次「待确认」让你听判，也别让它乱安人名。</p>
+        <form id="form-speakers"></form>
       </section>
 
-      <section class="card" style="grid-column:1 / -1;">
-        <h2 style="margin-top:0;">纪要大模型（Provider）</h2>
-        <p class="small muted">
-          纪要由你自己的大模型生成。要你填的就 5 项：名称、协议、base_url、API Key、模型名。
-          模型名不用手抄 —— 点「查询模型」从服务端拉清单挑一个（拉不到也能手填）。
-          配了多个 Provider 时，列表里带「默认」标签的那个就是没指定模型时的兜底；
-          生成纪要时可以单独挑一个模型，不影响这里的默认值。
-          思考深度固定「高」、max_tokens 按 32768 给足，这些都不用你操心。
-          密钥用 AES-GCM 加密落库，界面只显示打码摘要，交互记录里也只有请求体（不含 Authorization 头）。
-        </p>
+      <!-- ④ 纪要与大模型 -->
+      <section class="card settings-pane" data-group="llm" id="pane-llm" hidden>
+        <h2 class="pane-title">纪要与大模型</h2>
+        <p class="small muted">纪要由你自己的大模型生成。要你填的就 5 项：名称、协议、base_url、API Key、模型名（模型名可点「查询模型」从服务端拉清单挑）。思考深度固定「高」、max_tokens 按 32768 给足，都不用你操心。密钥 AES-GCM 加密落库，界面只显示打码摘要。</p>
         <div id="providers"></div>
         <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">
           <button class="btn primary sm" id="btn-provider-new">＋ 新增 Provider</button>
@@ -87,35 +70,75 @@
           <button class="btn ghost sm" id="btn-preset-deepseek">DeepSeek 模板</button>
           <button class="btn ghost sm" id="btn-preset-ollama">本地 Ollama 模板</button>
         </div>
+        <hr class="hr" />
+        <form id="form-llm"></form>
       </section>
 
-      <section class="card">
-        <h2 style="margin-top:0;">云端中转副本</h2>
-        <p class="small muted">
-          录音上传到 TOS 只是给云端 ASR 取用，阶段⑧会自动删除。若某次清理失败，可在这里手动重试。
-        </p>
-        <div class="row">
-          <button class="btn warn" id="btn-cleanup">清理所有未删除的云端副本</button>
+      <!-- ⑤ 人物画像 -->
+      <section class="card settings-pane" data-group="profile" id="pane-profile" hidden>
+        <h2 class="pane-title">人物画像</h2>
+        <p class="small muted">画像基于逐字稿长期积累，靠这两条开关决定「什么时候自动重算」。重算会调用大模型（按 token 计费）。</p>
+        <form id="form-profile"></form>
+        <div class="row" style="margin-top:4px;">
+          <button class="btn ghost sm" id="btn-goto-speakers" type="button">去声纹库看去重/补跑入口 →</button>
         </div>
-        <div id="cleanup-result" style="margin-top:10px;"></div>
       </section>
 
-      <section class="card">
-        <h2 style="margin-top:0;">磁盘占用</h2>
-        <p class="small muted">
-          一段录音 = 一个工程目录，占用 ≈ 源文件本身（S0 之后不再生成逐句切片，
-          试听走即时切片、定位走时间轴）。关掉下面的开关时，本页只会报告，绝不动你磁盘上的文件。
-        </p>
+      <!-- ⑥ 成本与预算 -->
+      <section class="card settings-pane" data-group="cost" id="pane-cost" hidden>
+        <h2 class="pane-title">成本与预算</h2>
+        <p class="small muted">转写按 0.8 元/小时计费，重试已归档的工程不重复付费。「本月合计」只算 AI（大模型）花费。金额默认收起（避免刷屏）：点「显示费用数字」再展开，选择记忆在本机浏览器；超预算预警不受折叠影响。</p>
+        <div id="costs"></div>
+        <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">
+          <button class="btn ghost sm" id="btn-calls" title="回看每次 AI 调用的请求与回复">AI 交互记录</button>
+          <button class="btn ghost sm" id="btn-audit" title="谁在什么时候动了谁的声纹 / 改了哪些设置">操作审计日志</button>
+        </div>
+        <hr class="hr" />
+        <form id="form-cost"></form>
+        <div id="storage-top" class="small muted"></div>
+      </section>
+
+      <!-- ⑦ 存储与清理 -->
+      <section class="card settings-pane" data-group="storage" id="pane-storage" hidden>
+        <h2 class="pane-title">存储与清理</h2>
+        <p class="small muted">一段录音 = 一个工程目录，占用 ≈ 源文件本身。下面两个操作都是「先预演、再确认」，不会悄悄动你的文件。</p>
         <div id="disk"></div>
-        <div class="row" style="margin-top:10px;">
+        <div class="row" style="margin-top:10px;gap:6px;flex-wrap:wrap;">
           <button class="btn ghost" id="btn-shrink-preview">检查可清理的老派生文件</button>
           <button class="btn warn" id="btn-shrink-apply">立即清理</button>
         </div>
         <div id="shrink-result" style="margin-top:10px;"></div>
+        <div class="subsection">
+          <h3 class="sub-title">云端中转副本</h3>
+          <p class="small muted">录音上传到 TOS 只是给云端 ASR 取用，阶段⑧会自动删除。若某次清理失败，可在这里手动重试。</p>
+          <div class="row"><button class="btn warn" id="btn-cleanup">清理所有未删除的云端副本</button></div>
+          <div id="cleanup-result" style="margin-top:10px;"></div>
+        </div>
+        <hr class="hr" />
+        <form id="form-storage"></form>
+        <div class="row" style="margin-top:4px;">
+          <button class="btn ghost sm" id="btn-export-config" type="button">导出配置（JSON）</button>
+          <button class="btn ghost sm" id="btn-reset-defaults" type="button">恢复出厂默认…</button>
+        </div>
       </section>
+
+      <!-- ⑧ 隐私与合规 -->
+      <section class="card settings-pane" data-group="privacy" id="pane-privacy" hidden>
+        <h2 class="pane-title">隐私与合规</h2>
+        <p class="small muted">录了什么、存在哪、存多久、怎么删 —— 一页看完。声纹向量加密落库，建档 / 确认认名前的「已获得同意」勾选会留痕可查，随时可一键抹除。</p>
+        <div class="row">
+          <a class="btn ghost sm" href="/privacy" target="_blank" rel="noopener">查看隐私声明</a>
+          <button class="btn ghost sm" id="btn-audit-2" type="button">操作审计日志</button>
+        </div>
+        <hr class="hr" />
+        <h3 class="sub-title">本机凭据（打码）</h3>
+        <div id="cred-summary"></div>
+      </section>
+
+      </div><!-- /settings-body -->
     </div>
   </main>
 
-  <script type="module" src="/js/settings.js"></script>
+  <script type="module" src="/js/settings.js?v=3"></script>
 </body>
 </html>

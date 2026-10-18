@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
 PAGES = ["index.html", "project.html", "record.html", "settings.html", "speakers.html"]
-JS_FILES = ["api.js", "list.js", "project.js", "settings.js", "speakers.js",
+JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
             "undo.js", "glossary.js", "record.js", "match_ui.js"]
 

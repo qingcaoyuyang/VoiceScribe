@@ -10,7 +10,7 @@
  */
 "use strict";
 
-import { VS, fmtClock, toast } from "./api.js";
+import { VS, cssColor, fmtClock, toast } from "./api.js";
 
 const REGION_GAP_SEC = 2.0;    // 同一说话人相邻发言间隔小于此值 → 合并成一个色块
 const MIN_REGION_SEC = 0.35;   // 短于此的色块也画出来（否则短发言看不见）
@@ -44,9 +44,10 @@ export async function createPlayer(o) {
     url: VS.audioUrl(o.pid),
     ...(peaks && peaks.length ? { peaks: [peaks], duration: durationSec } : {}),
     height: 92,
-    waveColor: "#3a4557",
-    progressColor: "#3b82f6",
-    cursorColor: "#f8fafc",
+    // 波形配色跟着主题走（浅色下硬编码的深灰会糊成一条）：取值见 style.css 的 --wave 等
+    waveColor: cssColor("--wave", "#3a4557"),
+    progressColor: cssColor("--wave-progress", "#3b82f6"),
+    cursorColor: cssColor("--cursor", "#f8fafc"),
     cursorWidth: 1,
     barWidth: 2,
     barGap: 1,
@@ -213,6 +214,22 @@ export async function createPlayer(o) {
     seekTo(t);
   }
 
+  /**
+   * 换主题后重绘波形（v0.9.0）：waveColor 之类是画在 canvas 上的具体色值，不认 CSS 变量，
+   * 主题切了必须重新读一遍再重画，否则「深色波形留在浅色页面上」。
+   * wavesurfer 的 setOptions 会触发 reRender，这里只改颜色，不动其他渲染参数。
+   */
+  function setThemeColors() {
+    if (typeof ws.setOptions !== "function") return;
+    try {
+      ws.setOptions({
+        waveColor: cssColor("--wave", "#3a4557"),
+        progressColor: cssColor("--wave-progress", "#3b82f6"),
+        cursorColor: cssColor("--cursor", "#f8fafc"),
+      });
+    } catch { /* 插件版本差异：重绘失败不影响播放 */ }
+  }
+
   function seekTo(sec, { play = false } = {}) {
     if (!ready) return false;
     try {
@@ -248,6 +265,7 @@ export async function createPlayer(o) {
     seekMs: (ms, opt) => seekTo(ms / 1000, opt),
     nudge,
     setRate,
+    setThemeColors,
     renderRegions,
     setRegionsVisible,
     onRegionClick,

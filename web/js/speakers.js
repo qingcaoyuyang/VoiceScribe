@@ -11,7 +11,7 @@
 "use strict";
 
 import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, qs, toast, toastError,
-         costVisible } from "./api.js";
+         costVisible, cssColor } from "./api.js";
 import { COLOR_CHOICES, dupSpeakerHint, findDupSpeaker } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
@@ -321,7 +321,7 @@ function radarSvg(axesView, prev) {
   const scores = items.map((it) => (prev && prev.axes ? prev.axes[String(it.key)] : null))
     .map((v) => (v === null || v === undefined ? null : Number(v)));
   if (scores.length && scores.every((v) => v !== null)) {
-    poly(scores, "#cbd5e1", "5 4", "none");
+    poly(scores, cssColor("--chart-prev", "#cbd5e1"), "5 4", "none");
   }
   poly(items.map((it) => it.score), "var(--accent, #3b82f6)", "0", "rgba(59, 130, 246, 0.16)");
   items.forEach((it, i) => {
@@ -616,8 +616,8 @@ function openProfileDialog(s) {
           text: pa + "% " + ax.a + " ／ " + pb + "% " + ax.b }),
         el("div", { class: "grow", style: { display: "flex", height: "8px",
           borderRadius: "4px", overflow: "hidden", background: "var(--line, #e5e7eb)" } }, [
-          el("i", { style: { width: pa + "%", height: "100%", background: "#3b82f6" } }),
-          el("i", { style: { width: pb + "%", height: "100%", background: "#cbd5e1" } }),
+          el("i", { style: { width: pa + "%", height: "100%", background: cssColor("--accent", "#3b82f6") } }),
+          el("i", { style: { width: pb + "%", height: "100%", background: cssColor("--chart-alt", "#cbd5e1") } }),
         ]),
       ]));
     }
