@@ -76,8 +76,14 @@ def test_over_capacity_tasks_queue_not_fail(
 
 
 def test_fast_channel_rejected(two_worker_client: TestClient) -> None:
-    """T-144 / TC-166：极速通道本期未接入，配了就明确拒绝并说明原因。"""
+    """T-144 / TC-166：极速通道本期未接入 —— 该键不再进可调白名单，改它直接被拒。
+
+    早期实现是「键在白名单里但值只允许 standard」，用户能在设置页看到一个
+    配了也没用的开关（哑开关）。现在 asr_channel 从 TUNABLE_KEYS 摘除：
+    设置页不再出现它，PUT 时因无任何合法键而整体被拒，语义更干净。
+    """
 
     r = two_worker_client.put("/api/settings", json={"values": {"asr_channel": "fast"}})
     assert r.status_code == 400
-    assert "fast" in r.text
+    body = r.json()
+    assert "asr_channel" in body["detail"]["rejected"]

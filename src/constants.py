@@ -14,6 +14,12 @@ SAMPLE_RATE: Final[int] = 16000
 CHANNELS: Final[int] = 1
 MAX_AUDIO_MS: Final[int] = 5 * 3600_000         # 云端上限 5 小时
 MAX_UPLOAD_BYTES: Final[int] = 512 * 1024**2    # 云端上限 512MB
+# .vsproj 导入的额外闸门：一个包 = 音频 + 几个 JSONL，正常远小于音频本身。
+# 上传包体积与音频同限（512MB），但**解压后总量**要单独设上限 ——
+# zip 是压缩格式，几百 KB 的包可以膨胀出几十 GB（zip bomb），
+# 早期实现直接把整个包 read() 进内存再逐项 zf.read()，一个恶意包就能把内存打满。
+MAX_IMPORT_UNCOMPRESSED_BYTES: Final[int] = 1200 * 1024**2
+MAX_IMPORT_ENTRIES: Final[int] = 128
 ASR_PRICE_YUAN_PER_HOUR: Final[float] = 0.8     # 《00》§V7 实测计费
 # 自动建档 / 确认认名时，每组最多取多少段「时长×质量」最高的片段入库：
 # 样本只用于审计与全量重算（不参与实时比对），取若干段已足够稳定，
@@ -154,6 +160,9 @@ class ErrorCode(StrEnum):
     NOTES_FAILED = "NOTES_FAILED"
     PROVIDER_NOT_FOUND = "PROVIDER_NOT_FOUND"
     CONSENT_REQUIRED = "CONSENT_REQUIRED"
+    BAD_HOST = "BAD_HOST"                  # Host 头不在允许列表（DNS rebinding 防护）
+    FORBIDDEN_ORIGIN = "FORBIDDEN_ORIGIN"  # 跨站写操作被拒（本机 CSRF 防护）
+    IMPORT_TOO_LARGE = "IMPORT_TOO_LARGE"  # .vsproj 超过体积/解压总量上限
     CRYPTO_UNAVAILABLE = "CRYPTO_UNAVAILABLE"
     PROFILE_FAILED = "PROFILE_FAILED"
     REALTIME_FAILED = "REALTIME_FAILED"

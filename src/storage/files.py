@@ -24,12 +24,38 @@ from typing import Any
 from src.constants import PLAY_EXTS, SCHEMA_VERSION, STAGE_LABELS
 from src.util.ids import now_sec
 
+_PID_OK = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+class UnsafeProjectId(ValueError):
+    """工程 id 不能当目录名用（含 .. / 分隔符 / 控制字符等）。
+
+    刻意继承 ValueError 而非业务异常：files.py 是纯路径层，不该反向依赖 pipeline.errors。
+    app 层为它注册了 handler，统一转成 404 信封（见 api/app.py）。
+    """
+
+
+def is_safe_pid(pid: str) -> bool:
+    """工程 id 是否可以直接当目录名用（T-218 纵深防御）。
+
+    正常 id 是 new_id() 给的 uuid4 hex，全部合法；这里是第二道闸 —— 万一将来某条
+    路由把 URL 里的 pid 直接塞进 ProjectFiles，".."、"/"、"a/b" 也不会有机会
+    跑到 root/<pid> 之外去。白名单而不是黑名单：只认字母数字与 _-。
+    """
+
+    s = str(pid or "")
+    return 0 < len(s) <= 64 and all(ch in _PID_OK for ch in s)
+
 
 class ProjectFiles:
     """一个工程的全部路径解析。只做路径与读写，不碰 DB（H10）。"""
 
     def __init__(self, root: Path, project_id: str) -> None:
         self.root = Path(root)
+        if not is_safe_pid(project_id):
+            raise UnsafeProjectId(
+                f"非法的工程 id：{project_id!r}（只允许字母数字与 _-，最长 64）"
+            )
         self.project_id = project_id
         self.dir = self.root / project_id
 

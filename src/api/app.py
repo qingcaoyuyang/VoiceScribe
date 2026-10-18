@@ -36,12 +36,14 @@ from src.api import (
     routes_tasks,
     routes_transcript,
 )
+from src.api.security import LocalOnlyGuard, allowed_hosts_for
 from src.config import Settings, load_settings
 from src.constants import ErrorCode
 from src.logging_setup import get_logger, setup_logging
 from src.pipeline.errors import VoiceScribeError
 from src.state import AppState, set_current
 from src.storage import db
+from src.storage.files import UnsafeProjectId
 from src.util.crypto import CryptoError
 
 log = get_logger(__name__)
@@ -119,6 +121,31 @@ def _git_rev() -> str | None:
     return rev or None
 
 
+def attach_pid_guard(app: FastAPI) -> None:
+    """给 app 装上「工程 id 非法 → 404 信封」的 handler。
+
+    单独抽出来是为了可测：路径白名单（storage/files.is_safe_pid）是纵深防御，
+    平时被 DB 层的「工程不存在」挡在前面，只有专门的用例才走得到这里。
+    """
+
+    @app.exception_handler(UnsafeProjectId)
+    async def _bad_pid(request: Request, exc: UnsafeProjectId) -> JSONResponse:
+        """工程 id 长得不像 id（含 .. / 分隔符）→ 404，而不是 500。
+
+        对调用方而言这与「工程不存在」无法区分、也不需要区分：路径参数本来就该是
+        new_id() 生成的 hex。回 404 而不是 400，是为了不暴露「这个 id 被特殊处理了」。
+        """
+
+        log.warning("非法工程 id path=%s err=%s", request.url.path, exc)
+        return JSONResponse(status_code=404, content={
+            "ok": False,
+            "error_code": str(ErrorCode.PROJECT_NOT_FOUND),
+            "message": "工程不存在",
+            "retryable": False,
+            "detail": {},
+        })
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     s = settings or load_settings()
     log_file = setup_logging(s)
@@ -157,6 +184,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
+    attach_pid_guard(app)
+
+    # 入口守卫（T-216）：Host 白名单挡 DNS rebinding，Origin 白名单挡跨站写操作
+    # （shrink / tos-cleanup / 删工程这些「无 body 的简单请求」浏览器不预检就能发）。
+    # 细节见 src/api/security.py 顶部说明。VS_HOST=0.0.0.0（对外）时才放行 IP 字面量。
+    extra_hosts = [h for h in s.allowed_hosts.split(",") if h.strip()]
+    app.add_middleware(
+        LocalOnlyGuard,
+        allowed_hosts=allowed_hosts_for(extra_hosts),
+        allow_ip_literals=s.host in ("0.0.0.0", "::"),
+    )
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
@@ -179,6 +217,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.warning("业务异常 path=%s code=%s msg=%s", request.url.path, exc.error_code, exc.message)
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
+    @app.exception_handler(UnsafeProjectId)
+    async def _bad_pid(request: Request, exc: UnsafeProjectId) -> JSONResponse:
+        """工程 id 长得不像 id（含 .. / 分隔符）→ 404，而不是 500。
+
+        对调用方而言这与「工程不存在」无法区分、也不需要区分：路径参数本来就该是
+        new_id() 生成的 hex。回 404 而不是 400，是为了不暴露「这个 id 被特殊处理了」。
+        """
+
+        log.warning("非法工程 id path=%s err=%s", request.url.path, exc)
+        return JSONResponse(status_code=404, content={
+            "ok": False,
+            "error_code": str(ErrorCode.PROJECT_NOT_FOUND),
+            "message": "工程不存在",
+            "retryable": False,
+            "detail": {},
+        })
     @app.exception_handler(CryptoError)
     async def _crypto_error(request: Request, exc: CryptoError) -> JSONResponse:
         """T-183：主密钥不可用时说人话 —— 用户能做的是恢复钥匙串或 data/.keyfile。"""

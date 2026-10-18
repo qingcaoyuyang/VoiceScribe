@@ -19,11 +19,16 @@ from starlette.background import BackgroundTask
 
 from src import merge
 from src.api.schemas import EmptyProjectBody, MergeProjectsBody, ok, vs
-from src.constants import MAX_UPLOAD_BYTES
+from src.constants import (
+    MAX_IMPORT_ENTRIES,
+    MAX_IMPORT_UNCOMPRESSED_BYTES,
+    MAX_UPLOAD_BYTES,
+)
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
     AudioTooLarge,
     AudioUnsupported,
+    ImportTooLarge,
     InvalidRequest,
     ProjectNotFound,
     VoiceScribeError,
@@ -46,6 +51,48 @@ def _too_large(written: int) -> AudioTooLarge:
     """超限文案与错误码只在 errors.AudioTooLarge 一处定义（TC-016 / 《03》§3.9）。"""
 
     return AudioTooLarge(size_bytes=written)
+
+
+async def _read_upload_bytes(file: UploadFile, limit: int) -> bytes:
+    """把导入包读进内存，**边读边判超限**（T-217）。
+
+    zip 需要随机访问，没法流式解析，所以只能整体进内存 —— 但「整体进内存」不等于
+    「无限进内存」：早期实现是一个 file.read() 直接吃下任意大小的包，再逐个 zf.read()
+    解压，一个几百 KB 的 zip bomb 就能把进程打爆。
+    """
+
+    if file.size is not None and file.size > limit:
+        raise ImportTooLarge(size_bytes=file.size)
+    buf = io.BytesIO()
+    while True:
+        chunk = await file.read(CHUNK)
+        if not chunk:
+            break
+        if buf.tell() + len(chunk) > limit:
+            raise ImportTooLarge(size_bytes=buf.tell() + len(chunk))
+        buf.write(chunk)
+    return buf.getvalue()
+
+
+def _open_import_zip(raw: bytes) -> zipfile.ZipFile:
+    """打开导入包并做「解压前」体检：成员数 + 解压后总字节（T-217）。
+
+    ⚠️ 两项检查都必须发生在**任何 zf.read() 之前**。zip 头里的 file_size 是
+    写入者声明的值，恶意包当然可以撒谎，所以这只是第一道闸；真正的兜底是
+    上面按 limit 读取的原始字节上限（压缩包本身超限同样进不来）。
+    """
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as exc:
+        raise AudioUnsupported(f"无法解析 .vsproj：{exc}") from None
+    infos = zf.infolist()
+    if len(infos) > MAX_IMPORT_ENTRIES:
+        raise ImportTooLarge(entries=len(infos))
+    total = sum(i.file_size for i in infos)
+    if total > MAX_IMPORT_UNCOMPRESSED_BYTES:
+        raise ImportTooLarge(uncompressed_bytes=total)
+    return zf
 
 
 async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) -> int:
@@ -433,6 +480,87 @@ def _pick_audio_entry(names: set[str]) -> str | None:
     return "audio_16k.wav" if "audio_16k.wav" in names else None
 
 
+def _jsonl_lines(zf: zipfile.ZipFile, name: str) -> list[str]:
+    """读一个 jsonl 成员并切成非空行；成员缺失返回空（老包可能没有）。"""
+
+    if name not in zf.namelist():
+        return []
+    return [ln for ln in zf.read(name).decode("utf-8").splitlines() if ln.strip()]
+
+
+def _restore_speakers(
+    zf: zipfile.ZipFile,
+    pid: str,
+    model_version: str,
+    created: list[str],
+) -> dict[str, str]:
+    """还原声纹，返回「包内 id → 本库 id」映射。
+
+    TC-065：同名档案按 name 复用现有 id（不覆盖、不重复建档），只有库里没有的名字
+    才新建 —— 导入同事的会议包不该把你的声纹库改名或换人。新建的 id 记进 created，
+    失败时有人负责清理（见 _rollback_import）。
+    """
+
+    name_to_id: dict[str, str] = {}
+    for line in _jsonl_lines(zf, "speakers.jsonl"):
+        s = json.loads(line)
+        nm = str(s["name"])
+        existing = repo_speakers.get_speaker_by_name(nm)
+        if existing is not None:
+            name_to_id[str(s["id"])] = existing.id
+            continue
+        center = repo_speakers.blob_to_emb(base64.b64decode(s["center_b64"]))
+        if center is None:
+            continue
+        sid = new_id()
+        repo_speakers.create_speaker(
+            sid=sid, name=nm, center=center, color=str(s.get("color") or "#3B82F6"),
+            model_version=str(s.get("model_version") or model_version),
+            note=str(s.get("note") or ""), total_dur_ms=int(s.get("total_dur_ms") or 0),
+            first_seen_project=pid, last_seen_project=pid,
+        )
+        created.append(sid)
+        name_to_id[str(s["id"])] = sid
+    return name_to_id
+
+
+def _restore_utterances(
+    zf: zipfile.ZipFile, pid: str, name_to_id: dict[str, str],
+) -> list[repo_utterances.UttRow]:
+    """还原逐字稿行；包内 speaker_id 映射成本库 id，映不到就置空（宁可待确认也别错认）。"""
+
+    rows: list[repo_utterances.UttRow] = []
+    for line in _jsonl_lines(zf, "utterances.jsonl"):
+        u = json.loads(line)
+        emb = base64.b64decode(u["embedding_b64"]) if u.get("embedding_b64") else None
+        sid = u.get("speaker_id")
+        rows.append(repo_utterances.UttRow(
+            id=new_id(), project_id=pid, seq=int(u["seq"]),
+            start_ms=int(u["start_ms"]), end_ms=int(u["end_ms"]), text=str(u.get("text") or ""),
+            words=list(u.get("words") or []), speaker_raw=int(u["speaker_raw"]),
+            speaker_id=name_to_id.get(str(sid)) if sid else None,
+            match_state=str(u.get("match_state") or "new"), confidence=u.get("confidence"),
+            candidates=list(u.get("candidates") or []), seg_path=None,
+            seg_dur_ms=u.get("seg_dur_ms"), quality=u.get("quality"),
+            enrollable=bool(u.get("enrollable")), corrected=bool(u.get("corrected")),
+            embedding=emb,
+        ))
+    return rows
+
+
+def _rollback_import(pid: str, pf: files_mod.ProjectFiles, created_speakers: list[str]) -> None:
+    """导入中途失败的回滚：删目录 + 删刚建的声纹 + 删工程行（顺序无关，各自幂等）。"""
+
+    with contextlib.suppress(Exception):
+        pf.destroy()
+    for sid in created_speakers:
+        with contextlib.suppress(Exception):
+            repo_speakers.delete_speaker(sid)
+    with contextlib.suppress(Exception):
+        repo_projects.delete_project(pid, hard=True)
+    log.warning("导入失败已回滚 project=%s 清理声纹=%d", pid, len(created_speakers))
+
+
 def _export_zip(pid: str, pf: files_mod.ProjectFiles) -> Path:
     """打包自包含 zip：manifest + meta + transcript + audio + asr_raw + 两张 jsonl。"""
 
@@ -520,88 +648,56 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
     """
 
     st = vs(request)
-    raw = await file.read()
+    raw = await _read_upload_bytes(file, MAX_UPLOAD_BYTES)
     if not raw:
         raise AudioUnsupported("导入文件为空")
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw))
+        zf = _open_import_zip(raw)
         names = set(zf.namelist())
         manifest = json.loads(zf.read("manifest.json"))
         if manifest.get("kind") != "voicescribe-project":
             raise ValueError("不是 VoiceScribe 工程包")
-    except (zipfile.BadZipFile, KeyError, ValueError, json.JSONDecodeError) as exc:
+    except (KeyError, ValueError, json.JSONDecodeError) as exc:
         raise AudioUnsupported(f"无法解析 .vsproj：{exc}") from None
 
     pid = new_id()
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     pf.ensure()
+    # 导入是「多步写」：目录 + 新声纹档案 + 工程行 + 逐字稿。中途任何一步失败都要
+    # 整体回滚 —— 半成品比报错更坏（工程列表里多一个没逐字稿的空壳，用户无从判断）。
+    created_speakers: list[str] = []
+    try:
+        audio_entry = _pick_audio_entry(names)
+        restored: Path | None = None
+        if audio_entry:
+            # 一律还原成 source.<ext>：mp3/wav/m4a 会被 ingest 判定为「原件直用」
+            restored = pf.source_path(audio_entry.rsplit(".", 1)[-1])
+            restored.write_bytes(zf.read(audio_entry))
+        if "asr_raw.json" in names:
+            pf.asr_raw.write_bytes(zf.read("asr_raw.json"))
+        if "transcript.json" in names:
+            pf.write_json(pf.transcript, json.loads(zf.read("transcript.json")))
+        if "meta.json" in names:
+            pf.write_json(pf.meta, json.loads(zf.read("meta.json")))
 
-    audio_entry = _pick_audio_entry(names)
-    restored: Path | None = None
-    if audio_entry:
-        # 一律还原成 source.<ext>：mp3/wav/m4a 会被 ingest 判定为「原件直用」
-        restored = pf.source_path(audio_entry.rsplit(".", 1)[-1])
-        restored.write_bytes(zf.read(audio_entry))
-    if "asr_raw.json" in names:
-        pf.asr_raw.write_bytes(zf.read("asr_raw.json"))
-    if "transcript.json" in names:
-        pf.write_json(pf.transcript, json.loads(zf.read("transcript.json")))
-    if "meta.json" in names:
-        pf.write_json(pf.meta, json.loads(zf.read("meta.json")))
+        name_to_id = _restore_speakers(zf, pid, st.settings.model_version, created_speakers)
 
-    # speakers：name 命中现有活跃档案则复用 id，否则建档
-    name_to_id: dict[str, str] = {}
-    for line in zf.read("speakers.jsonl").decode("utf-8").splitlines():
-        if not line.strip():
-            continue
-        s = json.loads(line)
-        nm = str(s["name"])
-        existing = repo_speakers.get_speaker_by_name(nm)
-        if existing is not None:
-            name_to_id[str(s["id"])] = existing.id
-            continue
-        center = repo_speakers.blob_to_emb(base64.b64decode(s["center_b64"]))
-        if center is None:
-            continue
-        sid = new_id()
-        repo_speakers.create_speaker(
-            sid=sid, name=nm, center=center, color=str(s.get("color") or "#3B82F6"),
-            model_version=str(s.get("model_version") or st.settings.model_version),
-            note=str(s.get("note") or ""), total_dur_ms=int(s.get("total_dur_ms") or 0),
-            first_seen_project=pid, last_seen_project=pid,
+        proj_name = str(manifest.get("name") or pid)
+        # source_path/source_ext 记录「真正的那个音频」：S0 起导入也还原成 source.<ext>，
+        # 再写 imported.vsproj 会让 UI 显示一个不存在的扩展名。
+        if restored is not None:
+            src_path, src_ext = f"{pid}/{restored.name}", restored.suffix.lstrip(".").lower()
+        else:
+            src_path, src_ext = f"{pid}/imported.vsproj", "vsproj"
+        repo_projects.create_project(
+            pid=pid, name=proj_name, source_path=src_path,
+            source_kind="audio", source_ext=src_ext,
         )
-        name_to_id[str(s["id"])] = sid
-
-    proj_name = str(manifest.get("name") or pid)
-    # source_path/source_ext 记录「真正的那个音频」：S0 起导入也还原成 source.<ext>，
-    # 再写 imported.vsproj 会让 UI 显示一个不存在的扩展名。
-    if restored is not None:
-        src_path, src_ext = f"{pid}/{restored.name}", restored.suffix.lstrip(".").lower()
-    else:
-        src_path, src_ext = f"{pid}/imported.vsproj", "vsproj"
-    repo_projects.create_project(
-        pid=pid, name=proj_name, source_path=src_path,
-        source_kind="audio", source_ext=src_ext,
-    )
-    new_rows: list[repo_utterances.UttRow] = []
-    for line in zf.read("utterances.jsonl").decode("utf-8").splitlines():
-        if not line.strip():
-            continue
-        u = json.loads(line)
-        emb = base64.b64decode(u["embedding_b64"]) if u.get("embedding_b64") else None
-        sid = u.get("speaker_id")
-        new_rows.append(repo_utterances.UttRow(
-            id=new_id(), project_id=pid, seq=int(u["seq"]),
-            start_ms=int(u["start_ms"]), end_ms=int(u["end_ms"]), text=str(u.get("text") or ""),
-            words=list(u.get("words") or []), speaker_raw=int(u["speaker_raw"]),
-            speaker_id=name_to_id.get(str(sid)) if sid else None,
-            match_state=str(u.get("match_state") or "new"), confidence=u.get("confidence"),
-            candidates=list(u.get("candidates") or []), seg_path=None,
-            seg_dur_ms=u.get("seg_dur_ms"), quality=u.get("quality"),
-            enrollable=bool(u.get("enrollable")), corrected=bool(u.get("corrected")),
-            embedding=emb,
-        ))
-    repo_utterances.bulk_upsert(new_rows)
+        new_rows = _restore_utterances(zf, pid, name_to_id)
+        repo_utterances.bulk_upsert(new_rows)
+    except Exception:
+        _rollback_import(pid, pf, created_speakers)
+        raise
     repo_projects.set_status(pid, "completed_named")
     play_path = pf.play_audio()
     if play_path is not None and play_path.exists():

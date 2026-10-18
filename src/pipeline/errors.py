@@ -6,7 +6,13 @@
 
 from __future__ import annotations
 
-from src.constants import MAX_AUDIO_MS, MAX_UPLOAD_BYTES, ErrorCode
+from src.constants import (
+    MAX_AUDIO_MS,
+    MAX_IMPORT_ENTRIES,
+    MAX_IMPORT_UNCOMPRESSED_BYTES,
+    MAX_UPLOAD_BYTES,
+    ErrorCode,
+)
 from src.util.secret import scrub
 
 
@@ -62,6 +68,39 @@ class AudioUnsupported(VoiceScribeError):
     error_code = ErrorCode.AUDIO_UNSUPPORTED
     retryable = False
     status_code = 400
+
+
+class ImportTooLarge(VoiceScribeError):
+    """导入包超过体积上限（T-217）：字节数或解压后总量任一超标都拒绝。
+
+    刻意与 AudioTooLarge 分开：文案要指向「这个 .vsproj 有问题」，而不是让用户
+    以为自己的录音太长 —— 打包出来的包本该与音频同量级。
+    """
+
+    error_code = ErrorCode.IMPORT_TOO_LARGE
+    retryable = False
+    status_code = 400
+
+    def __init__(self, *, size_bytes: int = 0, uncompressed_bytes: int = 0, entries: int = 0) -> None:
+        cap_mb = MAX_UPLOAD_BYTES // 1024**2
+        uncap_mb = MAX_IMPORT_UNCOMPRESSED_BYTES // 1024**2
+        if size_bytes > MAX_UPLOAD_BYTES:
+            msg = f"导入包体积 {size_bytes / 1048576:.0f}MB 超过上限（{cap_mb}MB），请换一个包"
+        elif entries > MAX_IMPORT_ENTRIES:
+            msg = f"导入包内文件数 {entries} 异常偏多（上限 {MAX_IMPORT_ENTRIES}），已拒绝解析"
+        else:
+            msg = (
+                f"导入包解压后 {uncompressed_bytes / 1048576:.0f}MB 超过上限（{uncap_mb}MB），"
+                "出于安全考虑已拒绝（正常工程包不会这么大）"
+            )
+        super().__init__(
+            msg,
+            detail={
+                "size_bytes": size_bytes,
+                "uncompressed_bytes": uncompressed_bytes,
+                "entries": entries,
+            },
+        )
 
 
 class AuthFailed(VoiceScribeError):

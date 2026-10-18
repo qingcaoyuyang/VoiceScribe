@@ -56,7 +56,6 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "monthly_budget_yuan",
     "notes_prompt_template",
     "notes_brief_prompt_template",
-    "asr_channel",
     "auto_notes",
     "profile_auto_update",
     "profile_auto_create",
@@ -85,6 +84,9 @@ class Settings:
     port: int = 8787
     data_dir: Path = Path("./data")
     host: str = "127.0.0.1"
+    # 额外允许的 Host（逗号分隔）。默认只服务本机；想从局域网/域名访问时在这里声明，
+    # 由 api/security.py 的入口守卫读取（挡 DNS rebinding 与跨站写操作）。
+    allowed_hosts: str = ""
     log_level: str = "INFO"
 
     # 云端
@@ -181,6 +183,7 @@ class Settings:
             "tos_region": self.tos_region,
             "port": self.port,
             "data_dir": str(self.data_dir),
+            "allowed_hosts": self.allowed_hosts or "(仅本机)",
             "ssd_version": self.ssd_version,
             "threshold_high": self.threshold_high,
             "threshold_low": self.threshold_low,
@@ -258,6 +261,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         port=_as_int(_env("VS_PORT", "8787"), 8787),
         data_dir=Path(_env("VS_DATA_DIR", "./data")),
         host=_env("VS_HOST", "127.0.0.1"),
+        allowed_hosts=_env("VS_ALLOWED_HOSTS", ""),
         log_level=_env("VS_LOG_LEVEL", "INFO"),
         ssd_version=_env("VS_SSD_VERSION", "300"),
         presign_ttl_sec=_as_int(_env("VS_PRESIGN_TTL", "3600"), 3600),
