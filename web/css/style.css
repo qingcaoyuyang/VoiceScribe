@@ -158,6 +158,17 @@ button { font: inherit; }
 .topbar nav a.active { background: var(--panel-2); color: var(--text); }
 .topbar .spacer { flex: 1; }
 .health-pill { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+
+/* 窄屏（含内置预览窗口 ~394px）：顶栏原本没有任何响应式规则，挤到极限时
+   中文导航项会被压成「一列一个字」。这里禁止内部折行并允许顶栏换行 —— 宁可占两行，
+   也不要把「声纹库」竖排起来让人读不懂。 */
+@media (max-width: 720px) {
+  .topbar { flex-wrap: wrap; gap: 10px; padding: 10px 12px; }
+  .brand, .topbar nav a, .theme-toggle { white-space: nowrap; }
+  /* 页头动作按钮同理：flex 默认会把它压成竖排单字（「合并人员」变四行）。 */
+  .page-head { flex-wrap: wrap; }
+  .page-head .btn { flex: 0 0 auto; white-space: nowrap; }
+}
 .health-pill .led { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .health-pill.ok .led { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .health-pill.bad .led { background: var(--bad); }
@@ -609,6 +620,8 @@ th.sortable:hover { color: var(--text); }
 @media (max-width: 800px) {
   .settings-layout { grid-template-columns: 1fr; gap: 10px; }
   .settings-nav { position: static; flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
-  .settings-nav-btn { align-items: center; }
+  /* 横排时不压缩、不折行：默认 flex 会让 8 个分组把每个按钮挤成 40px 宽，
+     中文标题就变成「一列一个字」（内置预览窗口 ~394px 宽时必现）。宁可横向滚动。 */
+  .settings-nav-btn { align-items: center; flex: 0 0 auto; white-space: nowrap; }
   .settings-nav-btn .nav-hint { display: none; }
 }
