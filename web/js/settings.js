@@ -21,6 +21,7 @@ import {
 } from "./api.js";
 
 import { openGlossaryDialog } from "./glossary.js";
+import { openPromptEditor } from "./promptedit.js";
 
 const byId = (id) => document.getElementById(id);
 
@@ -70,8 +71,10 @@ const FIELDS = [
   { key: "llm_calls_keep", label: "保留交互记录条数", type: "int", step: "50", min: 0,
     hint: "每个工程最多留多少条 AI 交互记录，超出按时间删最老的。默认 200；0 = 不留。记录很占磁盘，别调太大。" },
   { key: "notes_prompt_template", label: "详细纪要 Prompt（留空 = 用内置默认）", type: "text", multiline: true,
+    editor: true,
     hint: "生成纪要时连同最新逐字稿一起发给大模型，要它返回一份完整 Markdown：摘要 / 议题 / 决议 / 行动项，并带 [序号] 可溯源引用。三条防幻觉规则（引用必须可定位、负责人只能来自花名册、行动项必须能被原文支撑）在代码里强制执行，改模板也绕不过去。" },
   { key: "notes_brief_prompt_template", label: "简洁纪要 Prompt（留空 = 用内置默认）", type: "text", multiline: true,
+    editor: true,
     hint: "同一份逐字稿、同一次生成里的第二份产物：只要会议基本信息 / 会议结论 / 核心内容 / 待办事项（最明确的几项），正文 300~600 字。留空用内置默认；留空不影响详细纪要。" },
   // ---- S8a 新增 ----
   { key: "auto_notes", label: "处理完成自动整理纪要", type: "bool",
@@ -209,7 +212,12 @@ function defaultText(f) {
 
 function makeControl(f) {
   let input;
-  if (f.multiline) {
+  if (f.editor) {
+    // 提示词（3000+ 字）不在这里就地编辑：两栏 grid 里只有 6 行高、300px 宽，
+    // 等于在邮票上写文章。这一栏做成只读摘要，真正的编辑在弹层里（见 promptedit.js）。
+    input = el("textarea", { class: "prompt-mini", rows: "2", readonly: "readonly",
+                              spellcheck: "false" });
+  } else if (f.multiline) {
     input = el("textarea", { rows: "6", style: { width: "100%" } });
   } else if (f.type === "bool") {
     input = el("select", {});
@@ -238,11 +246,30 @@ function makeField(f) {
     title: "把这一项改回出厂默认并立即生效",
   });
   btnDft.addEventListener("click", () => restoreKeys([f.key]));
+  // 长提示词（3000+ 字）不占两栏里的位置：控件只做 2 行摘要，编辑走弹层大编辑器。
+  // 弹层里收下的文本先写回控件、再走同一条 saveKeys 通路（没有新的写库口子）。
+  const btnEdit = f.editor ? el("button", {
+    class: "btn xs", type: "button", text: "编辑提示词…",
+    title: "在弹层里编辑：等宽字体、整屏高度、可载入内置默认做起点",
+  }) : null;
+  if (btnEdit) {
+    btnEdit.addEventListener("click", () => openPromptEditor({
+      key: f.key, title: f.label, hint: f.hint, value: String(input.value || ""),
+      onSave: async (text) => {
+        input.value = text;
+        dirtyKeys.add(f.key);   // 让「离开页面」拦截对弹层里的改动同样生效
+        return saveKeys([f.key], btnEdit, null);
+      },
+    }));
+    // 摘要框是只读的，点它等于点「编辑提示词…」—— 少让用户想一次该点哪儿
+    input.addEventListener("click", () => btnEdit.click());
+  }
   const head = el("div", { class: "field-head" }, [
     el("span", { class: "field-name", text: f.label }),
     el("span", { class: "field-default", text: "默认 " + defaultText(f) }),
+    btnEdit,
     btnDft,
-  ]);
+  ].filter(Boolean));
   const node = el("div", { class: "field-block", "data-search": hay }, [
     head, input, el("div", { class: "xs muted", text: f.hint }),
   ]);
@@ -1078,8 +1105,10 @@ async function loadCosts() {
 const PURPOSE_LABEL = {
   connectivity_test: "连通测试", notes_map: "纪要·分段要点",
   notes_reduce: "纪要·合并成稿", notes_minutes: "纪要·一次成稿",
+  notes_brief: "简洁纪要·一次成稿", notes_brief_reduce: "简洁纪要·合并成稿",
   profile_map: "画像·分段取素材", profile_reduce: "画像·合并成稿",
   profile_final: "画像·一次成稿",
+  probe_small: "探测·小模型", probe_big: "探测·大模型",
 };
 
 /** 只读回看 AI 到底看到了什么、回了什么（T-125）。projectId 省略 → 全部工程。 */

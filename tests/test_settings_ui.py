@@ -107,7 +107,7 @@ def test_settings_page_has_grouped_panes() -> None:
         assert f'id="{form}"' in text, f"缺少表单容器 #{form}"
     assert 'id="settings-nav"' in text and 'id="settings-body"' in text
     assert 'id="btn-glossary-edit"' in text, "术语表要在设置页有编辑入口"
-    assert "js/settings.js?v=5" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
+    assert "js/settings.js?v=6" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
 
 
 def test_settings_nav_direct_dom_nodes() -> None:

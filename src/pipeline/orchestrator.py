@@ -127,7 +127,13 @@ def hydrate_resume_ctx(ctx: TaskContext, row: Any, proj: Any) -> None:
 
 class TaskOrchestrator:
     def __init__(self, settings: Settings, bus: EventBus, app_state: Any) -> None:
-        self.settings = settings
+        # ⚠️ 这里**刻意不存 settings 快照**。以前是 `self.settings = settings`，编排器又是
+        #    AppState 上的惰性单例（只构造一次），于是 settings 表的在线调参对 HTTP 路由
+        #    即时生效、对任务执行却停在服务启动那一刻 —— 用户改完纪要提示词再生成，用的
+        #    还是旧模板（= 内置默认），看起来就是「设置白改了」。`settings` 现在是 property，
+        #    每次取都问 AppState 要最新的那份；app_state 为 None（CLI / 单测的裸装置）时
+        #    回落构造时那份，语义与从前一致。
+        self._settings_fallback = settings
         self.bus = bus
         self.app = app_state
         self._queue: asyncio.Queue[str] = asyncio.Queue()
@@ -135,6 +141,21 @@ class TaskOrchestrator:
         self._no_cloud: set[str] = set()
         self._shutdown = asyncio.Event()
         self._running_tasks: dict[str, str] = {}   # project_id -> task_id
+
+    @property
+    def settings(self) -> Settings:
+        """实时 Settings：AppState 每次 reload_settings 后这里立刻跟着变。
+
+        `ctx.settings`（每次任务新建）与这里的区别要分清：任务链路上读的是 ctx.settings，
+        它在 _execute 里由这个 property 取值后还会被 apply_scene 再覆盖一层场景阈值。
+        """
+
+        app = self.app
+        if app is not None:
+            cur = getattr(app, "settings", None)
+            if cur is not None:
+                return cur  # type: ignore[no-any-return]
+        return self._settings_fallback
 
     # ---------------- 对外 API ----------------
 

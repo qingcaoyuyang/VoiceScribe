@@ -808,6 +808,24 @@ th.sortable:hover { color: var(--text); }
 .field-block > .field-head .btn { margin-left: auto; }
 .field-block input, .field-block select, .field-block textarea { width: 100%; }
 .field-label { display: block; color: var(--text); font-size: 12.5px; font-weight: 600; margin-bottom: 6px; }
+/* 长提示词的就地摘要（只读 2 行）与弹层大编辑器（S10）：
+   3000+ 字的模板塞进两栏 grid 里没法用，所以就地只留个「一眼看见开头」的摘要，
+   真正的编辑在弹层里给足空间。`field-sizing` 之类的花活不靠谱，直接给死行数。 */
+.field-block textarea.prompt-mini {
+  height: 46px; resize: vertical; cursor: pointer;
+  background: var(--bg-soft); color: var(--muted);
+}
+textarea.prompt-editor {
+  width: 100%; min-height: 320px; resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.6; white-space: pre-wrap;
+}
+.prompt-pre {
+  white-space: pre-wrap; max-height: 34vh; overflow: auto; margin: 0;
+  background: var(--bg-soft); border: 1px solid var(--line);
+  padding: 10px; border-radius: 8px; color: var(--muted);
+}
+.prompt-default-box { margin-top: 12px; }
 .subsection { margin: 14px 0; }
 .subsection > summary { cursor: pointer; font-size: 13px; padding: 6px 0; }
 .subsection > summary:hover { color: var(--text); }

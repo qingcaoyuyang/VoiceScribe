@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 
 from src.api.schemas import SettingsPutBody, ok, vs
 from src.config import TUNABLE_KEYS, Settings, apply_db_overrides
+from src.llm import prompts as llm_prompts
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest
 from src.storage import db, repo_audit, repo_llm, repo_projects, repo_utterances
@@ -75,6 +76,30 @@ async def get_settings(request: Request) -> dict[str, Any]:
     view = _tunable_view(vs(request))
     view["defaults"] = _factory_defaults()
     return ok(view)
+
+
+# S10：内置提示词原文**只读**暴露一份 —— 设置页那两个 Prompt 留空即回落内置默认，
+# 但用户看不到「内置默认长什么样」，等于蒙着眼改。这里把事实源（src/llm/prompts.py）
+# 原样给前端做对照，不新增任何可写路径：提示词仍然只能经 PUT /api/settings 落库。
+@router.get("/api/settings/prompt-defaults")
+async def get_prompt_defaults() -> dict[str, Any]:
+    """内置纪要提示词原文（只读）。
+
+    `system`           = 该留空时真正发给大模型的系统提示词；
+    `reduce_appendix`  = 逐字稿超过「纪要分段阈值」时额外追加的 reduce 段话术
+                          （自定义模板也照加，所以对照时要知道它存在）。
+    """
+
+    return ok({"prompts": {
+        "notes_prompt_template": {
+            "system": llm_prompts.MD_SYSTEM_PROMPT,
+            "reduce_appendix": llm_prompts.MD_REDUCE_PROMPT,
+        },
+        "notes_brief_prompt_template": {
+            "system": llm_prompts.MD_BRIEF_SYSTEM_PROMPT,
+            "reduce_appendix": llm_prompts.MD_BRIEF_REDUCE_PROMPT,
+        },
+    }})
 
 
 @router.put("/api/settings")

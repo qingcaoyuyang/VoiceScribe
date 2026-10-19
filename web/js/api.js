@@ -217,6 +217,8 @@ export const VS = {
 
   settings: () => api.get("/api/settings"),
   putSettings: (values) => api.put("/api/settings", { values }),
+  /** 内置纪要提示词原文（S10 只读）：留空时真正发给大模型的那份，供设置页做对照。 */
+  promptDefaults: () => api.get("/api/settings/prompt-defaults"),
   costs: () => api.get("/api/settings/costs"),
   // T-106 磁盘看板与保留策略：shrink 默认只预演，apply=true 才真删（后端还有开关闸门）
   disk: () => api.get("/api/settings/disk"),

@@ -26,11 +26,11 @@ WEB = REPO_ROOT / "web"
 PAGES = ["index.html", "project.html", "record.html", "settings.html", "speakers.html"]
 JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
-            "undo.js", "glossary.js", "record.js", "match_ui.js"]
+            "undo.js", "glossary.js", "record.js", "match_ui.js", "promptedit.js"]
 
 
 def test_web_files_exist() -> None:
-    """5 个页面 + 13 个 JS + CSS + vendor 全部在位（交付完整性）。"""
+    """5 个页面 + 全部自研 JS + CSS + vendor 全部在位（交付完整性）。"""
 
     for page in PAGES:
         p = WEB / page
@@ -45,7 +45,7 @@ def test_web_files_exist() -> None:
 
 
 def test_js_syntax_with_node() -> None:
-    """13 个自研 JS 必须能以 **ES module** 解析通过。
+    """自研 JS（见 JS_FILES）必须能以 **ES module** 解析通过。
 
     这里刻意走 stdin + ``--input-type=module``，而不是 ``node --check 文件.js``：
     后者对 ``.js`` 一律按 CommonJS script 解析，遇到 ES module 的 ``import`` 会直接放弃，
