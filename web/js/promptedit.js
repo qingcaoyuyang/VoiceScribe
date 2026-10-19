@@ -63,6 +63,18 @@ export function openPromptEditor(o) {
   ta.addEventListener("input", refresh);
   refresh();
 
+  /** 聚焦并把光标/视口放回开头。
+   *
+   * 赋完 value 后浏览器会把光标留在文末，3000+ 字的模板一进弹层就直接甩到最后一屏，
+   * 用户看到的第一眼是文末的对照表，会以为「打开的是空的 / 打开错了」。
+   */
+  const focusTop = () => {
+    ta.focus();
+    ta.selectionStart = 0;
+    ta.selectionEnd = 0;
+    ta.scrollTop = 0;
+  };
+
   // ---- 内置默认对照区（默认收起，点了才展开，避免喧宾夺主）----
   const defaultsBox = el("div", { class: "prompt-default-box", hidden: true });
   const btnDefaults = el("button", {
@@ -112,7 +124,7 @@ export function openPromptEditor(o) {
     if (ta.value.trim() && !confirm("编辑器里已经有内容，用内置默认覆盖它？")) return;
     ta.value = item.system;
     refresh();
-    ta.focus();
+    focusTop();
   });
 
   const btnClear = el("button", {
@@ -123,7 +135,7 @@ export function openPromptEditor(o) {
     if (ta.value.trim() && !confirm("清空这一栏？空模板 = 使用内置默认，不会让纪要失去基本要求。")) return;
     ta.value = "";
     refresh();
-    ta.focus();
+    focusTop();
   });
 
   const body = el("div", {}, [
@@ -157,6 +169,6 @@ export function openPromptEditor(o) {
       btnSave.textContent = "保存并生效";
     }
   });
-  setTimeout(() => ta.focus(), 60);
+  setTimeout(focusTop, 60);
   return d;
 }

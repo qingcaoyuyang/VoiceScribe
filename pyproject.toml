@@ -1,6 +1,6 @@
 [project]
 name = "voicescribe"
-version = "0.16.2"
+version = "0.16.3"
 description = "本地优先的录音转写 + 声纹认名工作台（火山豆包录音文件识别 2.0 + sherpa-onnx CAM++）"
 requires-python = ">=3.12,<3.13"
 dependencies = [
