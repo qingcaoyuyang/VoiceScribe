@@ -774,7 +774,12 @@ export async function openSpeakerDialog(o) {
     try {
       // S1 T-103：调用方包了撤销栈就交给它执行（它会连带刷新）；没有则退回首版直连。
       const res = o.run ? await o.run(payload) : await VS.resolveSpeaker(pid, raw, payload);
-      if (payload.action === "unassign") toast("已撤销认名，剔除样本 " + (res.revoked_samples || 0) + " 条", "ok");
+      if (payload.action === "unassign") {
+        // v0.16.8：撤销后这批句子回到「说话人 N」—— 让调用方把右侧那张卡滚到眼前，
+        // 用户不必自己在十几张卡里翻找（连续几轮反馈的痛点）。
+        if (o.onUnassign) o.onUnassign();
+        toast("已撤销认名，剔除样本 " + (res.revoked_samples || 0) + " 条；右侧已定位到「说话人 N」卡", "ok", 6000);
+      }
       else if (payload.action === "no_need") toast("已标为无需识别（" + (res.applied || 0) + " 句）", "ok");
       else if (!payload.apply_all) toast("已改这一句（手动指定）", "ok");
       else toast("已应用到 " + (res.applied || card.utterance_count) + " 段", "ok");

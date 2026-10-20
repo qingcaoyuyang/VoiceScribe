@@ -242,11 +242,68 @@ function cardUids(card) {
 /** 改派会动的三列：说话人 + 认名状态 + 是否人工校准。 */
 const MATCH_FIELDS = ["speaker_id", "match_state", "corrected"];
 
+/** v0.16.8：把「说话人 N / 还没认名的卡」带到用户眼前 —— 滚进视野 + 闪两下。
+ *  连续几轮反馈「撤销认名后右侧找不到说话人 2」：卡片其实一直都在（第 3 张往后），
+ *  病根是说话人栏太高而 sticky 失效、逐字稿又有自己的内层滚动条 —— 栏的下半部分
+ *  在物理上根本滚不到（CSS 侧已修）。这里再主动把用户送到那张卡上，不必自己翻。
+ *  pick 从「没有归属的卡」里挑一张；挑不到就取下标的第 0 张。 */
+function revealSpeakerCard(pick) {
+  const cards = (S.spkCards && S.spkCards.cards) || [];
+  // 「说话人 N」有两个形态：混组补出来的 kind="unnamed"，以及整组都没认名的组卡（无归属）
+  const loose = cards.filter((c) => isUnnamedCard(c) || !c.speaker_id);
+  if (!loose.length) return;
+  const target = pick(loose) || loose[0];
+  if (!railOpen()) setRailOpen(true);            // 栏收着的时候先展开，否则找到了也看不见
+  setTimeout(() => {
+    const box = document.querySelector(".detail-rail > .card");   // 栏自己的滚动容器
+    const list = byId("spk-list");
+    if (!box || !list) return;
+    const node = list.querySelector('.spk-card[data-raw="' + target.speaker_raw + '"][data-owned="0"]')
+      || list.querySelector('.spk-card[data-raw="' + target.speaker_raw + '"][data-kind="unnamed"]');
+    if (!node) return;
+    const nr = node.getBoundingClientRect();
+    const br = box.getBoundingClientRect();
+    box.scrollTop += (nr.top - br.top) - Math.max(8, (box.clientHeight - nr.height) / 2);
+    node.classList.remove("spk-flash");
+    void node.offsetWidth;                       // 强制重排：连点两次也要能重播动画
+    node.classList.add("spk-flash");
+    setTimeout(() => node.classList.remove("spk-flash"), 3400);
+  }, 60);
+}
+
+/** 这批句子里**原本已认名**的编号，按句数降序（撤销认名后只有它们会多出一张「说话人 N」卡）。
+ *  一次撤销可能横跨几个编号（A、B 被并成一个编号的典型现场），所以要按优先级给一串。 */
+function rawsWithOwner(utts) {
+  const tally = new Map();
+  for (const u of utts || []) {
+    if (!u || !u.speaker_id) continue;
+    const raw = String(u.speaker_raw);
+    tally.set(raw, (tally.get(raw) || 0) + 1);
+  }
+  return [...tally.entries()].sort((a, b) => b[1] - a[1]).map(([raw]) => raw);
+}
+
+/** 定位到某个编号的「说话人 N」卡；给一串编号就按优先级取第一张存在的卡；
+ *  一个都没给（无从判断）才退而挑句子最多的那批 —— 那多半是用户刚动过的地方。 */
+function revealUnnamedCard(rawnums) {
+  const wanted = (Array.isArray(rawnums) ? rawnums : [rawnums])
+    .map((r) => String(Number(r) || 0)).filter((n) => n !== "0");
+  revealSpeakerCard((loose) => {
+    for (const n of wanted) {
+      const hit = loose.find((c) => String(c.speaker_raw) === n);
+      if (hit) return hit;                              // 精确命中用户刚动过的那一组
+    }
+    return loose.slice().sort((a, b) => b.utterance_count - a.utterance_count)[0];
+  });
+}
+
 /** 说话人组弹窗的统一入口：把「执行动作」交给撤销栈包一层（先抓旧值、后抓新值）。 */
 function speakerDialogOpts(card, label) {
   const unnamed = isUnnamedCard(card);
   return {
     pid: PID, card, speakerIndex: libSpeakers(),
+    // 在这个弹窗里「撤销认名」后，把这批句子所在的「说话人 N」卡滚到眼前（弹窗侧回调）。
+    onUnassign: () => revealUnnamedCard(card.speaker_raw),
     run: (body) => S.undo.capture(label, cardUids(card), MATCH_FIELDS,
       () => VS.resolveSpeaker(PID, card.speaker_raw,
         unnamed ? { ...body, only_unnamed: true } : body)),
@@ -288,9 +345,16 @@ async function bulkReassign(action, speakerId, label) {
   const uids = S.list ? S.list.selectedIds() : [];
   if (!uids.length) { toast("先勾选要处理的句子", "error"); return; }
   try {
+    // 撤销认名后只有「原本认给了人」的编号会多出一张「说话人 N」卡 —— 动作前先把编号记下来。
+    const raws = action === "unassign" ? rawsWithOwner(rowsForUids(uids)) : [];
     const r = await S.undo.capture(label, uids, MATCH_FIELDS,
       () => VS.batchReassign(PID, { uids, action, speaker_id: speakerId }));
-    toast(label + "：改动 " + r.changed + " 句、跳过 " + r.skipped + " 句", "ok");
+    // 撤销认名后，这批句子回到「说话人 N」—— 直接把右侧那张卡滚到眼前并闪一下，
+    // 用户不必再自己到一长串卡片里翻找（连续几轮反馈的痛点）。
+    if (action === "unassign" && r.changed) revealUnnamedCard(raws);
+    toast(label + "：改动 " + r.changed + " 句、跳过 " + r.skipped + " 句"
+      + (action === "unassign" && r.changed ? "；右侧已定位到对应的「说话人 N」卡" : ""), "ok",
+      action === "unassign" && r.changed ? 6000 : 3000);
   } catch (err) { toastError(err); }
 }
 
@@ -333,16 +397,30 @@ function uidsInRange(from, to) {
     .map((u) => u.id);
 }
 
+/** uid 列表 → 逐字稿行。撤销栈是按 uid 记账的，而「这批句子原本认给了谁」只有行里才有 ——
+ *  必须在动作**之前**取，reload 之后 speaker_id 已被清空。 */
+function rowsForUids(uids) {
+  const want = new Set(uids);
+  return ((S.transcript && S.transcript.utterances) || []).filter((u) => want.has(u.id));
+}
+
 /** 按编码区间批量改派（T-201）：与多选批量同一个后端内核，只是「选中集」由编码区间给出。
  *  用户原话：「AB 两个人识别成同一个人……我可以指定从编码多少到多少，把这些都调成同一个人」。 */
 async function bulkReassignRange(from, to, action, speakerId, label) {
   const uids = uidsInRange(from, to);
   if (!uids.length) { toast("这个编码区间里没有句子", "error"); return; }
   try {
+    // 同上：先记下这批句子原本属于哪些编号，撤销后好精确地滚到那张「说话人 N」卡。
+    const raws = action === "unassign" ? rawsWithOwner(rowsForUids(uids)) : [];
     const r = await S.undo.capture(label, uids, MATCH_FIELDS, () =>
       VS.reassignRange(PID, { from_seq: from, to_seq: to, action, speaker_id: speakerId }));
+    // 撤销认名之后这批句子回到「说话人 N」，右侧卡片就是用户接下来要点的东西 ——
+    // 直接滚到那张卡上并闪一下（v0.16.8：数据一直在，问题一直是「够不到」）。
+    if (action === "unassign" && r.changed) revealUnnamedCard(raws);
     toast(label + " #" + from + "–#" + to + "：改动 " + r.changed +
-      " 句、跳过 " + r.skipped + " 句", "ok");
+      " 句、跳过 " + r.skipped + " 句"
+      + (action === "unassign" && r.changed ? "；右侧已定位到对应的「说话人 N」卡" : ""), "ok",
+      action === "unassign" && r.changed ? 6000 : 3000);
   } catch (err) { toastError(err); }
 }
 
@@ -712,22 +790,59 @@ function renderSpeakerPanel() {
   if (!cards.length) {
     host.replaceChildren(el("div", { class: "empty small", text: "还没有说话人数据" }));
   } else {
-    host.replaceChildren(...cards.map((c) => speakerCard(c)));
+    // v0.16.8：还有「没认给任何人」的句子时，把这几张卡**成组提到栏顶**。
+    // 反复反馈「撤销认名后右侧找不到说话人 2」的最后一环：卡片一直都在，但排在 12 张卡的
+    // 第 3 位往后，而右栏只有一屏高 —— 用户得从 12 张里翻出它。现在它们就在最前面。
+    // ⚠️ 上浮的是**整个编号**（代表卡 + 「说话人 N」卡按原顺序一起走）：只上浮 unnamed 卡
+    // 的话，它会跟顶着这个人名字的代表卡被拆到栏两头，用户反而看不出这两张卡是同一个编号。
+    const raws = new Set([...cards]
+      .filter((c) => Number(c.unnamed_count || 0) > 0 || isUnnamedCard(c))
+      .map((c) => String(c.speaker_raw)));
+    const hot = cards.filter((c) => raws.has(String(c.speaker_raw)));
+    const cold = cards.filter((c) => !raws.has(String(c.speaker_raw)));
+    host.replaceChildren(...(hot.length ? [railTodoBar(hot)] : []),
+      ...[...hot, ...cold].map((c) => speakerCard(c)));
   }
   renderMergeHints();
+}
+
+/** 栏顶的「待处理」定位条：一句话点破「下面还有没认名的句子」，并给出一键跳转。
+ *  用户看不到这张卡时，至少能看到这条 —— 它是「说话人 2 存在」最显式的证据。 */
+function railTodoBar(todo) {
+  const rows = todo.map((c) => {
+    const btn = el("button", { class: "btn xs ghost", type: "button",
+      text: isUnnamedCard(c) ? "说话人 " + c.speaker_raw : (c.name || "说话人 " + c.speaker_raw),
+      title: "跳到这张卡：" + (isUnnamedCard(c) ? c.utterance_count + " 句还没认给任何人"
+        : "组内 " + c.unnamed_count + " 句未认名") });
+    btn.addEventListener("click", () => revealSpeakerCard((loose) =>
+      loose.find((x) => String(x.speaker_raw) === String(c.speaker_raw)
+        && (x.kind === "unnamed") === (c.kind === "unnamed")) || loose[0]));
+    return btn;
+  });
+  return el("div", { class: "rail-todo" }, [
+    el("div", { class: "small", text: "⚠ " + todo.length + " 组还有没认名的句子（含你撤销过认名的）" }),
+    el("div", { class: "rail-todo-row" }, rows),
+  ]);
 }
 
 function speakerCard(c) {
   const color = c.color || rawColor(c.speaker_raw);
   const unnamed = isUnnamedCard(c);
+  // data-* 给 revealSpeakerCard 定位用：同一编号可能有两张卡（代表卡 + 「说话人 N」卡），
+  // 只能靠 kind/是否已认名把它们区分开。
   const node = el("div", { class: "spk-card" + (unnamed ? " spk-unnamed" : ""),
+    "data-raw": String(c.speaker_raw), "data-kind": unnamed ? "unnamed" : "group",
+    "data-owned": c.speaker_id ? "1" : "0",
     style: { borderLeftColor: color } });
   const head = el("div", { class: "head" }, [
     el("i", { class: "swatch", style: { background: color, width: "12px", height: "12px" } }),
     el("span", { class: "who", text: unnamed ? "说话人 " + c.speaker_raw : (c.name || "说话人 " + c.speaker_raw),
       title: unnamed ? "这一组里还没认给任何人的句子（含你撤销过认名的）" : null }),
-    el("span", { class: "tag " + c.match_state,
-      text: unnamed ? "未认名" : (STATE_LABEL[c.match_state] || c.match_state) }),
+    // v0.16.8：未认名卡的徽标换暖色（.tag.unnamed），与代表卡的绿/紫明显区分 ——
+    // 这批「还没认给任何人」的句子是撤销认名后最该点的地方，别让它长得像普通状态。
+    el("span", { class: "tag " + (unnamed ? "unnamed" : c.match_state),
+      text: unnamed ? "未认名 · " + c.utterance_count + " 句"
+        : (STATE_LABEL[c.match_state] || c.match_state) }),
     el("span", { class: "spacer", style: { flex: "1" } }),
     // confidence 是原始余弦相似度（0~1），与候选行里的相对可能性 pct 是两个口径，
     // 这里明示文案避免混淆（优化点4）。
@@ -782,7 +897,9 @@ function speakerCard(c) {
           const nm = ((S.spkCards && S.spkCards.cards) || [])
             .find((x) => x.speaker_raw === r.new_raw);
           toast("已把 " + (r.moved || 0) + " 句独立为「" + ((nm && nm.name) || ("说话人 " + r.new_raw))
-            + "」，可在右侧给它认名", "ok", 6000);
+            + "」，右侧已定位到这张卡", "ok", 6000);
+          // 新的编号是刷新后才有的，滚过去必须等 reload 画完（capture 里已 await 过 reload）
+          revealUnnamedCard(r.new_raw);
         } catch (err) { toastError(err); }
       });
       unnamedRow.appendChild(btnDetach);
@@ -2174,6 +2291,18 @@ async function main() {
   wireShortcuts();
   wireSearch();
   window.addEventListener("resize", () => { if (S.list) S.list.resize(); });
+  // v0.16.8：切回这个标签时静默重拉一次数据。用户常同时开着同一工程的多个标签
+  // （已实测到 6 个），在 A 标签里撤销了认名、回到 B 标签却还是旧数据 —— 那会让人
+  // 以为「改了没生效」或者「右侧没有说话人 2」。只在人离开过一会儿、并且没有正在
+  // 编辑的输入框时才重拉，避免把用户正在改的那一行冲掉。
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (!hiddenAt || Date.now() - hiddenAt < 20000) return;
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.isContentEditable)) return;
+    try { await loadAll({ keepScroll: true }); } catch { /* 重拉失败就维持现状 */ }
+  });
   try {
     await loadAll();
     if (S.project.status === "processing" || S.project.status === "created") {

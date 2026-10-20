@@ -449,7 +449,33 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
    记忆在 localStorage，用户不用每次进来都收一遍。 */
 .detail.rail-hidden { grid-template-columns: minmax(0, 1fr); }
 .detail.rail-hidden .detail-rail { display: none; }
-.detail-rail { position: sticky; top: 56px; }
+/* 说话人栏可达性（v0.16.8）：此前只有 `position: sticky`，但 .detail 是 align-items:start 的
+   grid，本栏就是最高的那一项 —— 它的 grid area 跟自身一样高，可粘滞距离为 0，sticky 是死代码。
+   与此同时逐字稿（.scroller）自带内层滚动条：鼠标停在逐字稿上滚滚轮只滚内层列表，
+   页面不动、右栏不动，于是右栏下半部分（第 3 张卡往后）在物理上根本够不到 ——
+   用户「撤销认名后找不到『说话人 2』」的真正病根就在这里（数据/卡片一直都在）。
+   修法：外层只负责粘滞与高度锚点（绝不能在 sticky 元素上设 overflow，否则包含块变成自己），
+   内层 .card 自己滚，滚动条就出现在栏内、用户一眼看得见。 */
+/* 关键在高度上限：栏比视口还高时，sticky 就没有可粘的余量（grid area 与自身等高）。
+   把栏（内层卡片）的高度钉在「一屏以内」，它才有地方可粘 —— 滚动页面时栏跟着走，
+   而栏内超出的一截由栏自己的滚动条承接（滚动条就出现在栏里，用户一眼看见）。 */
+.detail-rail { position: sticky; top: 66px; max-height: calc(100dvh - 160px); min-height: 0; }
+/* ⚠️ 这里**不能**写 `scrollbar-width`：Chromium 一旦看到这个属性，就会整体禁用该元素
+   的 `::-webkit-scrollbar` 规则 —— 实测「滚 8px 常驻条」写了却始终只有 2px，
+   栏内根本没有可见滚动条，用户看到的仍是「第 3 张卡就到头了」。
+   `overflow-y: scroll` 让滚动条**常驻**（而不是 overlay 那种要滚才出现），
+   它是「这一栏下面还有 9 张卡」的唯一提示。 */
+.detail-rail > .card {
+  max-height: calc(100dvh - 160px); overflow-y: scroll; overscroll-behavior: contain;
+}
+.detail-rail > .card::-webkit-scrollbar { width: 10px; }
+.detail-rail > .card::-webkit-scrollbar-track { background: transparent; }
+.detail-rail > .card::-webkit-scrollbar-thumb {
+  background: var(--line); border-radius: 4px;
+}
+/* 栏内一旦滚动，标题（含「收起 ⨯」出口和待办计数）会跟着滚走；钉在栏顶。 */
+.detail-rail > .card > h2 { position: sticky; top: 0; z-index: 6; margin: 0 0 8px; padding: 6px 0;
+  background: var(--panel); }
 .rail-collapse { margin-left: auto; }
 
 /* 逐字稿下方的折叠面板（分离质检 / 工程信息）—— 默认收起，点开才占版面 */
@@ -632,7 +658,27 @@ button.chip { font-family: inherit; }
 /* 混组补出来的「说话人 N」卡：同一个编号下的另一拨句子，用虚线左边框 + 淡底和代表卡区分，
    避免用户把它当成「凭空多出来的说话人」。配色全部走主题变量，深浅两套自动跟随。 */
 .spk-card.spk-unnamed { border-left-style: dashed; background: var(--panel-2); }
+/* v0.16.8：撤销认名 / 独立成新说话人之后，脚本会把这张卡滚进视野并闪一下 ——
+   用户不必再自己到 12 张卡里翻找。动画只用主题变量，深浅两套自动跟随。 */
+.spk-card.spk-flash { animation: rail-flash 1.5s ease-out 2; }
+@keyframes rail-flash {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0); }
+  35% { box-shadow: 0 0 0 3px var(--wash-accent-line); background: var(--wash-accent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spk-card.spk-flash { animation: none; box-shadow: 0 0 0 3px var(--wash-accent-line); }
+}
+/* 「未认名」徽标：「还没认给任何人」是这批句子的唯一身份，用暖色（warn）与代表卡的
+   绿/紫徽标区分开，并带上句数徽标 —— 一眼看出该点哪张卡。 */
+.tag.unnamed { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.12); }
 .spk-card.spk-unnamed .who { font-weight: 600; }
+/* 栏顶「还有没认名的句子」定位条：用户找不到那张卡时，这至少是「它存在」的显式证据。 */
+.rail-todo {
+  border: 1px dashed rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08);
+  border-radius: var(--radius); padding: 9px 11px; margin-bottom: 10px; color: var(--warn-fg);
+}
+.rail-todo-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.rail-todo .btn { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.45); }
 .spk-card .head { display: flex; align-items: center; gap: 8px; }
 .spk-card .who { font-weight: 650; }
 .spk-card .head .spacer { flex: 1; }
