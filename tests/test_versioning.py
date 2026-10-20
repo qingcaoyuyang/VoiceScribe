@@ -123,3 +123,18 @@ def test_agents_md_keeps_release_discipline() -> None:
     body = agents.read_text(encoding="utf-8")
     for needle in ("./release.sh", "src/__init__.py", "右上角"):
         assert needle in body, f"AGENTS.md 少了关键约定：{needle}"
+
+
+def test_stale_page_banner_is_wired() -> None:
+    """T-240：后端重启后，仍开着的标签页要能自己发现「我跑的是旧版」。
+
+    用户反复遇到「打开还是原来的网页 / 是不是要重启服务」——根因是他的标签页没重新加载。
+    这里钉住兜底：首探记住服务端版本，之后版本变了就在页面上弹一条可点击刷新的横幅。
+    """
+
+    api_js = (REPO_ROOT / "web" / "js" / "api.js").read_text(encoding="utf-8")
+    assert "stale-bar" in api_js, "顶栏没有「服务已更新」横幅的兜底逻辑"
+    assert "bootVer" in api_js and "flashStale" in api_js, "版本变化检测被删了？"
+    assert "location.reload()" in api_js, "横幅上要有「立即刷新」"
+    css = (REPO_ROOT / "web" / "css" / "style.css").read_text(encoding="utf-8")
+    assert ".stale-bar" in css, "横幅没有样式（未走主题变量会破坏浅色版）"

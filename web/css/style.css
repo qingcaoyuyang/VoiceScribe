@@ -914,3 +914,16 @@ textarea.prompt-editor {
   .settings-nav-btn { align-items: center; flex: 0 0 auto; white-space: nowrap; }
   .settings-nav-btn .nav-hint { display: none; }
 }
+
+/* T-240：「服务已更新，当前页面还是旧版」横幅。
+   后端没有热重载，重启后用户已经开着的标签仍在跑旧 JS —— 这条横幅只在「探测到的
+   服务端版本 ≠ 本页加载时的版本」时出现，点一下就是硬刷新。配色全走主题变量。 */
+.stale-bar {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+  z-index: 999; display: flex; align-items: center; gap: 12px;
+  max-width: calc(100vw - 32px); padding: 10px 14px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--warn); border-radius: var(--radius); box-shadow: var(--shadow);
+  font-size: 13px;
+}
+.stale-bar .btn { flex: 0 0 auto; white-space: nowrap; }

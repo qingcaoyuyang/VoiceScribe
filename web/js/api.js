@@ -545,6 +545,22 @@ export async function initChrome(opts = {}) {
     pill.className = "health-pill " + (state === "ok" ? "ok" : state === "bad" ? "bad" : "");
     txt.textContent = label;
   };
+  // T-240：页面「卡在旧版本」的兜底提示。
+  // 后端没有热重载，改完后端必须 ./preview.sh 重启；但用户浏览器里已经开着的那个标签
+  // 仍然跑着重启前的 JS，于是他会看到「怎么还是原来的网页」。这里在首次探测时记住
+  // 服务端版本，之后每次探测发现版本变了就顶上一条横幅，点一下硬刷新即可。
+  let bootVer = "";
+  let staleShown = false;
+  const flashStale = (nowVer) => {
+    if (staleShown) return;  // 只弹一次，别每分钟加一条
+    staleShown = true;
+    const bar = el("div", { class: "stale-bar", id: "stale-bar" });
+    bar.append(
+      el("span", { text: `服务已更新到 v${nowVer}，当前页面还是旧版（v${bootVer}）—— 刷新后才会生效。` }),
+      el("button", { class: "btn primary", text: "立即刷新", onclick: () => location.reload() }),
+    );
+    document.body.append(bar);
+  };
   const probe = async () => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -555,6 +571,8 @@ export async function initChrome(opts = {}) {
       if (h && h.status === "ok") {
         // 版本号 + 提交短 sha：让页面上显示的这一版能和 GitHub 上的那一版对得上。
         paint("ok", `运行中 v${h.version}${h.git_rev ? " · " + h.git_rev : ""}`);
+        if (!bootVer) bootVer = h.version || "";
+        else if (h.version && h.version !== bootVer) flashStale(h.version);
         return h;
       }
       paint("bad", h ? "降级" : "服务异常");
