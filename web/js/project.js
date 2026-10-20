@@ -810,8 +810,13 @@ function renderSpeakerPanel() {
  *  用户看不到这张卡时，至少能看到这条 —— 它是「说话人 2 存在」最显式的证据。 */
 function railTodoBar(todo) {
   const rows = todo.map((c) => {
+    // 同一个编号可能两张卡一起上浮（代表卡 + 「说话人 N」卡），按钮文案必须能区分开，
+    // 否则栏顶会出现两个一模一样的「张丽锋」——用户点了也不知道去了哪一张。
+    const label = isUnnamedCard(c)
+      ? "说话人 " + c.speaker_raw + " · " + c.utterance_count + " 句未认名"
+      : (c.name || "说话人 " + c.speaker_raw) + " · 组内 " + c.unnamed_count + " 句";
     const btn = el("button", { class: "btn xs ghost", type: "button",
-      text: isUnnamedCard(c) ? "说话人 " + c.speaker_raw : (c.name || "说话人 " + c.speaker_raw),
+      text: label,
       title: "跳到这张卡：" + (isUnnamedCard(c) ? c.utterance_count + " 句还没认给任何人"
         : "组内 " + c.unnamed_count + " 句未认名") });
     btn.addEventListener("click", () => revealSpeakerCard((loose) =>
@@ -820,7 +825,7 @@ function railTodoBar(todo) {
     return btn;
   });
   return el("div", { class: "rail-todo" }, [
-    el("div", { class: "small", text: "⚠ " + todo.length + " 组还有没认名的句子（含你撤销过认名的）" }),
+    el("div", { class: "small", text: "⚠ 有没认名句子的说话人（含你撤销过认名的），点一下跳到那张卡：" }),
     el("div", { class: "rail-todo-row" }, rows),
   ]);
 }
