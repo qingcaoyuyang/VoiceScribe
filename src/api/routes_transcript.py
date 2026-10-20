@@ -713,12 +713,16 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
     库里能认上的组就直接认上（用户原话：「仅仅是匹配一下声纹情况，
     将库里有的声纹加载上去，也就是重载」）。
 
-    与阶段⑦（首次认名）的三条区别，都是「不覆盖既有成果」：
-      * 只重认**还没人认领**的组（组内所有句子 speaker_id 为空）。
-        已经认上人的组 —— 无论机器 auto 还是用户手动 —— 一律跳过。
-        否则一次重载可能把 finalized 的工程打回「待确认」，那是倒退；
-      * 跳过 corrected=1 的句子（双保险：只改过文字的校准句也不被机器改状态）；
+    与阶段⑦（首次认名）的区别，都是「不覆盖既有成果」：
+      * 只重认**还没人认领**的句子（speaker_id IS NULL 且不是 no_need）。已经认给某人的
+        句子 —— 无论机器 auto 还是用户手动 —— 一律不动，否则一次重载可能把 finalized 的
+        工程打回「待确认」，那是倒退。注意这是**句子级**判据，不是整组级：
+        「A、B 被切成同一组、用户把 B 那批撤销认名」的混组，A 的句子不动，B 的重认；
       * 不自动入库样本、不动中心 —— 重新认名只改「机器判定」，不往库里塞东西。
+
+    ⚠️ 不能改回 skip_corrected=True：用户「撤销认名」写出的正是 corrected=1 的句子
+       （match_state=new）—— 那批句子本来就等着被重认，跳过它们等于撤销白做。
+       no_need 句虽然也是 speaker_id IS NULL，但由 match_state<>'no_need' 谓词挡住。
     """
 
     st = vs(request)
@@ -737,11 +741,19 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
     if not speakers:
         raise InvalidRequest("声纹库还是空的，没有可比对的人；先在标注里建个档吧")
 
-    # 只挑「还没人认领」的组：组内任意一句已经指向某个人，就说明这组有主了
-    open_raws = [
-        raw for raw in sorted(by_raw)
-        if all(r.speaker_id is None for r in by_raw[raw])
-    ]
+    # 挑「还有句子等着认名」的组。判据从「整组一句都没认名」（all）放宽到「组内有未认名句」（any）：
+    #   * 组内已认名的句子（无论机器判或人工定）一律不动 —— 见 bulk_update_match(only_unnamed)；
+    #   * 组内还挂着 NULL 的句子（A、B 被切成同一编号、用户已把 B 那批「撤销认名」）则重认。
+    # 旧判据是 all()：混组里只要还有一句认给了某人，整组就被跳过 —— 用户撤销掉的那批句子
+    # 于是既不进重认、又在卡片上顶着别人的名字，界面上「说话人2」彻底隐身（用户原话）。
+    # no_need 的句子不算「未认名」（那是终局判定，机器不许再碰）。
+    def _pending(r: repo_utterances.UttRow) -> bool:
+        """与 repo_utterances.PENDING_UNNAMED_SQL 同一口径（一处 SQL、一处 Python，必须同步）。"""
+        if r.speaker_id is not None or r.match_state == MatchState.NO_NEED.value:
+            return False
+        return bool(r.enrollable) or r.match_state != MatchState.SHORT_FOLLOW.value
+
+    open_raws = [raw for raw in sorted(by_raw) if any(_pending(r) for r in by_raw[raw])]
     skipped = len(by_raw) - len(open_raws)
     if not open_raws:
         counts = repo_utterances.match_state_counts(pid)
@@ -752,26 +764,32 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
             "candidate_groups": 0, "states": counts,
         })
 
-    open_rows = [r for raw in open_raws for r in by_raw[raw]]
+    # ⚠️ 只把「未认名」的句子喂给比对：match_project 内部按 speaker_raw 分组、用组内
+    #    enrollable 片段算加权中心。若把已经认给 A 的几百句一起传进去，B 那批句子的中心
+    #    会被 A 的声纹污染（query 中心偏向 A）→ B 又被认成 A，撤销白做。
+    open_rows = [r for raw in open_raws for r in by_raw[raw] if _pending(r)]
     results = matcher.match_project(open_rows, centers, speakers, st.settings)
 
     named = 0
     pending = 0
     for raw in open_raws:
         res = results[raw]
-        group = by_raw[raw]
-        # 与 stage_match 同口径：组内一条长片段都没有时不覆盖短片段状态
+        group = [r for r in by_raw[raw] if _pending(r)]
+        # 与 stage_match 同口径：这批待认名句里一条长片段都没有时，不覆盖短片段状态
         has_long = any(bool(r.enrollable) and r.embedding for r in group)
         cand = [c.to_json() for c in res.candidates]
+        # only_unnamed：只写「NULL 且非 no_need」的句子。
+        # 刻意**不用** skip_corrected：用户「撤销认名」写出的正是 corrected=1 的句子，
+        # 那批句子正好需要被重认一遍；已认名的句子由 speaker_id IS NULL 谓词挡在外面。
         repo_utterances.bulk_update_match(
             pid, raw, speaker_id=res.speaker_id, match_state=res.state,
-            confidence=res.confidence, candidates=cand, skip_corrected=True,
+            confidence=res.confidence, candidates=cand, only_unnamed=True,
         )
         if has_long:
             repo_utterances.bulk_update_match(
                 pid, raw, speaker_id=res.speaker_id,
                 match_state=MatchState.SHORT_FOLLOW, confidence=res.confidence,
-                candidates=cand, only_short=True, skip_corrected=True,
+                candidates=cand, only_short=True, only_unnamed=True,
             )
         if res.state == MatchState.AUTO and res.speaker_id:
             named += 1

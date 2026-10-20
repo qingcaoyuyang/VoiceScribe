@@ -21,14 +21,12 @@
 
 import { STATE_LABEL, VS, dialog, el, fmtDur, toast, toastError } from "./api.js";
 import { playCompare } from "./player.js";
-import { firstSampleUrl, pctWidget } from "./annotate.js";
+import { firstSampleUrl, paletteColorAt, pctWidget } from "./annotate.js";
 
-// 与 project.js 的 PALETTE 同序。各写一份是刻意的：前端模块之间不互相 import，
-// 否则 project.js ←→ match_ui.js 会形成循环依赖（N5：无构建链，循环依赖会炸）。
-const PALETTE = ["#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
-  "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1"];
-
-function rawColor(raw) { return PALETTE[((Number(raw) || 1) - 1) % PALETTE.length]; }
+// raw 编号的稳定配色 = 后端 palette_color 的逐值同一实现（annotate.js 的黄金角算法）。
+// 这里复用它而不是各写一份「10 色循环」：那是历史遗留的两份拷贝（注释谎称「与后端同序」），
+// 会让排行/分组色与右侧卡片、逐字稿行色对不上。annotate.js 不反向 import 本模块，无环。
+function rawColor(raw) { return paletteColorAt((Number(raw) || 1) - 1); }
 
 /** 卡片/分组的显示名：认过名用名字，否则「说话人 N」（与右侧卡片同口径）。 */
 function who(card) { return card.name || ("说话人 " + card.speaker_raw); }
@@ -280,6 +278,11 @@ export async function openMatchAnalysisDialog(o) {
       el("span", { class: "tag " + g.match_state, text: STATE_LABEL[g.match_state] || g.match_state }),
       el("span", { class: "small muted", text: g.utterance_count + " 段 · " + fmtDur(g.duration_ms)
         + " · 已认名 " + g.named_count + " 句" }),
+      // 混组提示（S9/bug2）：A、B 被切成同一编号、用户把 B 那批撤销认名之后，这一组
+      // 的 named_count 看着没问题，于是「说话人2」在整工程分析里也隐身了。这里点名。
+      (Number(g.unnamed_count) > 0 ? el("span", { class: "tag",
+        style: { color: "var(--warn)" }, title: "组内这些句子还挂着「说话人 N」，没有认给任何人",
+        text: "⚠ " + g.unnamed_count + " 句未认名" }) : null),
     ]));
 
     const sug = suggestionBox(g, { card: card, onApply: o.onApply, close: close });

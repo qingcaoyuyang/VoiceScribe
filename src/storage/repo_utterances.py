@@ -97,6 +97,20 @@ _UPDATABLE: frozenset[str] = frozenset(
 # 语义别名：调用方写 embedding=/words= 更自然，这里落到真实列名
 _FIELD_ALIASES: dict[str, str] = {"embedding": "embedding_blob", "words": "words_json"}
 
+# 未归属句的**宽口径**：还没认给任何人、且不是用户做过的终局判定（no_need）。
+# 「让一组的短句跟随本组新结论」用它 —— short_follow 句 speaker_id 也是 NULL，正属于这里。
+UNNAMED_ROW_SQL = "speaker_id IS NULL AND match_state<>'no_need'"
+
+# 「还等着认名」的**窄口径**（= 宽口径再排除「有意留空」的 short_follow 句）：
+#   * speaker_id IS NULL —— 已认给某人的句子（机器或人工）不该被重新认名翻掉；
+#   * match_state<>'no_need' —— no_need 句 speaker_id 也是 NULL，那是用户已做完的终局判定；
+#   * enrollable=1 OR match_state<>'short_follow' —— 组内**有**可建库片段时，短句 short_follow
+#     是「有意留空、跟随同组」，不属于待认名（stage⑦ 从不认领它们）；整组一句可建库片段
+#     都没有时，短句才真的等着认名（与 stage⑦ 的 has_long 门一致）。
+# 判定「这一组还有活要干吗」以及「重认该写哪些长句」用它，免得把 short_follow 翻成 new
+# （那会在工程里凭空造出一批「待确认」，用户看到的却是原本已认好的组）。
+PENDING_UNNAMED_SQL = UNNAMED_ROW_SQL + " AND (enrollable=1 OR match_state<>'short_follow')"
+
 
 def _to_tuple(u: UttRow) -> tuple[Any, ...]:
     return (
@@ -371,11 +385,24 @@ def bulk_update_match(
     candidates: list[dict[str, Any]] | None = None,
     only_short: bool = False,
     skip_corrected: bool = False,
+    only_unnamed: bool = False,
+    skip_revoked: bool = False,
 ) -> int:
     """整组写回认名结论（⑦ 阶段与批量改派共用，避免逐句 UPDATE）。
 
     skip_corrected=True 时跳过用户手动改派过的句子（corrected=1）——
     「重新认名」用它保护用户的校准结果，只重认机器判定的部分。
+
+     only_unnamed=True 时只写**还没人认领**的句子（speaker_id IS NULL）——
+     这是「重新认名」在**混组成员**（一部分已认名、一部分留着 NULL）上的正确口径：
+     组内已认名的句子无论机器判的还是人工定的，都不该被这次重认翻掉。
+     没有它，一个「A、B 被切成同一组、用户已把 B 那批撤销认名」的组会连带把 A 的
+     几百句一起重写 —— 用户手工撤销的成果就白做了。
+
+     skip_revoked=True 时跳过「用户亲手撤销出来的句子」（corrected=1 且 speaker_id IS NULL）——
+     「整组确认认名」用它：A、B 被切成同一编号、用户把 B 那批「撤销认名」之后，
+     整组确认若把它们一并写回 A，撤销就白做了。与 only_unnamed 不可互换 ——
+     only_unnamed 是「NULL 且非 no_need」，而要挡住的恰是 NULL 的句子。
     """
 
     from src.storage import db
@@ -388,6 +415,12 @@ def bulk_update_match(
         sql += " AND enrollable=0"
     if skip_corrected:
         sql += " AND corrected=0"
+    if only_unnamed:
+        sql += " AND " + PENDING_UNNAMED_SQL
+    if skip_revoked:
+        # 「用户亲手撤销出来的句子」= corrected=1 且没人认（speaker_id IS NULL）。
+        # ⚠️ 不能写成 corrected=0：那样连「整组撤销后要整组认回」这种正常回退也一并挡住。
+        sql += " AND NOT (corrected=1 AND speaker_id IS NULL)"
     with db.transaction() as c:
         cur = c.execute(
             sql, (speaker_id, state, confidence, cand_json, project_id, int(speaker_raw))
@@ -446,6 +479,23 @@ def rows_by_speaker_raw(project_id: str, speaker_raw: int) -> list[UttRow]:
     from src.storage import db
 
     sql = f"SELECT {_COLS} FROM utterances WHERE project_id=? AND speaker_raw=? ORDER BY seq ASC"
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw)))]
+
+
+def pending_unnamed_rows(project_id: str, speaker_raw: int) -> list[UttRow]:
+    """组内「还等着认名」的句子（口径 = PENDING_UNNAMED_SQL，与 rematch 完全一致）。
+
+    用途：「把未认名的句子独立成新说话人」—— 组被拆错/AB 混在一起时，用户把还没归属的
+    那批拎出来另起一个编号，自己接着认。口径必须和 rematch 一致，否则会出现
+    「拎出来的不是 rematch 会重认的那批」这种自相矛盾。
+    """
+
+    from src.storage import db
+
+    sql = (
+        f"SELECT {_COLS} FROM utterances "
+        f"WHERE project_id=? AND speaker_raw=? AND {PENDING_UNNAMED_SQL} ORDER BY seq ASC"
+    )
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw)))]
 
 
@@ -529,8 +579,16 @@ def max_speaker_raw(project_id: str) -> int:
     ))
 
 
-def move_group(project_id: str, from_raw: int, to_raw: int, uids: list[str]) -> int:
-    """把一组里的**指定句子**并到另一个 speaker_raw（T-112 拆分 = 另起一个新编号）。"""
+def move_group(
+    project_id: str, from_raw: int, to_raw: int, uids: list[str], *,
+    mark_corrected: bool = True,
+) -> int:
+    """把一组里的**指定句子**并到另一个 speaker_raw（T-112 拆分 = 另起一个新编号）。
+
+    mark_corrected=False 用于「把未认名的句子独立成新说话人」：那是用户想**接着认名**
+    的一批句子，标成 corrected=1 会让「重新认名」再也不敢碰它们（skip_corrected），
+    等于刚独立出来就锁死了。拆分（T-112）仍用默认 True。
+    """
 
     from src.storage import db
 
@@ -539,7 +597,7 @@ def move_group(project_id: str, from_raw: int, to_raw: int, uids: list[str]) -> 
     marks = ",".join("?" * len(uids))
     sql = (
         "UPDATE utterances SET speaker_raw=?, speaker_id=NULL, match_state=?,"
-        " corrected=1, candidates_json='[]'"
+        f" corrected={1 if mark_corrected else 0}, candidates_json='[]'"
         f" WHERE project_id=? AND speaker_raw=? AND id IN ({marks})"
     )
     with db.transaction() as c:

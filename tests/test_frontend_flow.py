@@ -528,3 +528,61 @@ def test_project_header_is_exactly_two_lines() -> None:
     # ⑦ 按钮中文一律不许折行（历史高频 bug：中文被压成竖排单字）
     assert "white-space: nowrap" in css.split(".ph-actions .btn {", 1)[1].split("}", 1)[0]
     assert 'white-space: nowrap;' in css.split(".page-head .back-btn {", 1)[1].split("}", 1)[0]
+
+
+def test_raw_group_color_is_single_source_of_truth() -> None:
+    """bug1：逐字稿行色与右侧说话人卡片色必须同源，不许再各写一份「10 色循环」。
+
+    回归场景（用户原话）：「实时录制后形成的工程文件，逐字稿里面的说话人和侧边栏里的
+    说话人颜色并不对应」。根因是两套口径：卡片色走后端 palette_color（黄金角），
+    而逐字稿行色/匹配排行色走前端一份 10 色循环 —— 第 2 个人起两个数就对不上。
+    录制与上传走**同一段渲染代码**，所以两种来源都同病，修一处分叉即可。
+
+    这里钉死：两个模块都必须复用 annotate.js 的 paletteColorAt（与 Python 逐值一致，
+    有 test_palette_js_matches_backend 兜底），且不许再出现 10 色数组字面量。
+    """
+
+    proj = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    match = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+    dead = '"#3B82F6", "#10B981"'      # 旧 10 色循环的第一个特征行
+
+    for name, text in (("project.js", proj), ("match_ui.js", match)):
+        assert "paletteColorAt" in text, f"{name} 要走统一配色引擎"
+        assert dead not in text, f"{name} 里还留着旧的 10 色循环数组（两份口径会分叉）"
+        assert "PALETTE[" not in text, f"{name} 不该再按下标取旧色板"
+        assert "paletteColorAt((Number(raw) || 1) - 1)" in text, \
+            f"{name} 的 raw 兜底色必须与后端 palette_color(raw-1) 同参数"
+
+
+def test_mixed_group_has_a_way_out_in_ui() -> None:
+    """bug2：A、B 被认成同一人并撤销认名后，界面必须指出「这一组是混组」并给出出口。
+
+    用户原话：「撤销后，系统恢复这部分为『说话人2』，而之后，用户却无法在右侧的发言人里
+    找到『说话人2』，也无法在工程的『重新认名』里找到这个『说话人2』」。修复分三处界面：
+      * 右侧卡片：点破混组 + 「⧉ 独立成新说话人」按钮（把未认名的那批挪成新编号）；
+      * 匹配分析：分组头打上「N 句未认名」；
+      * 说话人弹窗：说明「确认只作用于没被撤销的句子」，并指出撤销后不会自动多出卡片。
+    """
+
+    proj = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    match = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+    ann = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+
+    # ① 接口封装与后端路由名对齐（写错一处功能就静默断链）
+    assert "detachUnnamed" in api and "detach-unnamed" in api, "api.js 要有独立成新说话人的封装"
+    assert "/api/speakers/groups/" in api, "走 groups 路由，与后端挂载点一致"
+
+    # ② 卡片按钮：只在「混组」时出现，且动作可撤销（用户改错了能 Cmd+Z 回来）
+    assert "⧉ 独立成新说话人" in proj, "混组要给出「独立成新说话人」这个出口"
+    assert "VS.detachUnnamed(PID, c.speaker_raw)" in proj, "按钮要真的调后端"
+    assert 'S.undo.capture("独立未认名句子"' in proj, "独立动作要进撤销栈"
+    assert 'c.speaker_id && unnamedCount < c.utterance_count' in proj, \
+        "整组还没认名时不该出现这个按钮（那不是混组）"
+
+    # ③ 匹配分析分组头要带未认名句数（用户找「说话人2」的第二个入口）
+    assert "句未认名" in match and "g.unnamed_count" in match, "匹配分析要显示未认名句数"
+
+    # ④ 说话人弹窗要点破混组，并说清「撤销后不会自动多出卡片」
+    assert "unnamed_count" in ann and "独立成新说话人" in ann, \
+        "弹窗里要给出混组警示与正确路径"

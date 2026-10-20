@@ -19,7 +19,7 @@ import {
 import { createPlayer } from "./player.js";
 import { createProgressPanel } from "./progress.js";
 import { createTranscript } from "./transcript.js";
-import { openSpeakerDialog, openTextDialog, openUttDialog } from "./annotate.js";
+import { openSpeakerDialog, openTextDialog, openUttDialog, paletteColorAt } from "./annotate.js";
 import { openMatchAnalysisDialog, openMatchesDialog } from "./match_ui.js";
 import { createUndo } from "./undo.js";
 import { openGlossaryDialog } from "./glossary.js";
@@ -108,10 +108,10 @@ function decorate(u, speakerIndex) {
   };
 }
 
-// raw 编号的稳定配色（与后端 SPEAKER_PALETTE 同序，未认名时用）
-const PALETTE = ["#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
-  "#06B6D4", "#EC4899", "#84CC16", "#F97316", "#6366F1"];
-function rawColor(raw) { return PALETTE[((Number(raw) || 1) - 1) % PALETTE.length]; }
+// raw 编号的稳定配色 = **后端 palette_color 的逐值同一实现**（annotate.js 的黄金角算法）。
+// 这里直接复用，而不是各写一份「10 色循环」：那样逐字稿行色会和右侧卡片色对不上
+// （卡片色走后端 palette_color，这里走旧的 10 色循环，第 2 个人起就分叉）。
+function rawColor(raw) { return paletteColorAt((Number(raw) || 1) - 1); }
 
 // ---------------- 数据加载 ----------------
 
@@ -699,14 +699,37 @@ function speakerCard(c) {
   // 名字，逐字稿里却有一堆「说话人 N」，用户在右边找不到入口。这里显式点出来并给去处。
   const unnamedCount = Number(c.unnamed_count || 0);
   if (unnamedCount > 0) {
-    node.appendChild(el("div", { class: "row", style: { gap: "6px", marginTop: "6px", alignItems: "center" } }, [
+    const unnamedRow = el("div", { class: "row", style: { gap: "6px", marginTop: "6px", alignItems: "center" } }, [
       el("span", { class: "tag", style: { color: "var(--warn)" },
         title: "这些句子归在这一组，但没有认给任何人（多是短句，认错风险高，所以有意留空）",
         text: "⚠ 组内 " + unnamedCount + " 句未认名" }),
       el("button", { class: "btn xs ghost", type: "button", text: "逐句处理",
         title: "只看这一组里没认名的句子：双击行内改文字，点 ✎ 改判或就地建档",
         onclick: () => setFilter({ kind: "unlabeled", value: c.speaker_raw }) }),
-    ]));
+    ]);
+    // 混组出口：这一组「一部分认给了某人、一部分还挂着 NULL」时，把没认名的那批整体
+    // 独立成一个新编号 —— 用户在收尾「AB 被认成同一个人」时正是缺这一步：撤销认名后
+    // 「说话人2」看不见、也进不了重新认名。独立之后右侧立刻多出它的卡片。
+    // 整组都还没认名时不显示（那不是混组，直接改标注/重新认名即可）。
+    if (c.speaker_id && unnamedCount < c.utterance_count) {
+      const btnDetach = el("button", { class: "btn xs ghost", type: "button",
+        text: "⧉ 独立成新说话人",
+        title: "把组内这 " + unnamedCount + " 句还没认名的句子挪到一个新编号（已认名的句子不动）；"
+          + "之后即可单独给它认名或建档。可 Cmd+Z 撤销" });
+      btnDetach.addEventListener("click", async () => {
+        try {
+          const r = await S.undo.capture("独立未认名句子", groupUids(c.speaker_raw),
+            ["speaker_raw", ...MATCH_FIELDS],
+            () => VS.detachUnnamed(PID, c.speaker_raw));
+          const nm = ((S.spkCards && S.spkCards.cards) || [])
+            .find((x) => x.speaker_raw === r.new_raw);
+          toast("已把 " + (r.moved || 0) + " 句独立为「" + ((nm && nm.name) || ("说话人 " + r.new_raw))
+            + "」，可在右侧给它认名", "ok", 6000);
+        } catch (err) { toastError(err); }
+      });
+      unnamedRow.appendChild(btnDetach);
+    }
+    node.appendChild(unnamedRow);
   }
 
   // 候选（待确认时最有用的信息）

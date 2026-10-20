@@ -369,6 +369,12 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
             "utterance_count": len(g),
             "duration_ms": sum(int(r.seg_dur_ms or (r.end_ms - r.start_ms)) for r in g),
             "named_count": sum(1 for r in g if r.speaker_id),
+            # 混组提示：组内还有多少句挂着「说话人N」（没认给任何人）。A、B 被切成同一个
+            # 编号、用户已把 B 那批撤销认名时，这一组就长这样 —— 只看 named_count 会
+            # 以为它处理完了，界面上就会「找不到说话人2」（用户原话）。no_need 不算。
+            "unnamed_count": sum(
+                1 for r in g if r.speaker_id is None and r.match_state != MatchState.NO_NEED
+            ),
         })
     log.info("匹配分析 project=%s 组=%d 库内=%d 有建议=%d", pid, len(groups), len(speakers), suggested)
     return ok({
@@ -449,9 +455,16 @@ def _do_confirm(
             u.id, speaker_id=sp.id, match_state=MatchState.MANUAL.value, corrected=True
         )
     else:
+        # ⚠️ skip_revoked：整组确认**不吞掉用户亲手撤销出来的句子**（corrected=1 且 NULL）。
+        #   典型场景：A、B 被切成同一编号，用户把 B 的那批「撤销认名」（corrected=1、
+        #   speaker_id=NULL，match_state=new）。整组确认若把它们一并写回 A，撤销就白做了
+        #   —— 界面上表现为「撤销了又自己变回某人」。
+        #   这不是「跳过一切 corrected=1」：整组撤销后可整组认回（那时整组都是 NULL+new，
+        #   PENDING_UNNAMED_SQL 的语义词不同，故用 NOT(corrected=1 AND speaker_id IS NULL)
+        #   这个精确形状，而不是 corrected=0）。
         n = repo_utterances.bulk_update_match(
             pid, raw, speaker_id=sp.id, match_state=MatchState.AUTO.value,
-            confidence=None, candidates=None,
+            confidence=None, candidates=None, skip_revoked=True,
         )
         log.info("批量确认 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, n)
 
@@ -921,6 +934,68 @@ async def split_group(
         "moved": moved,
         "suggest": (sug.to_json() if sug else None),
         "relabeled": relabeled,
+    })
+
+
+@router.post("/api/speakers/groups/{pid}/{raw}/detach-unnamed")
+async def detach_unnamed(request: Request, pid: str, raw: int) -> dict[str, Any]:
+    """把一组里**还没认名**的句子独立成一个新编号（用户手动收拾混组用）。
+
+    用户场景（原话）：「系统把 AB 两个人认成了同一个人……用户听到 B 的声音时，发现指派
+    错误……只好把关于 B 的发言部分批量改派为『撤销认名』，撤销后系统恢复这部分为
+    『说话人2』，之后却无法在右侧发言人里找到『说话人2』」。
+
+    为什么会「找不到」：撤销只把**选中句**的 speaker_id 置空，同组其余句（属于 A）仍是
+    某人 —— 这一组于是成了「混组」，卡片顶着 A 的名字，rematch 又（改前）整组跳过它。
+    这里给出一步到位的出口：把组内所有还没归属的句子**整体挪到一个新编号**，于是
+
+      * 右侧立刻多出一张「说话人 N」卡片（就是用户找不到的那个「说话人2」）；
+      * 原组只剩已认名的句子，卡片名与逐字稿不再打架；
+      * 新组的句子 corrected=0（move_group mark_corrected=False），「重新认名」/「声纹匹配」
+        都还能接着把它们认出去 —— 刚独立出来就被锁死是最坏的体验。
+
+    刻意**不**对新组跑 _relabel_groups：那会拿当前声纹库立刻再认一遍，很可能又被认回 A
+    （B 本就与 A 相似），用户眼睁睁看着自己刚分出来的组被机器合回去。用户点名要做的事，
+    交给用户用手上的「声纹匹配 / 建档命名」来收尾。
+    """
+
+    _require_project(pid)
+    group = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if not group:
+        raise InvalidRequest(f"组 {raw} 不存在或没有句子")
+
+    pending = repo_utterances.pending_unnamed_rows(pid, raw)
+    if not pending:
+        raise InvalidRequest(
+            f"说话人 {raw} 没有「还没认名」的句子可独立 —— 这一组要么已全部认名，"
+            "要么剩下的都是你标过的『无需识别』"
+        )
+    # ⚠️ 判据是「组内有没有已认名的句子」，不是「pending 是否等于整组」：后者是个弱代理
+    #   —— pristine 形态的整组未认名组里，短句（short_follow）本来就不在 pending 口径内，
+    #   于是 len(pending) = 26 < len(group) = 46，弱判据会放行一次没有意义的「独立」。
+    #   本功能的语义只有一种：**把「不属于本组已认名那个人」的句子分出去**；
+    #   组里一个人都没认过时无从谈起（直接改标注 / 重新认名即可）。
+    if not any(r.speaker_id for r in group):
+        raise InvalidRequest(
+            f"说话人 {raw} 整组都还没认名，没有可分离的部分（直接改标注或重新认名即可）"
+        )
+
+    new_raw = repo_utterances.max_speaker_raw(pid) + 1
+    moved = repo_utterances.move_group(
+        pid, from_raw=raw, to_raw=new_raw, uids=[r.id for r in pending], mark_corrected=False,
+    )
+    _refresh_status(pid)
+    repo_audit.record(
+        "speaker_detach_unnamed", target=f"{raw}→{new_raw}", project_id=pid,
+        detail=f"把 {moved} 句未认名的句子独立成说话人 {new_raw}",
+    )
+    log.info("独立未认名 project=%s %d->%d 句数=%d", pid, raw, new_raw, moved)
+    return ok({
+        "raw": raw,
+        "new_raw": new_raw,
+        "moved": moved,
+        # 旧组留下来的是已认名的句子数（用户据此确认「A 没被顺走」）
+        "remain": len(group) - moved,
     })
 
 

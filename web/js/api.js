@@ -168,6 +168,10 @@ export const VS = {
   /** 拆组：uids 为空则后端现算 2-means 建议；uids 是被拆出去那一侧。 */
   groupSplit: (pid, raw, uids) =>
     api.post(`/api/speakers/groups/${pid}/${raw}/split`, uids ? { uids } : {}),
+  /** 把一组里「还没认名」的句子整体独立成新编号（收尾 AB 混组：撤销认名后找不到「说话人2」）。
+   *  只搬未认名的句子，已认名的一律不动；新组 corrected=0，后续仍可重认/建档。 */
+  detachUnnamed: (pid, raw) =>
+    api.post(`/api/speakers/groups/${pid}/${raw}/detach-unnamed`, {}),
   /** 逐句复核（T-111）：kind=recheck，纯本地计算，永远 ¥0。 */
   recheck: (pid) => api.post(`/api/projects/${pid}/recheck`, {}),
 

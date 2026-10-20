@@ -469,6 +469,19 @@ export async function openSpeakerDialog(o) {
     el("span", { class: "small muted mono", text: fmtClock(card.first_ms) + " ~ " + fmtClock(card.last_ms) }),
   ]));
 
+  // 混组提示（bug2）：这一组里既有「已认给某人」的句子，又有还挂着「说话人 N」的句子。
+  // 典型成因是 AB 被认成同一人、用户把 B 那批撤销了认名。不点破的话，用户会以为整组
+  // 都是某个人，也就找不到「说话人2」了。这里说明「本组确认只会写没被撤销的句子」，
+  // 并给出去处（逐句处理 / 独立成新说话人，均在右侧卡片上）。
+  const unnamedN = Number(card.unnamed_count || 0);
+  if (card.speaker_id && unnamedN > 0) {
+    body.appendChild(el("div", { class: "small",
+      style: { color: "var(--warn)", marginBottom: "10px" },
+      text: "⚠ 这一组里还有 " + unnamedN + " 句没有认给任何人（含你撤销过认名的）。"
+        + "下面的「确认」只作用于没被撤销的句子；要把这批句子单独处理，请用卡片上的"
+        + "「逐句处理」或「⧉ 独立成新说话人」。—— 这也是「说话人 N」没出现在右侧清单的原因。" }));
+  }
+
   // ---- 代表片段试听（共用一个 seg player，同时只播一段）----
   body.appendChild(el("div", { class: "small muted", text: "代表性片段（时长最长的 3 段）", style: { marginBottom: "6px" } }));
   const repHost = el("div");
@@ -650,7 +663,16 @@ export async function openSpeakerDialog(o) {
   unRadio.addEventListener("change", () => { mode = "unassign"; });
   body.appendChild(el("label", { class: "listen-row" }, [
     unRadio,
-    el("span", { text: "撤销认名（改回「新说话人」，并剔除已污染的声纹样本）" }),
+    el("div", { class: "grow" }, [
+      el("div", { text: "撤销认名（改回「新说话人」，并剔除已污染的声纹样本）" }),
+      // bug2 指引：整组撤销后，这一组的句子会说「属于谁还没定」，但它们仍占着同一个
+      // 编号 —— 用户需要在右侧把「还没认名的那批」拎成一个新编号去单独认名，而不是
+      // 干等「说话人 N」自己冒出来。
+      el("div", { class: "small muted",
+        text: "提示：撤销后这些句子仍与同组其余句子共用一个编号，右侧卡片不会自动多出"
+          + "一张「说话人 N」。要用卡片上的「⧉ 独立成新说话人」把没认名的句子拎成新编号，"
+          + "再单独认名或建档。" }),
+    ]),
   ]));
 
   // ---- 无需识别（T-202）----
