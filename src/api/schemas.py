@@ -44,6 +44,11 @@ class ResolveBody(BaseModel):
     speaker_id: str | None = None
     utterance_id: str | None = None
     apply_all: bool = True
+    # 「说话人 N」卡（混组里那批还没归属的句子）专用作用域：只动这一组里**未认名**的句子，
+    # 已认名的句子一句不碰。没有它，在 unnamed 卡上建档/确认会把同组已认名的几百句一起
+    # 改写 —— 那正是「撤销认名」想避免的事（A、B 被切到同一个编号时会踩到）。
+    # 与 apply_all=False 的区别：那是「只改最长的那一句」，这是「只改这一批（可能几十句）」。
+    only_unnamed: bool = False
     name: str | None = None
     note: str = ""
     color: str | None = None

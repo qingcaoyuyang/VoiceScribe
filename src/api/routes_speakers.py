@@ -216,6 +216,52 @@ def _norm_color(value: str | None) -> str | None:
     return out
 # ---------------- 工程内说话人卡片 ----------------
 
+def _unnamed_card(pid: str, raw: int, rows: list[repo_utterances.UttRow]) -> dict[str, Any]:
+    """混组时补的一张「说话人 N」卡：只代表这一组里**还没归属**的句子。
+
+    为什么需要它：右侧卡片是按 speaker_raw 一张卡，卡片的代表状态取「组内第一条可建库
+    片段」，所以 A、B 被切成同一编号后，卡片顶着 A 的名字 —— 逐字稿里满屏的「说话人 2」
+    在右侧清单、顶部筛选、匹配分析三处**都点不到**（用户原话：「撤销认名之后，改成了
+    说话人2，但在右侧的说话人窗口之中没有找到说话 2」）。
+
+    这张卡与主卡同 speaker_raw（筛同一个编号时两张都亮），靠 kind 区分：
+    前端把它渲染成「说话人 N · 25 句未认名」，主按钮就是把这批句子独立成新编号，
+    或者直接给这批句子认名（scope=unnamed）。
+    """
+
+    pending = repo_utterances.unnamed_rows(pid, raw)
+    if not pending:
+        pending = [r for r in rows if not r.speaker_id]
+    enrollable = [r for r in pending if r.enrollable]
+    reps = sorted(
+        enrollable, key=lambda r: float(r.seg_dur_ms or (r.end_ms - r.start_ms)), reverse=True
+    )[:3]
+    return {
+        "kind": "unnamed",
+        "speaker_raw": raw,
+        "match_state": MatchState.NEW.value,
+        "utterance_count": len(pending),
+        "duration_ms": sum(int(r.seg_dur_ms or (r.end_ms - r.start_ms)) for r in pending),
+        "named_count": 0,
+        "unnamed_count": len(pending),
+        "first_ms": int(min(r.start_ms for r in pending)) if pending else 0,
+        "last_ms": int(max(r.end_ms for r in pending)) if pending else 0,
+        "enrollable_count": len(enrollable),
+        "speaker_id": None,
+        "name": None,
+        # 与主卡同色：用户一眼能看出这两张卡说的是同一个编号下的两拨句子
+        "color": palette_color(raw - 1),
+        "confidence": None,
+        "candidates": [],
+        "representatives": [
+            {"utterance_id": r.id, "start_ms": r.start_ms, "end_ms": r.end_ms,
+             "duration_ms": r.seg_dur_ms or (r.end_ms - r.start_ms),
+             "text": r.text[:40], "has_segment": True}
+            for r in reps
+        ],
+    }
+
+
 @router.get("/api/projects/{pid}/speakers")
 async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
     """本工程说话人卡片（T-042）：每个 speaker_raw 一张卡，含三态 + 候选 + pct + 代表片段。"""
@@ -237,6 +283,10 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
         sp = repo_speakers.get_speaker(sid) if sid else None
         reps = repo_utterances.longest_segments(pid, raw, n=3)
         cards.append({
+            # kind 区分两类卡：「group」= 这一组的代表卡（顶着已认名那个人的名字）；
+            # 「unnamed」= 混组时额外补的那张「说话人 N」（见下方 mixed 分支）。
+            # 有了它，别处用 speaker_raw 索引卡片时必须显式说明要哪一张。
+            "kind": "group",
             "speaker_raw": raw,
             "match_state": state,
             "utterance_count": int(g["n"]),
@@ -260,14 +310,28 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
                 for r in reps
             ],
         })
+        # 混组（bug2 收尾）：这一组里既有「已认给某人」的句子，又有还挂着 NULL 的句子。
+        # 成因就是 A、B 被切成同一编号、用户把 B 那批「撤销认名」。老形态下这张卡顶着
+        # A 的名字，于是「说话人 N」在右侧清单、顶部筛选、匹配分析三处**都隐身** ——
+        # 用户原话「撤销后改成了说话人2，但在右侧的说话人窗口里找不到说话人2」。
+        # 这里额外补一张「说话人 N」卡：与主卡同 raw（所以筛同一个编号能一起看到），
+        # 但 kind="unnamed" —— 前端据此单独渲染、单独筛选（只显示这批没归属的句子）。
+        named_n = int(g["named_n"] or 0)
+        unnamed_n = int(g["unnamed_n"] or 0)
+        if named_n > 0 and unnamed_n > 0:
+            cards.append(_unnamed_card(pid, raw, rows))
     pending = counts.get("candidate", 0) + counts.get("new", 0)
     return ok({
         "project_id": pid,
         "cards": cards,
         "match_states": counts,
         "pending_count": pending,
-        # 有句子挂着没认名的组数（与 candidate/new 口径分开报，前端两处都要看得见）
-        "unlabeled_group_count": sum(1 for c in cards if c["unnamed_count"] > 0),
+        # 有句子挂着没认名的**组数**（与 candidate/new 口径分开报，前端两处都要看得见）。
+        # 只数 kind="group" 的代表卡：混组时跟着的那张 kind="unnamed" 与它同属一组，
+        # 一并计入会把「1 个混组」报成「2 组有未认名句」。
+        "unlabeled_group_count": sum(
+            1 for c in cards if c["kind"] == "group" and c["unnamed_count"] > 0
+        ),
     })
 
 
@@ -313,12 +377,18 @@ def _match_view(
 
 
 @router.get("/api/projects/{pid}/speakers/{raw}/matches")
-async def speaker_matches(request: Request, pid: str, raw: int) -> dict[str, Any]:
+async def speaker_matches(
+    request: Request, pid: str, raw: int, only_unnamed: bool = False
+) -> dict[str, Any]:
     """某个说话人组与声纹库里**每个人**的匹配度排行（降序）。
 
     场景（用户原话）：「点开说话人的时候可以看到说话人的声纹，在声纹库里跟每一个人
     匹配的百分比」—— 便于用户直接按排行把这一组指定给某个人，而不是靠系统替他猜。
     纯读：不算新中心、不写入库、不花一分钱。
+
+    only_unnamed=1：只拿这一组里**还没归属**的那批句子去比 —— 右侧那张「说话人 N」卡
+    用的就是它。否则排行会被同组已认给别人的几百句话语中心带偏，用户按排行指定就等于
+    又一次把 A 认成 B（这正是用户抱怨「总是匹配错」的机制之一）。
     """
 
     st = vs(request)
@@ -326,9 +396,13 @@ async def speaker_matches(request: Request, pid: str, raw: int) -> dict[str, Any
     rows = repo_utterances.rows_by_speaker_raw(pid, raw)
     if not rows:
         raise InvalidRequest(f"工程内不存在说话人编号 {raw}")
+    if only_unnamed:
+        rows = [r for r in rows if r.speaker_id is None and r.match_state != MatchState.NO_NEED]
+        if not rows:
+            raise InvalidRequest(f"说话人 {raw} 里已经没有未认名的句子了")
     speakers, centers = repo_speakers.active_centers()
-    log.info("匹配排行 project=%s raw=%d 库内=%d 可建库=%d", pid, raw, len(speakers),
-             sum(1 for r in rows if r.enrollable))
+    log.info("匹配排行 project=%s raw=%d 库内=%d 可建库=%d 仅未认名=%s", pid, raw, len(speakers),
+             sum(1 for r in rows if r.enrollable), only_unnamed)
     return ok(_match_view(raw, rows, speakers, centers, st.settings))
 
 
@@ -363,6 +437,9 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
             suggested += 1
         groups.append({
             **view,
+            # kind="group"：这一组的代表行（顶着已认名那个人的名字）。
+            # 混组时后面还会跟一条 kind="unnamed"（见下），别处按 kind 区分。
+            "kind": "group",
             "match_state": probe.match_state,
             "speaker_id": probe.speaker_id,
             "name": sp.name if sp else None,
@@ -376,6 +453,29 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
                 1 for r in g if r.speaker_id is None and r.match_state != MatchState.NO_NEED
             ),
         })
+        # 混组时补一行「说话人 N」（窄条）：用户第二个入口「重新认名」此前只有代表行，
+        # 顶着 A 的名字，于是「说话人 2」在整工程分析里也隐身了（用户原话：在『重新认名』
+        # 里也找不到『说话人2』）。这里给它一条**独立可点的条目** —— 排行只由未认名的那批
+        # 句子算（不掺 A 的几百句），之后可以按排行直接认给库里某个人。
+        named_n = sum(1 for r in g if r.speaker_id)
+        pending_rows = [r for r in g if r.speaker_id is None and r.match_state != MatchState.NO_NEED]
+        if named_n > 0 and pending_rows:
+            uview = _match_view(raw, pending_rows, speakers, centers, st.settings)
+            if uview["suggestion"]:
+                suggested += 1
+            groups.append({
+                **uview,
+                "kind": "unnamed",
+                "match_state": MatchState.NEW.value,
+                "speaker_id": None,
+                "name": None,
+                "utterance_count": len(pending_rows),
+                "duration_ms": sum(
+                    int(r.seg_dur_ms or (r.end_ms - r.start_ms)) for r in pending_rows
+                ),
+                "named_count": 0,
+                "unnamed_count": len(pending_rows),
+            })
     log.info("匹配分析 project=%s 组=%d 库内=%d 有建议=%d", pid, len(groups), len(speakers), suggested)
     return ok({
         "project_id": pid,
@@ -406,6 +506,16 @@ async def resolve_speaker(
         if single is None or single.project_id != pid:
             raise InvalidRequest(f"逐字稿条目不存在：{body.utterance_id}")
         target = [single]
+    elif body.only_unnamed:
+        # 「说话人 N」卡的作用域：只动这一组里还挂着 NULL 的那批句子，已认名的一句不碰。
+        # 用户现场就是这个诉求 —— A、B 被切到同一编号后，右侧那张「说话人 N」卡若按整组
+        # 生效，点一次「建档命名」就会把 A 的几百句一起改写（撤销认名的反向事故）。
+        target = repo_utterances.unnamed_rows(pid, raw)
+        if not target:
+            raise InvalidRequest(
+                f"说话人 {raw} 里已经没有未认名的句子了（可能已被处理或标为无需识别）"
+            )
+    only_unnamed = bool(body.only_unnamed) and single is None
 
     # T-162：confirm / new 都会把这段声音写进本地声纹库 —— 先要一句「已获得本人同意」。
     if body.action in ("confirm", "new") and not body.consent:
@@ -414,11 +524,12 @@ async def resolve_speaker(
         )
 
     if body.action == "confirm":
-        return ok(_do_confirm(pid, raw, target, body, single is not None, st.settings.emb_update_w))
+        return ok(_do_confirm(pid, raw, target, body, single is not None,
+                              st.settings.emb_update_w, only_unnamed))
     if body.action == "new":
-        return ok(_do_new(pid, raw, target, body, st.settings.model_version))
+        return ok(_do_new(pid, raw, target, body, st.settings.model_version, only_unnamed))
     if body.action == "unassign":
-        return ok(_do_unassign(pid, raw, target))
+        return ok(_do_unassign(pid, raw, target, single is not None))
     if body.action == "no_need":
         return ok(_do_no_need(pid, raw, target, single is not None))
     raise InvalidRequest(f"未知 action：{body.action}")
@@ -431,8 +542,14 @@ def _do_confirm(
     body: ResolveBody,
     is_single: bool,
     emb_w: float,
+    only_unnamed: bool = False,
 ) -> dict[str, Any]:
-    """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。"""
+    """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。
+
+    only_unnamed=True（「说话人 N」那张卡）时只写这批未认名的句子：样本、中心增量、
+    时长统计全部只取 target，不再按整组算 —— 否则「给这 25 句认名」会把同组另外 504 句
+    一起喂进中心，等于把 A 的声音又写进 B 的档案（用户撤销认名要避免的正是这件事）。
+    """
 
     if not body.speaker_id:
         raise InvalidRequest("confirm 必须提供 speaker_id")
@@ -454,6 +571,15 @@ def _do_confirm(
         repo_utterances.update_utt(
             u.id, speaker_id=sp.id, match_state=MatchState.MANUAL.value, corrected=True
         )
+    elif only_unnamed:
+        # 逐句写回这批未认名的句子（口径与 unnamed_rows 严格一致，宽口径不含 no_need）。
+        # 不用 bulk_update_match：那是「整组 + 条件」的形状，而这里的作用域是一份现成的 uid 列表。
+        for u in target:
+            repo_utterances.update_utt(
+                u.id, speaker_id=sp.id, match_state=MatchState.AUTO.value,
+                confidence=None, candidates=[], corrected=False,
+            )
+        log.info("认名未认名子集 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, len(target))
     else:
         # ⚠️ skip_revoked：整组确认**不吞掉用户亲手撤销出来的句子**（corrected=1 且 NULL）。
         #   典型场景：A、B 被切成同一编号，用户把 B 的那批「撤销认名」（corrected=1、
@@ -469,7 +595,7 @@ def _do_confirm(
         log.info("批量确认 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, n)
 
     # 增量写回中心 + 入库样本（用整组加权中心，不逐段推 → 避免漂移）
-    group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    group_rows = target if only_unnamed else repo_utterances.rows_by_speaker_raw(pid, raw)
     centroid = group_centroid(group_rows)
     dur_added = 0
     if centroid is not None:
@@ -479,7 +605,7 @@ def _do_confirm(
             for r in group_rows if r.enrollable
         )
         repo_speakers.bump_center(sp.id, center=new_center, version=sp.center_version + 1,
-                                  add_dur_ms=0 if is_single else dur_added)
+                                  add_dur_ms=0 if (is_single or only_unnamed) else dur_added)
         added = _enroll_group(pid, sp.id, group_rows, SampleSource.USER_CONFIRMED.value)
         log.info("确认写回中心 speaker=%s cos=%.4f 新样本=%d",
                  sp.id, cos(sp.center, new_center), added)
@@ -499,9 +625,13 @@ def _do_confirm(
 
 def _do_new(
     pid: str, raw: int, target: list[repo_utterances.UttRow],
-    body: ResolveBody, model_version: str,
+    body: ResolveBody, model_version: str, only_unnamed: bool = False,
 ) -> dict[str, Any]:
-    """新人建档（T-045）：center = 组内加权中心，center_version=1，样本 user_created。"""
+    """新人建档（T-045）：center = 组内加权中心，center_version=1，样本 user_created。
+
+    only_unnamed=True 时中心与样本只取「还没认名的那批」—— 新档案本来就该只由这批声音
+    定义；同组已认给别人的句子掺进来，等于给新人建了一个混了别人声音的档案。
+    """
 
     name = (body.name or "").strip()
     if not name:
@@ -509,10 +639,13 @@ def _do_new(
     if repo_speakers.get_speaker_by_name(name) is not None:
         raise DuplicateSpeakerName(name)
 
-    group_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    group_rows = target if only_unnamed else repo_utterances.rows_by_speaker_raw(pid, raw)
     centroid = group_centroid(group_rows)
     if centroid is None:
-        raise NoEnrollableSegment(f"说话人 {raw} 没有 ≥1.5s 的可建库片段，无法建档")
+        raise NoEnrollableSegment(
+            f"说话人 {raw} 这{('批未认名的句子' if only_unnamed else '一组')}"
+            "没有 ≥1.5s 的可建库片段，无法建档"
+        )
 
     sid = new_id()
     # S10：不传颜色就按「离库里已有色最远」自动分配（旧口径是 10 色循环，
@@ -529,10 +662,17 @@ def _do_new(
     )
     if body.tags:
         repo_speakers.set_speaker_tags(sid, body.tags)
-    repo_utterances.bulk_update_match(
-        pid, raw, speaker_id=sid, match_state=MatchState.AUTO.value,
-        confidence=None, candidates=None,
-    )
+    if only_unnamed:
+        for u in group_rows:
+            repo_utterances.update_utt(
+                u.id, speaker_id=sid, match_state=MatchState.AUTO.value,
+                confidence=None, candidates=[], corrected=False,
+            )
+    else:
+        repo_utterances.bulk_update_match(
+            pid, raw, speaker_id=sid, match_state=MatchState.AUTO.value,
+            confidence=None, candidates=None,
+        )
     added = _enroll_group(pid, sid, group_rows, SampleSource.USER_CREATED.value)
     repo_speakers.recount_speaker(sid)
     repo_speakers.add_consent(speaker_id=sid, kind="enroll", note=f"project={pid}")
@@ -547,28 +687,43 @@ def _do_new(
 
 
 def _do_unassign(
-    pid: str, raw: int, target: list[repo_utterances.UttRow]
+    pid: str, raw: int, target: list[repo_utterances.UttRow], is_single: bool = False
 ) -> dict[str, Any]:
-    """撤销认名：组回到 new，关联样本 revoked（TC-050 误判保护）。"""
+    """撤销认名：组回到 new，关联样本 revoked（TC-050 误判保护）。
+
+    is_single=True（apply_all=false + utterance_id）时只撤这一句 —— 早先这里不分单句
+    整组一律 bulk_update_match，于是「单句撤销认名」实际清空了整组几百句（用户点了
+    一句，一个组的人全没了归属）。单句走逐句 update_utt，与 _do_no_need / 批量改派同语义。
+    """
 
     old_sids = {u.speaker_id for u in target if u.speaker_id}
     revoked = 0
     for u in target:
         if u.speaker_id:
             revoked += repo_speakers.revoke_by_utterance(u.id)
-    repo_utterances.bulk_update_match(
-        pid, raw, speaker_id=None, match_state=MatchState.NEW.value,
-        confidence=None, candidates=None,
-    )
+    if is_single:
+        for u in target:
+            repo_utterances.update_utt(
+                u.id, speaker_id=None, match_state=MatchState.NEW.value,
+                confidence=None, candidates=[], corrected=True,
+            )
+    else:
+        repo_utterances.bulk_update_match(
+            pid, raw, speaker_id=None, match_state=MatchState.NEW.value,
+            confidence=None, candidates=None,
+        )
     for osid in old_sids:
         _rebuild_center(osid)
     repo_audit.record(
         "speaker_unassign", target=f"说话人{raw}", project_id=pid,
-        detail=f"撤销 {len(target)} 句 · 剔除样本 {revoked}",
+        detail=("单句" if is_single else "整组") + f"撤销 {len(target)} 句 · 剔除样本 {revoked}",
     )
     _refresh_status(pid)
-    log.info("撤销认名 project=%s raw=%d revoked=%d", pid, raw, revoked)
-    return {"action": "unassign", "speaker_raw": raw, "revoked_samples": revoked}
+    log.info("撤销认名 project=%s raw=%d 单句=%s revoked=%d", pid, raw, is_single, revoked)
+    return {
+        "action": "unassign", "speaker_raw": raw, "revoked_samples": revoked,
+        "applied": len(target),
+    }
 
 
 def _do_no_need(

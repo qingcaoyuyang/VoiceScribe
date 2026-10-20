@@ -629,6 +629,10 @@ button.chip { font-family: inherit; }
 /* ---------- 说话人卡片 ---------- */
 .spk-list { display: flex; flex-direction: column; gap: 10px; }
 .spk-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 13px; background: var(--panel); border-left-width: 4px; }
+/* 混组补出来的「说话人 N」卡：同一个编号下的另一拨句子，用虚线左边框 + 淡底和代表卡区分，
+   避免用户把它当成「凭空多出来的说话人」。配色全部走主题变量，深浅两套自动跟随。 */
+.spk-card.spk-unnamed { border-left-style: dashed; background: var(--panel-2); }
+.spk-card.spk-unnamed .who { font-weight: 600; }
 .spk-card .head { display: flex; align-items: center; gap: 8px; }
 .spk-card .who { font-weight: 650; }
 .spk-card .head .spacer { flex: 1; }

@@ -28,8 +28,15 @@ import { firstSampleUrl, paletteColorAt, pctWidget } from "./annotate.js";
 // 会让排行/分组色与右侧卡片、逐字稿行色对不上。annotate.js 不反向 import 本模块，无环。
 function rawColor(raw) { return paletteColorAt((Number(raw) || 1) - 1); }
 
-/** 卡片/分组的显示名：认过名用名字，否则「说话人 N」（与右侧卡片同口径）。 */
-function who(card) { return card.name || ("说话人 " + card.speaker_raw); }
+/** 卡片/分组的显示名：认过名用名字，否则「说话人 N」（与右侧卡片同口径）。
+ *  混组里那张 kind="unnamed" 的卡只代表「还没认名的那批」，名字要带句数，
+ *  否则和同编号的代表卡（顶着某人名字）在弹窗里看着一模一样，用户分不清点的是哪张。 */
+function who(card) {
+  if (card && card.kind === "unnamed") {
+    return "说话人 " + card.speaker_raw + " · " + (card.utterance_count || 0) + " 句未认名";
+  }
+  return card.name || ("说话人 " + card.speaker_raw);
+}
 
 /**
  * 「认给他」按钮：确认 → onApply(raw, body) → 关窗。
@@ -40,15 +47,23 @@ function who(card) { return card.name || ("说话人 " + card.speaker_raw); }
  */
 function applyButton(cand, opts) {
   const card = opts.card;
+  // 混组的「说话人 N」卡：作用域只有那批没认名的句子（与右侧卡片同一口径）。
+  // 不带上 only_unnamed，这一按就会把同编号已认给别人的几百句一起改写 —— 撤销认名白做。
+  const unnamed = Boolean(card && card.kind === "unnamed");
   const btn = el("button", { class: "btn xs primary", type: "button", text: opts.label || "认给他" });
   btn.addEventListener("click", async () => {
-    const n = card.utterance_count ? "全部 " + card.utterance_count + " 段" : "全部发言";
+    const n = unnamed
+      ? "这 " + (card.utterance_count || 0) + " 句未认名的发言"
+      : (card.utterance_count ? "全部 " + card.utterance_count + " 段" : "全部发言");
     const msg = "确认把「" + who(card) + "」的" + n + "认给「" + cand.name + "」？\n\n"
       + "同时会把这段声音写进「" + cand.name + "」的本地声纹库（需已获得本人同意，记录会留痕可查）。";
     if (!window.confirm(msg)) return;
     btn.disabled = true;
     try {
-      await opts.onApply(card.speaker_raw, {
+      await opts.onApply(card.speaker_raw, unnamed ? {
+        action: "confirm", speaker_id: cand.speaker_id, apply_all: true, consent: true,
+        only_unnamed: true,
+      } : {
         action: "confirm", speaker_id: cand.speaker_id, apply_all: true, consent: true,
       });
       toast("已认给「" + cand.name + "」", "ok");
@@ -161,10 +176,13 @@ function legend(data) {
  * @param {object} o
  * @param {string} o.pid
  * @param {object} o.card   说话人卡片（至少 speaker_raw/name）；representatives 用于试听对比
+ * @param {boolean} [o.onlyUnnamed]  true 时只拿这一组里「还没认名」的句子去比
+ *        （右侧「说话人 N」卡用）—— 否则排行会被同组已认给别人的几百句带偏
  * @param {Function} o.onApply  (raw, body) => Promise —— 真正的写库（调用方包撤销栈 + 刷新）
  */
 export async function openMatchesDialog(o) {
   const card = o.card;
+  const unnamed = Boolean(o.onlyUnnamed || (card && card.kind === "unnamed"));
   const host = el("div", {}, [el("div", { class: "small muted", text: "正在和声纹库逐个比对…" })]);
   const d = dialog("声纹匹配排行 · " + who(card), host, {
     wide: true,
@@ -173,7 +191,7 @@ export async function openMatchesDialog(o) {
 
   let data;
   try {
-    data = await VS.speakerMatches(o.pid, card.speaker_raw);
+    data = await VS.speakerMatches(o.pid, card.speaker_raw, unnamed);
   } catch (err) {
     host.replaceChildren(el("div", { class: "small muted", text: "比对失败，请稍后重试。" }));
     toastError(err);
@@ -184,11 +202,17 @@ export async function openMatchesDialog(o) {
   const close = () => d.close();
   box.appendChild(el("div", { class: "row", style: { marginBottom: "10px" } }, [
     el("span", { class: "tag " + card.match_state, text: STATE_LABEL[card.match_state] || card.match_state }),
-    el("span", { class: "small muted", text: "共 " + card.utterance_count + " 段 · "
+    el("span", { class: "small muted", text: (unnamed ? "只比这 " + card.utterance_count + " 句未认名的 · " : "共 " + card.utterance_count + " 段 · ")
       + fmtDur(card.duration_ms) + " · 可建库 " + card.enrollable_count + " 段（"
       + (Number(data.enrollable_ms || 0) / 1000).toFixed(1) + "s）" }),
     el("span", { class: "small muted", text: "声纹库 " + data.library_size + " 人" }),
   ]));
+
+  if (unnamed) {
+    box.appendChild(el("div", { class: "small muted", style: { marginBottom: "10px" },
+      text: "这是同一编号下还没认给任何人的那批句子（含你撤销过认名的）。已认给别人的句子"
+        + "不在比对里，点「认给他」也只改这 " + card.utterance_count + " 句。" }));
+  }
 
   const sug = suggestionBox(data, { card: card, onApply: o.onApply, close: close });
   if (sug) box.appendChild(sug);
@@ -251,17 +275,26 @@ export async function openMatchAnalysisDialog(o) {
   const close = () => d.close();
   // 分析卡片自己没有 representatives（那是逐字稿侧的信息），这里按 raw 回接到页面上的卡片；
   // 万一没有（比如工程刚重载完），就退化成一个「没有可试听片段」的最小卡片，弹窗照样能用。
-  const cardOf = (g) => cards.find((c) => c.speaker_raw === g.speaker_raw) || {
+  // 按 kind 回接：混组时接口会同时给「代表卡」（顶着某人名字）和「说话人 N 卡」，
+  // 只按 speaker_raw 找会永远命中排在前面的代表卡 —— 那张「说话人 N」条目就会顶着
+  // 别人的名字，用户还是找不到它（这正是用户报的第二个入口）。
+  const wantKind = (g) => (g.kind === "unnamed" ? "unnamed" : "group");
+  const cardOf = (g) => cards.find((c) => c.speaker_raw === g.speaker_raw
+      && (c.kind || "group") === wantKind(g)) || {
     speaker_raw: g.speaker_raw, name: g.name, utterance_count: g.utterance_count,
     duration_ms: g.duration_ms, enrollable_count: g.enrollable_count,
-    match_state: g.match_state, representatives: [],
+    match_state: g.match_state, representatives: [], kind: g.kind || "group",
   };
 
   const groups = data.groups || [];
   const box = el("div");
+  // 混组会同时给「代表卡」与「说话人 N 卡」，两条同编号 —— 只报编号数才不会被算成两组。
+  const rawCount = new Set(groups.map((g) => g.speaker_raw)).size;
+  const mixedN = groups.filter((g) => g.kind === "unnamed").length;
   box.appendChild(el("div", { class: "small muted", style: { marginBottom: "10px" },
-    text: "工程内 " + groups.length + " 个说话人 · 声纹库 " + data.library_size
-      + " 人 · " + data.suggested_count + " 组有明确建议" }));
+    text: "工程内 " + rawCount + " 个说话人编号 · 声纹库 " + data.library_size
+      + " 人 · " + data.suggested_count + " 组有明确建议"
+      + (mixedN ? " · " + mixedN + " 个编号里混着未认名的句子（下面单独列出）" : "") }));
 
   if (!groups.length) {
     box.appendChild(el("div", { class: "small muted", text: "这个工程还没有说话人数据。" }));
@@ -277,10 +310,11 @@ export async function openMatchAnalysisDialog(o) {
       el("span", { class: "who", text: who(card) }),
       el("span", { class: "tag " + g.match_state, text: STATE_LABEL[g.match_state] || g.match_state }),
       el("span", { class: "small muted", text: g.utterance_count + " 段 · " + fmtDur(g.duration_ms)
-        + " · 已认名 " + g.named_count + " 句" }),
+        + (g.kind === "unnamed" ? " · 全是未认名的句子" : " · 已认名 " + g.named_count + " 句") }),
       // 混组提示（S9/bug2）：A、B 被切成同一编号、用户把 B 那批撤销认名之后，这一组
       // 的 named_count 看着没问题，于是「说话人2」在整工程分析里也隐身了。这里点名。
-      (Number(g.unnamed_count) > 0 ? el("span", { class: "tag",
+      // 但 kind="unnamed" 这条本身就是那批句子，再打一次「N 句未认名」是重复的。
+      (Number(g.unnamed_count) > 0 && g.kind !== "unnamed" ? el("span", { class: "tag",
         style: { color: "var(--warn)" }, title: "组内这些句子还挂着「说话人 N」，没有认给任何人",
         text: "⚠ " + g.unnamed_count + " 句未认名" }) : null),
     ]));
@@ -296,7 +330,10 @@ export async function openMatchAnalysisDialog(o) {
       if (items.length > 3) {
         grp.appendChild(el("div", { class: "row", style: { marginTop: "6px" } }, [
           el("button", { class: "btn xs ghost", text: "看全部 " + items.length + " 人排行 →",
-            onclick: () => openMatchesDialog({ pid: o.pid, card: card, onApply: o.onApply }) }),
+            onclick: () => openMatchesDialog({
+              pid: o.pid, card: card, onApply: o.onApply,
+              onlyUnnamed: g.kind === "unnamed",
+            }) }),
         ]));
       }
     }

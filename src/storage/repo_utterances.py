@@ -499,6 +499,27 @@ def pending_unnamed_rows(project_id: str, speaker_raw: int) -> list[UttRow]:
     return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw)))]
 
 
+def unnamed_rows(project_id: str, speaker_raw: int) -> list[UttRow]:
+    """组内**未归属**的句子（口径 = 宽口径 UNNAMED_ROW_SQL：speaker_id IS NULL 且非 no_need）。
+
+    与 pending_unnamed_rows（窄口径，额外排除「有意留空的 short_follow」）的分工：
+    那个是「重认要写哪些长句」的机器口径；这个是**界面口径** —— 卡片上的 unnamed_count
+    就是按它数出来的。两边必须同一套，否则会出现「卡片说这组有 25 句未认名，点进去
+    只有 20 句」这种对不上账的情况（用户会以为功能坏了）。
+
+    用途：给混组里那批「挂着『说话人 N』的句子」一个能被单独认名的取数口 —— 也就是
+    用户找不到的那个「说话人 2」。
+    """
+
+    from src.storage import db
+
+    sql = (
+        f"SELECT {_COLS} FROM utterances "
+        f"WHERE project_id=? AND speaker_raw=? AND {UNNAMED_ROW_SQL} ORDER BY seq ASC"
+    )
+    return [UttRow.from_row(r) for r in db.query(sql, (project_id, int(speaker_raw)))]
+
+
 def longest_segments(project_id: str, speaker_raw: int, n: int = 3) -> list[UttRow]:
     """标注弹窗的代表片段：该 speaker 时长最长的 n 段（T-043）。"""
 

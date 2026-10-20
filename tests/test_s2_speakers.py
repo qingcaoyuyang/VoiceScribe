@@ -389,14 +389,28 @@ def test_unnamed_count_exposes_half_named_groups(
 
     d = _data(pristine_client.get(f'/api/projects/{pid}/speakers'))
     assert 'unlabeled_group_count' in d
-    for c in d['cards']:
+    # 混组时接口会**额外**补一张 kind='unnamed' 的「说话人 N」卡（与代表卡同 raw，
+    # 只代表那批没归属的句子）—— 下面的「已认名 + 未认名 == 全部」只对代表卡成立，
+    # 因为它统计的是整个编号。两大类卡各自的口径在 test_graph… 与前端用例里钉。
+    groups = [c for c in d['cards'] if c['kind'] == 'group']
+    assert groups, '至少要有代表卡'
+    for c in groups:
         rows = repo_utterances.rows_by_speaker_raw(pid, c['speaker_raw'])
         assert c['unnamed_count'] == sum(1 for r in rows if not r.speaker_id)
         # 口径只有一处：已认名 + 未认名 == 全部（不许两处各说各话）
         assert c['named_count'] + c['unnamed_count'] == c['utterance_count'] == len(rows)
-    assert d['unlabeled_group_count'] == sum(1 for c in d['cards'] if c['unnamed_count'] > 0)
+    # 混组的「说话人 N」在这条用例里必须看得见（这正是用户报的 bug：右侧清单里找不到它）
+    unnamed = [c for c in d['cards'] if c['kind'] == 'unnamed']
+    assert unnamed, '组里既有已认名又有未认名句子时，要补一张「说话人 N」卡'
+    for c in unnamed:
+        assert c['speaker_id'] is None and c['named_count'] == 0
+        assert c['unnamed_count'] == c['utterance_count'] > 0
+        assert c['color'].startswith('#')
+    # 组数只数代表卡：混组那张跟随卡与它同属一组，不能把 1 个混组报成 2 组
+    assert d['unlabeled_group_count'] == sum(
+        1 for c in groups if c['unnamed_count'] > 0)
     # 黄金样本里「说话人2」就是这种组：short_follow 短句全都没 speaker_id
-    c1 = next(c for c in d['cards'] if c['speaker_raw'] == 1)
+    c1 = next(c for c in groups if c['speaker_raw'] == 1)
     assert c1['named_count'] == 1                       # 刚认名的那一句
     assert c1['unnamed_count'] == c1['utterance_count'] - 1
     assert c1['unnamed_count'] > 0                       # ← 关键：同一张卡上并存，不再隐身

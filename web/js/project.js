@@ -222,22 +222,44 @@ function groupUids(raw) {
     .filter((u) => u.speaker_raw === raw).map((u) => u.id);
 }
 
+/** 某个编号里**还没归属**的句子 id（宽口径，与后端 unnamed_rows / 界面 unnamed_count 一致）。
+ *  混组那张「说话人 N」卡的作用域就是它：点它的按钮不能连累同组已认名的那几百句。 */
+function unnamedUids(raw) {
+  return ((S.transcript && S.transcript.utterances) || [])
+    .filter((u) => u.speaker_raw === raw && !u.speaker_id && u.match_state !== "no_need")
+    .map((u) => u.id);
+}
+
+/** 这张卡是不是「混组里那批没认名的句子」（kind="unnamed"）。
+ *  它的所有动作都只作用于这批句子（后端 only_unnamed），不是整个编号。 */
+function isUnnamedCard(card) { return Boolean(card) && card.kind === "unnamed"; }
+
+/** 卡片动作的作用域 uid 列表：unnamed 卡只取未认名的，其余卡整组。 */
+function cardUids(card) {
+  return isUnnamedCard(card) ? unnamedUids(card.speaker_raw) : groupUids(card.speaker_raw);
+}
+
 /** 改派会动的三列：说话人 + 认名状态 + 是否人工校准。 */
 const MATCH_FIELDS = ["speaker_id", "match_state", "corrected"];
 
 /** 说话人组弹窗的统一入口：把「执行动作」交给撤销栈包一层（先抓旧值、后抓新值）。 */
 function speakerDialogOpts(card, label) {
+  const unnamed = isUnnamedCard(card);
   return {
     pid: PID, card, speakerIndex: libSpeakers(),
-    run: (body) => S.undo.capture(label, groupUids(card.speaker_raw), MATCH_FIELDS,
-      () => VS.resolveSpeaker(PID, card.speaker_raw, body)),
+    run: (body) => S.undo.capture(label, cardUids(card), MATCH_FIELDS,
+      () => VS.resolveSpeaker(PID, card.speaker_raw,
+        unnamed ? { ...body, only_unnamed: true } : body)),
   };
 }
 
 /** 按声纹排行指定归属（T-199）：写库 + 撤销栈 + 整页刷新，两个排行弹窗共用这一个入口。
  *  弹窗本身是只读的（GET /matches、GET /match-analysis），落库只发生在用户点「认给他」之后。 */
 function assignByMatch(raw, body) {
-  return S.undo.capture("按声纹指定归属", groupUids(raw), MATCH_FIELDS,
+  // body.only_unnamed：调用方是「说话人 N」那张卡时只改未认名的那批（排行也是按那批算的），
+  // 不能连累同组已认名的句子。
+  const uids = body && body.only_unnamed ? unnamedUids(raw) : groupUids(raw);
+  return S.undo.capture("按声纹指定归属", uids, MATCH_FIELDS,
     () => VS.resolveSpeaker(PID, raw, body)).then(async (r) => { await reload(); return r; });
 }
 
@@ -594,18 +616,35 @@ function renderFilters() {
       () => setFilter({ kind: "pending", value: null }), pendN));
   }
 
-  // 按说话人（raw 分组，和右侧卡片一一对应）
+  // 按说话人（raw 分组，和右侧卡片一一对应）。
+  // 混组时接口会同时给「代表卡（顶着某人名字）」与「说话人 N 卡（只代表没认名的那批）」，
+  // 两张卡同 raw。筛选必须分开走，否则两张 chip 文案重复、点哪张都是筛整组 —— 用户要的
+  // 「只看说话人 2 那批句子」就永远点不到。
   for (const c of cards) {
-    const on = S.filter.kind === "raw" && S.filter.value === c.speaker_raw;
-    const label = (c.name || "说话人 " + c.speaker_raw);
+    const isUnnamed = c.kind === "unnamed";
+    const on = isUnnamed
+      ? (S.filter.kind === "unlabeled" && S.filter.value === c.speaker_raw)
+      : (S.filter.kind === "raw" && S.filter.value === c.speaker_raw);
+    const label = isUnnamed
+      ? "说话人 " + c.speaker_raw + " · " + c.utterance_count + " 句未认名"
+      : (c.name || "说话人 " + c.speaker_raw);
     chips.push(chipDot(label, c.color || rawColor(c.speaker_raw), on,
-      () => setFilter({ kind: "raw", value: c.speaker_raw }), c.utterance_count));
+      () => setFilter(isUnnamed
+        ? { kind: "unlabeled", value: c.speaker_raw }
+        : { kind: "raw", value: c.speaker_raw }),
+      c.utterance_count));
   }
   // 认名状态
   if (S.filter.kind === "unlabeled") {
-    const c = cards.find((x) => x.speaker_raw === S.filter.value);
+    // 优先取那张「说话人 N」卡：它才是这个筛选真正在筛的东西（未认名的那批）。
+    const c = cards.find((x) => x.speaker_raw === S.filter.value && x.kind === "unnamed")
+      || cards.find((x) => x.speaker_raw === S.filter.value);
     chips.push(chip("仅未认名句", true, () => setFilter({ kind: "raw", value: S.filter.value })));
-    if (c) chips.push(el("span", { class: "xs muted", text: (c.name || "说话人 " + c.speaker_raw) }));
+    if (c) {
+      chips.push(el("span", { class: "xs muted", text: c.kind === "unnamed"
+        ? ("说话人 " + c.speaker_raw + " · " + c.utterance_count + " 句")
+        : (c.name || "说话人 " + c.speaker_raw) }));
+    }
   }
   for (const key of ["candidate", "new", "manual", "auto", "short_follow", "no_need"]) {
     const n = counts[key] || 0;
@@ -618,12 +657,15 @@ function renderFilters() {
   //        可选「改判给库里其他人」或「新建李四建档」，apply_all 一次全组生效；
   // 场景B：组里只有个别句子认错（王五）→ 逐句 ✎/双击处理即可。
   if ((S.filter.kind === "raw" || S.filter.kind === "unlabeled") && cards.length) {
-    const card = cards.find((c) => c.speaker_raw === S.filter.value);
+    const card = cards.find((c) => c.speaker_raw === S.filter.value
+      && (S.filter.kind === "unlabeled" ? c.kind === "unnamed" : c.kind !== "unnamed"));
     if (card) {
       chips.push(el("button", {
         class: "chip primary", type: "button",
         text: "✦ 重认这组「" + (card.name || "说话人 " + card.speaker_raw) + "」",
-        title: "整组改判：认给库里其他人，或新建人员（应用到全部 " + card.utterance_count + " 段）",
+        title: (card.kind === "unnamed"
+          ? "只改这 " + card.utterance_count + " 句未认名的：认给库里其他人，或新建人员"
+          : "整组改判：认给库里其他人，或新建人员（应用到全部 " + card.utterance_count + " 段）"),
         onclick: () => openSpeakerDialog(speakerDialogOpts(card, "整组重认")),
       }));
     }
@@ -677,15 +719,19 @@ function renderSpeakerPanel() {
 
 function speakerCard(c) {
   const color = c.color || rawColor(c.speaker_raw);
-  const node = el("div", { class: "spk-card", style: { borderLeftColor: color } });
+  const unnamed = isUnnamedCard(c);
+  const node = el("div", { class: "spk-card" + (unnamed ? " spk-unnamed" : ""),
+    style: { borderLeftColor: color } });
   const head = el("div", { class: "head" }, [
     el("i", { class: "swatch", style: { background: color, width: "12px", height: "12px" } }),
-    el("span", { class: "who", text: c.name || "说话人 " + c.speaker_raw }),
-    el("span", { class: "tag " + c.match_state, text: STATE_LABEL[c.match_state] || c.match_state }),
+    el("span", { class: "who", text: unnamed ? "说话人 " + c.speaker_raw : (c.name || "说话人 " + c.speaker_raw),
+      title: unnamed ? "这一组里还没认给任何人的句子（含你撤销过认名的）" : null }),
+    el("span", { class: "tag " + c.match_state,
+      text: unnamed ? "未认名" : (STATE_LABEL[c.match_state] || c.match_state) }),
     el("span", { class: "spacer", style: { flex: "1" } }),
     // confidence 是原始余弦相似度（0~1），与候选行里的相对可能性 pct 是两个口径，
     // 这里明示文案避免混淆（优化点4）。
-    c.confidence ? el("span", { class: "mono small muted", title: "与声纹库中心的原始余弦相似度",
+    c.confidence && !unnamed ? el("span", { class: "mono small muted", title: "与声纹库中心的原始余弦相似度",
       text: "相似度 " + (Number(c.confidence) * 100).toFixed(0) + "%" }) : null,
   ]);
   node.appendChild(head);
@@ -697,8 +743,20 @@ function speakerCard(c) {
   ]));
   // S9：组内留空的句子（short_follow 策略）以前在界面上是「隐形」的 —— 卡片顶着某个
   // 名字，逐字稿里却有一堆「说话人 N」，用户在右边找不到入口。这里显式点出来并给去处。
+  // 「说话人 N」卡本身就是这批句子：标注一行说明，不再重复渲染「组内 N 句未认名」那一行。
+  if (unnamed) {
+    // 同编号的代表卡顶着某个人的名字：点破「这两张卡是同一个编号下的两拨句子」，
+    // 否则用户会以为系统凭空多出了一个说话人。
+    const owner = ((S.spkCards && S.spkCards.cards) || [])
+      .find((x) => x.kind !== "unnamed" && x.speaker_raw === c.speaker_raw);
+    const ownerName = (owner && owner.name) || "说话人 " + c.speaker_raw;
+    node.appendChild(el("div", { class: "small muted", style: { marginTop: "6px" },
+      text: "这一组里 " + c.utterance_count + " 句还没认给任何人（含你撤销过认名的）。"
+        + "同一编号下已认给「" + ownerName + "」的句子不受影响 —— 这里的认名/建档只作用"
+        + "于这 " + c.utterance_count + " 句。" }));
+  }
   const unnamedCount = Number(c.unnamed_count || 0);
-  if (unnamedCount > 0) {
+  if (unnamedCount > 0 && !unnamed) {
     const unnamedRow = el("div", { class: "row", style: { gap: "6px", marginTop: "6px", alignItems: "center" } }, [
       el("span", { class: "tag", style: { color: "var(--warn)" },
         title: "这些句子归在这一组，但没有认给任何人（多是短句，认错风险高，所以有意留空）",
@@ -752,14 +810,19 @@ function speakerCard(c) {
   const acts = el("div", { class: "acts" });
   const btnMain = el("button", {
     class: "btn sm " + (c.speaker_id ? "ghost" : "primary"),
-    text: c.speaker_id ? "改标注" : (c.candidates && c.candidates.length ? "确认身份" : "建档命名"),
+    text: unnamed ? "给这 " + c.utterance_count + " 句认名/建档"
+      : (c.speaker_id ? "改标注" : (c.candidates && c.candidates.length ? "确认身份" : "建档命名")),
+    title: unnamed ? "只处理这一组里还没归属的 " + c.utterance_count + " 句；已认名的句子不受影响"
+      : null,
   });
   btnMain.addEventListener("click", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   acts.appendChild(btnMain);
   const btnJump = el("button", { class: "btn sm ghost", text: "跳到首段" });
   btnJump.addEventListener("click", () => {
     if (S.player) S.player.seekMs(c.first_ms, { play: false });
-    setFilter({ kind: "raw", value: c.speaker_raw });
+    // unnamed 卡跳到的是「未认名的那批」的视图，与它自己的作用域保持一致
+    setFilter(unnamed ? { kind: "unlabeled", value: c.speaker_raw }
+      : { kind: "raw", value: c.speaker_raw });
   });
   acts.appendChild(btnJump);
   // 声纹匹配排行（T-199）：把这一组和声纹库里**每个人**比一遍（降序），用户按排行直接指定。
@@ -768,7 +831,7 @@ function speakerCard(c) {
   const btnMatch = el("button", { class: "btn sm ghost", text: "🔍 声纹匹配",
     title: "和声纹库里每个人比一遍，按相似度降序排行，可直接指定这一组属于谁（只读、不花钱）" });
   btnMatch.addEventListener("click", () => openMatchesDialog({
-    pid: PID, card: c, onApply: assignByMatch,
+    pid: PID, card: c, onlyUnnamed: unnamed, onApply: assignByMatch,
   }));
   acts.appendChild(btnMatch);
   // T-202：旁听者只说了一两句 → 整组标「无需识别」。用户原话：「偶尔的一句话可能是
@@ -776,12 +839,18 @@ function speakerCard(c) {
   // 工程因此能正常定稿。可 Cmd+Z 撤销（撤销栈会还原认名三列）。
   if (!c.speaker_id && (c.match_state === "candidate" || c.match_state === "new")) {
     const btnNoNeed = el("button", { class: "btn sm ghost", text: "无需识别",
-      title: "旁听者/路人：不建声纹档、不算待确认，整组标记后工程可正常定稿（可 Cmd+Z 撤销）" });
+      title: unnamed
+        ? "这批句子里若有旁听者/路人：只标这 " + c.utterance_count + " 句，已认名的句子不动（可 Cmd+Z 撤销）"
+        : "旁听者/路人：不建声纹档、不算待确认，整组标记后工程可正常定稿（可 Cmd+Z 撤销）" });
     btnNoNeed.addEventListener("click", async () => {
       try {
-        await S.undo.capture("标无需识别", groupUids(c.speaker_raw), MATCH_FIELDS,
-          () => VS.resolveSpeaker(PID, c.speaker_raw, { action: "no_need", apply_all: true }));
-        toast("已把「说话人 " + c.speaker_raw + "」标为无需识别", "ok");
+        await S.undo.capture("标无需识别", cardUids(c), MATCH_FIELDS,
+          () => VS.resolveSpeaker(PID, c.speaker_raw, unnamed
+            ? { action: "no_need", apply_all: true, only_unnamed: true }
+            : { action: "no_need", apply_all: true }));
+        toast(unnamed
+          ? "已把这 " + c.utterance_count + " 句标为无需识别"
+          : "已把「说话人 " + c.speaker_raw + "」标为无需识别", "ok");
       } catch (err) { toastError(err); }
     });
     acts.appendChild(btnNoNeed);
@@ -808,7 +877,10 @@ function renderMergeHints() {
       text: "未检测到「同一个人被拆成两个编号」的情况（相似度阈值 0.85）。" }));
     return;
   }
-  const cards = new Map((S.spkCards.cards || []).map((c) => [c.speaker_raw, c]));
+  // 只按代表卡（kind="group"）建索引：混组时会补一张同 raw 的「说话人 N」卡，
+  // 它在数组里排在后面，直接建 Map 会把它盖上去 —— 色块名就变成「说话人 N」了。
+  const cards = new Map((S.spkCards.cards || [])
+    .filter((c) => c.kind !== "unnamed").map((c) => [c.speaker_raw, c]));
   const nodes = [el("div", { class: "small muted", style: { marginBottom: "6px" },
     text: "可能是同一个人（声纹高度相似）：" })];
   for (const h of S.hints) {
@@ -854,7 +926,9 @@ function topPct(c) {
   return cands.length ? (Number(cands[0].pct) || 0) * 100 : 0;
 }
 
-/** 待听判的组：没认名，且有候选（Top-1 <60%）或干脆没有候选 —— 按可能性从高到低排。 */
+/** 待听判的组：没认名，且有候选（Top-1 <60%）或干脆没有候选 —— 按可能性从高到低排。
+ *  混组补出来的「说话人 N」卡（kind="unnamed"）也在这里：它代表的是同一编号下那批
+ *  还没归属的句子，同样是「等你听一遍再定」。它虽与代表卡同 raw，却是另一个待办。 */
 function pendingCards() {
   const cards = (S.spkCards && S.spkCards.cards) || [];
   return cards
@@ -867,10 +941,15 @@ function openNextPendingCard() {
   const q = pendingCards();
   if (!q.length) { toast("没有待听判的说话人了", "ok"); return; }
   const card = q[0];
+  // 作用域必须跟着卡片种类走：混组那张「说话人 N」卡只能改未认名的那批，用整组 uid
+  // 会把它同编号已认给别人的几百句一起改写（撤销认名白做）。
+  const unnamed = isUnnamedCard(card);
   openSpeakerDialog({
     pid: PID, card, speakerIndex: libSpeakers(),
-    run: (body) => S.undo.capture("整组重认", groupUids(card.speaker_raw), MATCH_FIELDS,
-      () => VS.resolveSpeaker(PID, card.speaker_raw, body)),
+    run: (body) => S.undo.capture(unnamed ? "重认未认名句子" : "整组重认",
+      cardUids(card), MATCH_FIELDS,
+      () => VS.resolveSpeaker(PID, card.speaker_raw,
+        unnamed ? { ...body, only_unnamed: true } : body)),
     onSaved: async () => {
       await reload();
       const left = pendingCards().length;
@@ -1195,7 +1274,9 @@ async function initPlayer() {
 function renderRegions() {
   if (!S.player || !S.transcript) return;
   const idx = S.transcript.speaker_index || {};
-  const cards = new Map(((S.spkCards && S.spkCards.cards) || []).map((c) => [c.speaker_raw, c]));
+  // 同 renderMergeHints：波形色块只认代表卡，别让混组的「说话人 N」卡把名字/颜色顶掉。
+  const cards = new Map(((S.spkCards && S.spkCards.cards) || [])
+    .filter((c) => c.kind !== "unnamed").map((c) => [c.speaker_raw, c]));
   const utts = S.transcript.utterances.map((u) => {
     const c = cards.get(u.speaker_raw);
     const info = u.speaker_id ? idx[u.speaker_id] : null;
@@ -1273,7 +1354,8 @@ function openReplaceDialog() {
   const scopeAll = el("input", { type: "radio", name: "vs-replace-scope", value: "all" });
   scopeAll.checked = true;
   const rawCard = S.filter.kind === "raw" && S.spkCards
-    ? (S.spkCards.cards || []).find((c) => c.speaker_raw === S.filter.value) : null;
+    ? (S.spkCards.cards || []).find((c) => c.speaker_raw === S.filter.value
+        && c.kind !== "unnamed") : null;
   const scopeRaw = el("input", { type: "radio", name: "vs-replace-scope", value: "raw" });
   const findIn = el("input", { type: "text", placeholder: "要找的文字，如：尹总", style: { width: "100%" } });
   const replIn = el("input", { type: "text", placeholder: "替换成，如：颖总", style: { width: "100%" } });
