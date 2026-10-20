@@ -212,7 +212,19 @@ def init_db(path: Path) -> None:
         jm = c.execute("PRAGMA journal_mode").fetchone()[0]
         if str(jm).lower() != "wal":
             c.execute("PRAGMA journal_mode=WAL")
-        log.info("DB 就绪 path=%s journal_mode=%s tables=%d", path, jm, len(EXPECTED_TABLES))
+        # 存量无颜色标签补色（标签自动配色是后加的能力，老库里的标签 color 为空串）。
+        # 放在这里而不是迁移里：选色要跑色差计算，SQL 表达不出来（详见 backfill_colors 注释）。
+        # 幂等且是「十几个标签」的量级，每次启动顺手补齐即可。
+        from src.storage import repo_project_tags
+
+        filled = repo_project_tags.backfill_colors()
+        log.info(
+            "DB 就绪 path=%s journal_mode=%s tables=%d tag_colors_filled=%d",
+            path,
+            jm,
+            len(EXPECTED_TABLES),
+            filled,
+        )
 
 
 def _raw_connect(path: Path) -> sqlite3.Connection:

@@ -586,3 +586,71 @@ def test_mixed_group_has_a_way_out_in_ui() -> None:
     # ④ 说话人弹窗要点破混组，并说清「撤销后不会自动多出卡片」
     assert "unnamed_count" in ann and "独立成新说话人" in ann, \
         "弹窗里要给出混组警示与正确路径"
+
+
+def test_project_list_toolbar_is_one_row_with_tag_view() -> None:
+    """T-233 工程清单页契约：标签/状态/视图**同一行** + 标签方角配色 + 按标签分组可折叠。
+
+    用户这轮的四条原话锁在这里：
+      ① 「标签和状态可以放在同一栏里面，甚至把视图也可以放在同一行，用竖线间隔符分开」；
+      ② 「标签要自动分配颜色」；
+      ③ 「卡片的视图状态下，标签应该放在状态的后面，而不是单独起一行」；
+      ④ 「视图里可以增加一个按标签的分组方式，分组视图应该可以收缩相对应的分组」。
+    """
+
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    js = (WEB / "js" / "list.js").read_text(encoding="utf-8")
+
+    # ① 三条筛选并进一个工具栏，三段之间是竖线；三个 id 必须保留（list.js 直接 byId）
+    assert 'class="list-toolbar" id="list-toolbar"' in html, "三条筛选要有同一个工具栏容器"
+    for wid in ['id="tag-bar"', 'id="status-filter"', 'id="view-bar"']:
+        assert wid in html, f"工具栏里缺少 {wid}"
+    toolbar = html.split('id="list-toolbar"', 1)[1].split("</div>\n    <div id=\"list\"", 1)[0]
+    assert toolbar.count('class="vs-sep"') == 2, "标签|状态|视图 之间要恰有两条竖线间隔符"
+    assert toolbar.index('id="tag-bar"') < toolbar.index('id="status-filter"') < toolbar.index('id="view-bar"'), \
+        "顺序是 标签 | 状态 | 视图"
+    tb_css = css.split(".list-toolbar {", 1)[1].split("}", 1)[0]
+    assert "flex-wrap: nowrap" in tb_css, "工具栏必须一行（宁可横向滚）"
+    assert "overflow-x: auto" in tb_css, "放不下靠横向滚动，不折行占高度"
+    assert ".vs-sep" in css, "竖线间隔符要有样式"
+    # 三段各自保持自然宽度：被压窄后内容会画到隔壁那段上面（实测「管理标签」叠在「全部」上）
+    assert "flex: 0 0 auto" in css.split(".list-toolbar .filters {", 1)[1].split("}", 1)[0], \
+        "三个筛选段不许被压缩"
+    # 旧注释「三条竖着排」已经不准了，别把历史描述留在代码里误导下一个人
+    assert "在工程列表页是三条竖着排的" not in css, "列表页已并成一行，注释要跟着改"
+
+    # ② 标签自动配色：前端不写死色板，色值走 --tag-c（后端 suggest_color 下发）
+    assert '"--tag-c"' in js, "标签色要走 CSS 变量下发"
+    assert ".proj-tag {" in css and "var(--tag-c" in css, "卡片标签要用 --tag-c 上色"
+
+    # ③ 标签不再单独占一行：和状态徽标同在一个 .proj-head 里
+    card_fn = js.split("function card(p)", 1)[1].split("node.appendChild(el(\"div\", { class: \"name\"", 1)[0]
+    assert "proj-head" in card_fn and "tagStrip(p)" in card_fn, \
+        "标签要跟在状态后面同一行（此前是另起一行，卡片被抬高）"
+    assert card_fn.index("STATUS_LABEL") < card_fn.index("tagStrip(p)"), "标签必须在状态之后"
+    assert ".proj-head { gap: 6px" in css, "同一行的间距要收窄，一行里能多放标签"
+
+    # ④ 视觉区分：状态是长椭圆（border-radius: 999px），自定义标签是方角 + 左侧色条
+    tag_css = css.split(".proj-tag {", 1)[1].split("}", 1)[0]
+    assert "border-radius: 6px" in tag_css, "标签要方角，与状态长椭圆区分"
+    assert "border-left: 3px solid var(--tag-c" in tag_css, "标签左侧色条即身份标识"
+    assert ".chip.tag-colored" in css, "筛选条上的标签 chip 要同一视觉"
+
+    # ⑤ 第五个视图「按标签」+ 分组可折叠（折叠状态记在 localStorage）
+    assert '{ key: "tags", label: "按标签"' in js, "视图里要有「按标签」"
+    assert "tags: tagGroupView" in js, "按标签要真的接到渲染函数"
+    assert "function tagGroupView()" in js and "function groupSection(" in js, "标签分组 + 可折叠组头"
+    assert "COLLAPSE_KEY" in js and "loadCollapsed" in js and "saveCollapsed" in js, \
+        "折叠状态要持久化（用户收起「未打标签」是偏好，不是一次性动作）"
+    assert 'role: "button"' in js and "tabindex" in js, "组头要能键盘操作"
+    for sel in [".proj-group-head {", ".proj-group-arrow {", ".proj-group-head.folded"]:
+        assert sel in css, f"分组样式缺少 {sel}"
+    # .proj-grid 是 display:grid，会顶掉 UA 的 [hidden]{display:none} —— 不显式写就折叠不动
+    assert ".proj-grid[hidden]" in css, "折叠后组内容必须真的隐藏"
+
+    # ⑥ 改色入口：标签管理弹窗里能就地改色 / 恢复自动配色
+    assert "tag-swatch" in js and "VS.patchProjectTag(t.id, { color }" in js, "弹窗里要能改色"
+    assert "恢复自动配色" in js, "要能一键交回自动配色"
+    assert 'applyColor(t, "")' in js, "「自动配色」走的是「传空色值给后端重算」这条路"
+    assert "await VS.patchProjectTag(t.id, { color })" in js, "改色要真的调后端并落库"

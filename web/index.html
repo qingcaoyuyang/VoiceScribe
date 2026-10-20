@@ -54,11 +54,17 @@
     <div id="queue-note" class="card tight hidden" style="margin-top:14px;"></div>
 
     <h2>全部工程 <span class="muted small" id="count"></span></h2>
-    <!-- S11：工程标签筛选（跨工程归类，点一下即筛） -->
-    <div class="filters" id="tag-bar"></div>
-    <div class="filters" id="status-filter"></div>
-    <!-- S11：三视图切换 —— 卡片式认脸 / 清单式比对 / 按日期分组回想 -->
-    <div class="filters" id="view-bar"></div>
+    <!-- S11 T-233：标签 / 状态 / 视图**同一行**（用户原话：「标签和状态可以放在同一栏里面，
+         甚至把视图也可以放在同一行，然后用中间用竖线间隔符分开就好了，这样不占地方」）。
+         三个 id 必须保留 —— list.js 直接 byId 引用它们。 -->
+    <div class="list-toolbar" id="list-toolbar">
+      <div class="filters" id="tag-bar"></div>
+      <span class="vs-sep" aria-hidden="true">|</span>
+      <div class="filters" id="status-filter"></div>
+      <span class="vs-sep" aria-hidden="true">|</span>
+      <!-- 三视图切换 —— 卡片式认脸 / 清单式比对 / 按日期或按标签分组回想 -->
+      <div class="filters" id="view-bar"></div>
+    </div>
     <div id="list"></div>
   </main>
 

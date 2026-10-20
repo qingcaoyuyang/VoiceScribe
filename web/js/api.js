@@ -436,7 +436,17 @@ export function el(tag, attrs = {}, children = []) {
     else if (k === "html") node.innerHTML = v;
     else if (k === "text") node.textContent = v;
     else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
-    else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+    // CSS 自定义属性（--xxx）单独走 setProperty：Object.assign 到 CSSStyleDeclaration
+    // 上时，"--x" 既不是 IDL 属性也不是可写索引项，Chrome 会**静默丢掉**它
+    // （表现是「后端色值对、前端不显色」）。同理适用于传 style 对象里的 --xxx。
+    else if (k.startsWith("--")) node.style.setProperty(k, v);
+    else if (k === "style" && typeof v === "object") {
+      for (const [sk, sv] of Object.entries(v)) {
+        if (sv === null || sv === undefined) continue;
+        if (sk.startsWith("--")) node.style.setProperty(sk, String(sv));  // 同上：自定义属性走 setProperty
+        else node.style[sk] = sv;
+      }
+    }
     else node.setAttribute(k, v);
   }
   const list = Array.isArray(children) ? children : [children];

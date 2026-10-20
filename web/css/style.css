@@ -375,6 +375,19 @@ label.field input, label.field select, label.field textarea { width: 100%; }
 .tag.finalized { color: var(--tag-ok-fg); border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.12); }
 
 .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
+/* T-233：标签管理弹窗里的改色入口。基础 .swatch 只有 10px，当按钮太小点不准，
+   这里单独放大到 18px；「自动配色」那一格多一圈虚边，与具体色区分开。 */
+.tag-swatch { width: 18px; height: 18px; border-radius: 5px; cursor: pointer; border: 1px solid var(--line); }
+.tag-palette .swatch { width: 18px; height: 18px; border-radius: 5px; cursor: pointer; }
+.tag-palette .swatch:hover { outline: 2px solid var(--swatch-ring); }
+.tag-palette .tag-auto { border: 1px dashed var(--muted); }
+/* .row 是 display:flex，同样会顶掉 UA 的 [hidden]{display:none}（改色色板默认收起） */
+.tag-palette[hidden] { display: none; }
+/* 标签管理弹窗里的一行：按钮不许被挤到第二行（弹窗不宽，两行看着像两个标签）。
+   .row 默认 flex-wrap: wrap，这里改成 nowrap，靠输入框收缩让位。 */
+.tag-row { flex-wrap: nowrap; gap: 8px; }
+.tag-row input[type="text"] { min-width: 0; }
+.tag-row .btn { flex: 0 0 auto; }
 
 /* ---------- 表格 ---------- */
 table.list { width: 100%; border-collapse: collapse; }
@@ -395,6 +408,9 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 .proj:hover { border-color: var(--edge); transform: translateY(-1px); }
 .proj .name { font-weight: 600; font-size: 15px; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* T-233：状态 + 标签同一行。间距比默认 .row 的 10px 收窄，一行里能多放一两个标签；
+   真放不下时整体折行 —— 折行仍比「标签单独占一行」矮。 */
+.proj-head { gap: 6px; row-gap: 5px; }
 .proj .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 10px; flex-wrap: wrap; }
 .proj .actions { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
 .proj-bar { height: 4px; border-radius: 3px; background: var(--bg-soft); overflow: hidden; margin-top: 10px; }
@@ -457,9 +473,28 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .rate { font-size: 12.5px; color: var(--muted); }
 
 /* ---------- 筛选条 ---------- */
-/* 注意：.filters 在工程列表页是三条竖着排的（标签/状态/视图），margin 不能去掉；
-   工程详情页要用「标签 + 搜索框同一行」，在那里由 .filter-row .filters 单独把边距收平。 */
+/* T-233：工程列表页的三条筛选（标签 / 状态 / 视图）并成**一行**，由 .list-toolbar 承载
+   （用户原话：「标签和状态可以放在同一栏里面，甚至把视图也可以放在同一行，
+   然后用中间用竖线间隔符分开就好了，这样不占地方」）。放不下时整条横向滚动，
+   所以这里的 margin 收平 —— 具体边距由 .list-toolbar 统一给。 */
 .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+
+/* 列表页工具栏：标签 | 状态 | 视图 —— 三段之间用竖线分隔，整体只占一行高度。 */
+.list-toolbar {
+  display: flex; align-items: center; gap: 8px;
+  flex-wrap: nowrap;               /* 一行：宁可横向滚，也不折行把标题往下顶 */
+  overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: thin;
+  margin: 10px 0 12px;             /* 由它统一接管 .filters 原本的 12px 上下边距 */
+  padding-bottom: 2px;
+}
+.list-toolbar .filters { margin: 0; flex-wrap: nowrap; flex: 0 0 auto; }
+/* 三段各自保持自然宽度（flex: 0 0 auto）：让某一段去「挤」是错的 —— 它自己有
+   overflow 可见，被压窄后内容会**画到隔壁那段上面**（实测症状：「管理标签」叠在
+   「全部」上）。整条工具栏才是横向滚动的那个，所以只要它自己滚动就够了。 */
+.list-toolbar .filters > * { flex: 0 0 auto; }   /* chip / 按钮不许被压成竖排单字 */
+/* 竖线间隔符：三段各管一件事，用一条淡竖线分开比加空隙更省地方、也更好读。 */
+.vs-sep { color: var(--line); user-select: none; flex: 0 0 auto; }
 /* 工程详情页的筛选行（v0.16.0）：标签 / 搜索框 / 批量改派 **必须一行**。
    用户原话：「搜索框应该随着整体长度来变化。要确保标签和搜索框及这个批量改派按钮在一行里，
    如果实在放不下，应该做标签区域左右滚动效果来保证在一行」。
@@ -514,6 +549,14 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 button.chip { font-family: inherit; }
 .chip.primary { background: var(--accent); border-color: transparent; color: var(--on-accent); font-weight: 600; }
 .chip.primary:hover { filter: brightness(1.1); color: var(--on-accent); }
+/* T-233：带用户标签色的 chip（筛选条上的「客户A」）。与卡片上的 .proj-tag 同一视觉，
+   这样「筛选条点哪个」和「卡片上那个」一眼能对上。色值只从 --tag-c 来（后端自动分配）。 */
+.chip.tag-colored {
+  border-radius: 6px;                                  /* 方角 —— 与状态的长椭圆区分开 */
+  border-left: 3px solid var(--tag-c, var(--accent));   /* 左侧色条即标签身份 */
+  color: var(--text);
+}
+.chip.tag-colored.on { border-color: var(--accent); border-left-color: var(--tag-c, var(--accent)); }
 
 /* ---------- 逐字稿（虚拟滚动） ---------- */
 .scroller {
@@ -745,15 +788,41 @@ button.chip { font-family: inherit; }
 .proj-table .strong { font-weight: 600; }
 .proj-table td .btn { white-space: nowrap; }
 .proj-tr { cursor: pointer; }
-/* 标签条：卡片与清单共用，点标签即筛选（与声纹库同一口径）。 */
+/* 标签条：卡片与清单共用，点标签即筛选（与声纹库同一口径）。
+   T-233：标签条窄，跟着状态徽标同一行排（见 .proj-head）。 */
 .proj-tagstrip { display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
-.proj-tagstrip .tag { cursor: pointer; }
-.proj-tagstrip .tag:hover { border-color: var(--edge); color: var(--text); }
-/* 按日期分组：组头用「年月」做锚点，组内仍是倒序卡片。 */
+/* 自定义标签**故意不长成状态那种胶囊**（用户原话：「状态是这种长椭圆形的形状，
+   所以自定义的标签的形状可以用另外一种风格来区分和状态的差别」）：
+   方角 + 左侧一道色条 + 同色淡底。一行里既有状态又有标签时，谁是谁一眼分得清；
+   标签多到十几个也不会跟状态胶囊糊成一片。色值只从 --tag-c 来。 */
+.proj-tag {
+  display: inline-flex; align-items: center;
+  padding: 1px 7px 1px 6px;
+  border-radius: 6px;
+  font-size: 11.5px; font-weight: 500;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--tag-c, var(--muted));   /* 无 --tag-c 时回落到中性灰 */
+  background: var(--bg-soft);
+  color: var(--tag-c, var(--muted));
+  white-space: nowrap;
+  cursor: pointer;
+}
+.proj-tag:hover { border-color: var(--edge); border-left-color: var(--tag-c, var(--edge)); color: var(--text); }
+/* 分组视图（按日期 / 按标签）：组头可折叠，组内仍是倒序卡片。 */
 .proj-groups { display: flex; flex-direction: column; gap: 4px; }
-.proj-group-head { display: flex; align-items: baseline; gap: 10px; margin: 14px 0 8px; }
+.proj-group-head {
+  display: flex; align-items: baseline; gap: 10px; margin: 14px 0 8px;
+  cursor: pointer; user-select: none;
+}
+.proj-group-head:hover { color: var(--text); }
 .proj-group-head::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.proj-group-head.folded::after { border-top-style: dashed; }   /* 收起态：虚线，一眼看出「这里还有内容」 */
+.proj-group-head.folded .proj-group-title { color: var(--muted); }
+.proj-group-arrow { color: var(--muted); font-size: 11px; width: 12px; flex: none; }
 .proj-group-title { font-weight: 650; font-size: 14.5px; }
+/* .proj-grid 是 display:grid，会把 UA 的 [hidden]{display:none} 顶掉 ——
+   折叠后组内容照样铺满屏幕。所有用 hidden 收起的分组容器都要显式声明这一条。 */
+.proj-grid[hidden], .proj-groups[hidden] { display: none; }
 /* 通用：内联强调（此前只在 JS 里用过 class="strong"，样式一直缺） */
 .strong { font-weight: 600; }
 

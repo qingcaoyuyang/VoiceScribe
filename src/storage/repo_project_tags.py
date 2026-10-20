@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from src.storage.repo_speakers import name_key
+from src.util.color import suggest_color
 from src.util.ids import new_id, now_sec
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
@@ -69,6 +70,56 @@ def get_tag(tag_id: str) -> ProjectTagRow | None:
     return ProjectTagRow.from_row(r) if r else None
 
 
+def colors_in_use() -> list[str]:
+    """工程标签里已经用掉的颜色（供 suggest_color 算「离谁最远」）。
+
+    与 repo_speakers.colors_in_use 同形：只算真实有色的那些，空串（历史上的
+    无颜色标签）不参与竞争 —— 否则每个空色标签都算一个假的「已占用」位置，
+    会把新标签的颜色往旁边挤。
+    """
+
+    from src.storage import db
+
+    rows = db.query(
+        "SELECT color FROM project_tags WHERE color IS NOT NULL AND color<>'' ORDER BY created_at, id"
+    )
+    return [str(r["color"]) for r in rows]
+
+
+def backfill_colors() -> int:
+    """给历史上「没颜色」的标签补色，返回补了几条。**幂等**：已经有色的绝不动。
+
+    为什么要有这一步：自动配色是这次才加的能力，在此之前建的标签 color 全是空串
+    （用户库里就是「AIOS」「SMA」两条灰的）。只让**新**标签有颜色，老标签会永远灰着，
+    界面上就会同时出现「有色」和「无色」两种标签，看起来像是有的坏了。
+
+    为什么不做成 SQL 迁移：选色要跑 CIE76 色差（Python 函数），SQLite 里写不出来；
+    而且按「已有序」逐条补色与用户此刻看到的结果一致，用 SQL 只能硬编一批色值。
+    放在 init_db 之后调用，一次几十微秒（标签是十几个的数量级）。
+    """
+
+    from src.storage import db
+
+    blanks = [
+        str(r["id"])
+        for r in db.query(
+            "SELECT id FROM project_tags WHERE color IS NULL OR color='' ORDER BY created_at, id"
+        )
+    ]
+    if not blanks:
+        return 0
+    used = colors_in_use()
+    with db.transaction() as c:
+        for tid in blanks:
+            pick = suggest_color(used)
+            used.append(pick)
+            c.execute(
+                "UPDATE project_tags SET color=?, updated_at=? WHERE id=?",
+                (pick, now_sec(), tid),
+            )
+    return len(blanks)
+
+
 def get_tag_by_name(name: str) -> ProjectTagRow | None:
     from src.storage import db
 
@@ -80,7 +131,15 @@ def get_tag_by_name(name: str) -> ProjectTagRow | None:
 
 
 def create_tag(name: str, color: str = "") -> ProjectTagRow:
-    """新建标签。同名（归一后）直接复用已有标签 —— 与声纹标签同一口径。"""
+    """新建标签。同名（归一后）直接复用已有标签 —— 与声纹标签同一口径。
+
+    color 留空时**自动配色**（与建声纹同一个引擎：挑「离库里已有色最远」的那个）。
+
+    为什么自动配色放在这一层而不是路由层：标签有三个入口（标签管理弹窗新建、
+    贴标签时现场新建、导入 .vsproj 时补建），把选色塞进某个路由，另外两条路就会
+    落下空色标签 —— 而空色标签在列表上是一颗灰扑扑的小 pill，用户实际看到的
+    是「这个标签没有颜色」。收在这一个入口，三条路都自动有颜色。
+    """
 
     from src.storage import db
 
@@ -94,7 +153,7 @@ def create_tag(name: str, color: str = "") -> ProjectTagRow:
     ts = now_sec()
     db.execute(
         "INSERT INTO project_tags(id,name,name_key,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-        (tid, nm, name_key(nm), str(color or ""), ts, ts),
+        (tid, nm, name_key(nm), str(color or "") or suggest_color(colors_in_use()), ts, ts),
     )
     row = get_tag(tid)
     assert row is not None

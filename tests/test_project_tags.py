@@ -210,3 +210,100 @@ def test_set_project_tags_dedupes_keeping_order(tmp_db: Path) -> None:
     assert sorted(t.id for t in got) == sorted([a, b])
     assert len(got) == 2      # 重复项没变成 5 行
 
+
+# ---------------- T-233：标签自动配色 ----------------
+#
+# 用户原话：「标签要自动分配颜色」。口径与声纹配色同一引擎（src/util/color.suggest_color），
+# 所以这里断言的不是「某个具体色值」（那会随引擎微调而碎），而是**该有的性质**：
+# 非空、互不相同、两两色差够大（用户看得出不是一个色）。
+
+def test_new_tag_gets_auto_color(tmp_db: Path) -> None:
+    """不传 color → 自动配色；两三个标签之间色差要够大（不是「随便给一个非空值」）。"""
+
+    from src.util.color import delta_e
+
+    a = repo_project_tags.create_tag("客户A")
+    b = repo_project_tags.create_tag("Q4复盘")
+    c = repo_project_tags.create_tag("供应商")
+    for t in (a, b, c):
+        assert t.color.startswith("#") and len(t.color) == 7, f"{t.name} 没拿到自动色：{t.color!r}"
+    colors = [a.color, b.color, c.color]
+    assert len(set(colors)) == 3, f"三个标签撞色了：{colors}"
+    for i in range(3):
+        for j in range(i + 1, 3):
+            assert delta_e(colors[i], colors[j]) > 8.0, f"{colors[i]} 与 {colors[j]} 太近"
+
+
+def test_new_tag_keeps_explicit_color(tmp_db: Path) -> None:
+    """用户指定了色就不许被自动配色顶掉（改色是用户的权利）。"""
+
+    t = repo_project_tags.create_tag("指定色", color="#123456")
+    assert t.color == "#123456"
+
+
+def test_colors_in_use_skips_blank(tmp_db: Path) -> None:
+    """空色标签不参与「离谁最远」的竞争 —— 否则每个空色标签都算一个假的已占用位置。"""
+
+    repo_project_tags.create_tag("有色", color="#ABCDEF")
+    db.execute(
+        "INSERT INTO project_tags(id,name,name_key,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+        (new_id(), "空色", "空色", "", 1, 1),
+    )
+    assert repo_project_tags.colors_in_use() == ["#ABCDEF"]
+
+
+def test_backfill_colors_fills_legacy_blanks_once(tmp_db: Path) -> None:
+    """历史空色标签在启动时被补齐，且**第二次调用不再改动任何东西**（幂等）。
+
+    回归场景：自动配色是后加的能力，在此之前建的标签 color 全是空串
+    （用户库里「AIOS」「SMA」两条就是）。若不补，界面上会永远己有色、己无色两种标签并存。
+    """
+
+    for i, nm in enumerate(["AIOS", "SMA"]):
+        db.execute(
+            "INSERT INTO project_tags(id,name,name_key,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (new_id(), nm, nm.lower(), "", 100 + i, 100 + i),
+        )
+    assert repo_project_tags.backfill_colors() == 2
+    filled = [t.color for t in repo_project_tags.list_tags()]
+    assert all(c.startswith("#") and len(c) == 7 for c in filled), filled
+    assert len(set(filled)) == 2, f"两条老标签补成同一个色了：{filled}"
+    # 幂等：已经有色的一条都不动，所以第二次返回 0
+    assert repo_project_tags.backfill_colors() == 0
+    assert [t.color for t in repo_project_tags.list_tags()] == filled
+
+
+def test_backfill_colors_never_overwrites_user_choice(tmp_db: Path) -> None:
+    """用户挑过的色补色时必须原样保留（补的是「空缺」，不是「统一重排」）。"""
+
+    keep = repo_project_tags.create_tag("用户挑的", color="#7F1D1D")
+    repo_project_tags.create_tag("自动的")
+    assert repo_project_tags.backfill_colors() == 0
+    assert repo_project_tags.get_tag(keep.id).color == "#7F1D1D"   # type: ignore[union-attr]
+
+
+def test_api_tag_color_tristate(client: TestClient) -> None:
+    """PATCH color 的三态：传色值 / 传空串（重新自动配色）/ 不传（改名不抹色）。"""
+
+    t = _data(client.post("/api/project-tags", json={"name": "T233配色"}))["tag"]
+    tid = t["id"]
+    assert t["color"].startswith("#")     # 新建即自动配色
+
+    given = _data(client.patch(f"/api/project-tags/{tid}", json={"color": "#0EA5E9"}))["tag"]
+    assert given["color"] == "#0EA5E9"
+    # 小写也归一成大写（前端直接塞进 style，不必各自补 '#' / 转大小写）
+    normed = _data(client.patch(f"/api/project-tags/{tid}", json={"color": "0ea5e9"}))["tag"]
+    assert normed["color"] == "#0EA5E9"
+
+    # 不传 color：只改名，颜色**不能**被抹掉
+    renamed = _data(client.patch(f"/api/project-tags/{tid}", json={"name": "T233配色B"}))["tag"]
+    assert renamed["name"] == "T233配色B"
+    assert renamed["color"] == "#0EA5E9"
+
+    # 传空串：请后端重算（前端「恢复自动配色」走的就是这条）
+    auto = _data(client.patch(f"/api/project-tags/{tid}", json={"color": ""}))["tag"]
+    assert auto["color"].startswith("#") and len(auto["color"]) == 7
+
+    # 非法色 → 400 而不是静默换色（悄悄换掉比报错更费解）
+    bad = client.patch(f"/api/project-tags/{tid}", json={"color": "红色"})
+    assert bad.status_code == 400

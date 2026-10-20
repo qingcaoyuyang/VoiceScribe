@@ -43,7 +43,7 @@ from src.storage import (
     repo_utterances,
 )
 from src.util import ffmpeg
-from src.util.color import suggest_color
+from src.util.color import norm_hex, suggest_color
 from src.util.ids import new_id
 
 log = get_logger(__name__)
@@ -486,6 +486,22 @@ def _ptag_view(t: repo_project_tags.ProjectTagRow) -> dict[str, Any]:
     return {"id": t.id, "name": t.name, "color": t.color, "count": t.count}
 
 
+def _norm_tag_color(value: str | None) -> str | None:
+    """工程标签颜色规范化：空值 → None（调用方据此走自动配色）。
+
+    与 routes_speakers._norm_color 同一口径：非法色**报错而不是静默换掉** ——
+    颜色是用户在列表上认标签的东西，悄悄替换成别的色比报错更费解。
+    """
+
+    v = str(value or "").strip()
+    if not v:
+        return None
+    out = norm_hex(v)
+    if not out:
+        raise InvalidRequest("颜色格式应为 #RRGGBB（收到：" + v + "）")
+    return out
+
+
 @router.get("/api/project-tags")
 async def list_project_tags(request: Request) -> dict[str, Any]:
     rows = repo_project_tags.list_tags(with_counts=True)
@@ -494,11 +510,12 @@ async def list_project_tags(request: Request) -> dict[str, Any]:
 
 @router.post("/api/project-tags")
 async def create_project_tag(request: Request, body: ProjectTagBody) -> dict[str, Any]:
-    nm = body.name.strip()
+    nm = str(body.name or "").strip()
     if not nm:
         raise InvalidRequest("标签名不能为空")
     before = repo_project_tags.get_tag_by_name(nm)
-    t = repo_project_tags.create_tag(nm, color=body.color)
+    # 不传色 / 传空串 → 由数据层自动配色（挑「离库里已有色最远」的那个）
+    t = repo_project_tags.create_tag(nm, color=_norm_tag_color(body.color) or "")
     if before is None:
         repo_audit.record("project_tag_create", target=t.name, detail="工程标签 " + t.name)
     return ok({"tag": _ptag_view(t), "existed": before is not None})
@@ -509,13 +526,24 @@ async def update_project_tag(request: Request, tid: str, body: ProjectTagBody) -
     t = repo_project_tags.get_tag(tid)
     if t is None:
         raise ProjectNotFound(f"标签不存在：{tid}")
+    # 名字也是三态：没传 = 只改色（前端点色块就只发 color）；传了 = 改名。
+    name: str | None = None
+    if "name" in body.model_fields_set:
+        name = str(body.name or "").strip()
+        if not name:
+            raise InvalidRequest("标签名不能为空")
+    # 颜色三态：没传 = 不动（改名别把颜色抹掉）；传空串 = 重新自动配色；传色值 = 用它。
+    color: str | None = None
+    if "color" in body.model_fields_set:
+        color = _norm_tag_color(body.color) or suggest_color(repo_project_tags.colors_in_use())
     try:
-        updated = repo_project_tags.update_tag(tid, name=body.name, color=body.color)
+        updated = repo_project_tags.update_tag(tid, name=name, color=color)
     except ValueError as exc:      # 改名撞到别的标签 → 400 + 人话
         raise InvalidRequest(str(exc)) from None
-    repo_audit.record(
-        "project_tag_rename", target=str(body.name), detail=f"原「{t.name}」→「{body.name}」"
-    )
+    if name is not None:
+        repo_audit.record("project_tag_rename", target=name, detail=f"原「{t.name}」→「{name}」")
+    if color is not None:
+        repo_audit.record("project_tag_recolor", target=t.name, detail=f"「{t.name}」配色 {color}")
     assert updated is not None
     return ok({"tag": _ptag_view(updated)})
 

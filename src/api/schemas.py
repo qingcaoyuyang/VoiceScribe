@@ -239,7 +239,10 @@ class ProjectTagBody(BaseModel):
     「这个 name 到底写进哪张表」变成隐式约定，改一端容易漏另一端。
     """
 
-    name: str
+    # name 可选（T-233）：PATCH 只改颜色时不该被「name 缺失」拦下 ——
+    # 改色是独立操作（标签管理弹窗里点色块），用户没道理顺带把名字重传一遍。
+    # POST 仍要求有名字，由路由层把关（见 create_project_tag）。
+    name: str | None = None
     color: str = ""
 
 

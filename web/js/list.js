@@ -11,12 +11,18 @@ import {
   STATUS_LABEL, VS, costVisible, dialog, el, fmtDate, fmtDur, fmtSize, initChrome, toast, toastError,
 } from "./api.js";
 import { miniBar } from "./progress.js";
+// 标签配色与声纹用的是同一套引擎（annotate.js 与 src/util/color.py 逐值一致）：
+// 「自动配色」按钮算出来的色 = 后端入库算出来的色，用户不会看到「预览一个色、存完另一个」。
+import { COLOR_CHOICES, suggestColor } from "./annotate.js";
 
 const byId = (id) => document.getElementById(id);
 // view：卡片式(cards) / 清单式(list) / 按日期分组(groups) —— 用户对「工程多起来之后
 // 怎么找」的需求是分场景的：认脸用卡片、比对用清单、回想「上个月那次会」用月份分组。
 // 选择记忆在 localStorage：这是一个偏好，不是每次都要重新做的决定。
 const VIEW_KEY = "vs_project_view";
+// 分组视图里「哪些组被收起来了」也是偏好（用户收起「未打标签」这一堆之后，
+// 不该每次刷新都弹回来）。键名带视图前缀，避免按日期与按标签的同名组互相干扰。
+const COLLAPSE_KEY = "vs_group_collapsed";
 const S = { items: [], status: "", tagFilter: "", tags: [], view: "cards", pollTimer: 0, uploading: 0 };
 
 const STATUS_FILTERS = [
@@ -32,7 +38,18 @@ const VIEWS = [
   { key: "cards", label: "卡片式", icon: "▦" },
   { key: "list", label: "清单式", icon: "☰" },
   { key: "groups", label: "按日期", icon: "🗓" },
+  // T-233：按标签分组。工程多了之后，「同一类事」（某客户 / 某季度）比「同一个月」
+  // 更接近用户脑子里的分类方式 —— 标签本来就是用户自己定的。
+  { key: "tags", label: "按标签", icon: "🏷" },
 ];
+
+/** 视图 → 渲染函数（新增视图只改这两处，别在 render 里堆三元表达式）。 */
+const VIEW_RENDERERS = {
+  cards: cardView,
+  list: listView,
+  groups: groupView,
+  tags: tagGroupView,
+};
 
 function loadView() {
   try {
@@ -90,7 +107,10 @@ function render() {
     ]));
     return;
   }
-  host.replaceChildren(S.view === "list" ? listView() : S.view === "groups" ? groupView() : cardView());
+  // 视图 → 渲染函数查表（新视图只往 VIEW_RENDERERS 里加一项，不会再长出嵌套三元）。
+  // 查不到就回卡片式：localStorage 里可能是旧版遗留的失效键值。
+  const paint = VIEW_RENDERERS[S.view] || cardView;
+  host.replaceChildren(paint());
 }
 
 function cardView() {
@@ -140,6 +160,78 @@ function listView() {
   return wrap;
 }
 
+// ---------------- 分组视图：组头可折叠（日期 / 标签共用一套） ----------------
+//
+// 折叠状态记在 localStorage：用户把「未打标签」这一大堆收起来，是想让它一直收着，
+// 不是「这一次收起来」。键里带分组类型（date/tag），否则「2026年10月」和某个
+// 同名标签会互相带上折叠状态。
+
+function loadCollapsed(kind) {
+  try {
+    const raw = localStorage.getItem(COLLAPSE_KEY);
+    const all = raw ? JSON.parse(raw) : {};
+    const set = all && all[kind];
+    return new Set(Array.isArray(set) ? set.map(String) : []);
+  } catch {
+    return new Set();   // 隐私模式 / 脏数据：当作「都没折叠」，不因此报错
+  }
+}
+
+function saveCollapsed(kind, set) {
+  try {
+    const raw = localStorage.getItem(COLLAPSE_KEY);
+    const all = raw ? JSON.parse(raw) : {};
+    all[kind] = [...set];
+    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(all));
+  } catch { /* 存不下只在本次会话生效 */ }
+}
+
+/**
+ * 一个可折叠的分组（组头 + 组内容）。
+ *
+ * @param {string} kind     分组类型（date / tag / untagged），折叠状态的隔离键
+ * @param {string} key      本组在 kind 内的唯一键
+ * @param {string} title    组头标题
+ * @param {number} count    组内工程数
+ * @param {HTMLElement[]} cards 组内卡片
+ */
+function groupSection(kind, key, title, count, cards) {
+  const collapsed = loadCollapsed(kind);
+  const isFolded = collapsed.has(String(key));
+  const body = el("div", { class: "proj-grid" }, cards);
+  body.hidden = isFolded;
+  const arrow = el("span", { class: "proj-group-arrow", text: isFolded ? "▸" : "▾" });
+  const head = el("div", {
+    class: "proj-group-head" + (isFolded ? " folded" : ""),
+    role: "button",
+    tabindex: "0",
+    title: isFolded ? "展开这一组" : "收起这一组",
+  }, [
+    arrow,
+    el("span", { class: "proj-group-title", text: title }),
+    el("span", { class: "small muted", text: count + " 个工程" }),
+  ]);
+  const toggle = () => {
+    const set = loadCollapsed(kind);
+    if (set.has(String(key))) set.delete(String(key)); else set.add(String(key));
+    saveCollapsed(kind, set);
+    const nowFolded = set.has(String(key));
+    body.hidden = nowFolded;
+    head.classList.toggle("folded", nowFolded);
+    arrow.textContent = nowFolded ? "▸" : "▾";
+    head.title = nowFolded ? "展开这一组" : "收起这一组";
+  };
+  head.addEventListener("click", toggle);
+  head.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+  });
+  return el("div", { class: "proj-group" }, [head, body]);
+}
+
+function cardsOf(items) {
+  return items.map((p) => card(p));
+}
+
 /** 按日期分组（S11）：以「YYYY年M月」为组头，组内仍按时间倒序 —— 回想「上个月那场会」最快的路径。 */
 function groupView() {
   const groups = new Map();
@@ -150,13 +242,51 @@ function groupView() {
   }
   const wrap = el("div", { class: "proj-groups" });
   for (const [key, items] of groups) {
-    wrap.appendChild(el("div", { class: "proj-group-head" }, [
-      el("span", { class: "proj-group-title", text: key }),
-      el("span", { class: "small muted", text: items.length + " 个工程" }),
+    wrap.appendChild(groupSection("date", key, key, items.length, cardsOf(items)));
+  }
+  return wrap;
+}
+
+/**
+ * 按标签分组（T-233）：一个工程挂多个标签 → 在多个组里都出现。
+ *
+ * 这不是 bug 而是刻意的：用户想的是「把这个客户的所有会捞出来」，一个工程同时属于
+ * 「A客户」和「Q4复盘」时，两个组里都该看得到它 —— 只放一组就得替用户决定「算哪个」，
+ * 而那个决定没有正确答案。没有标签的工程归到「未打标签」组（放最后，方便一眼看到
+ * 「还有哪些没归类」）。
+ */
+function tagGroupView() {
+  const byTag = new Map();     // tag_id → {tag, items}
+  const untagged = [];
+  for (const p of S.items) {
+    const tags = p.tags || [];
+    if (!tags.length) { untagged.push(p); continue; }
+    for (const t of tags) {
+      const key = String(t.id);
+      if (!byTag.has(key)) byTag.set(key, { tag: t, items: [] });
+      byTag.get(key).items.push(p);
+    }
+  }
+  const wrap = el("div", { class: "proj-groups" });
+  // 组顺序跟随筛选条上的标签顺序（按名称），用户在两处看到的是同一个序
+  for (const t of S.tags || []) {
+    const hit = byTag.get(String(t.id));
+    if (!hit || !hit.items.length) continue;
+    wrap.appendChild(groupSection("tag", hit.tag.id, hit.tag.name, hit.items.length, cardsOf(hit.items)));
+  }
+  // 兜底：工程上挂的标签不在 S.tags 里（清单拉取失败时用了旧数据）也不能丢
+  for (const [key, hit] of byTag) {
+    if ((S.tags || []).some((t) => String(t.id) === key)) continue;
+    wrap.appendChild(groupSection("tag", hit.tag.id, hit.tag.name, hit.items.length, cardsOf(hit.items)));
+  }
+  if (untagged.length) {
+    wrap.appendChild(groupSection("tag", "__untagged__", "未打标签", untagged.length, cardsOf(untagged)));
+  }
+  if (!wrap.childNodes.length) {
+    wrap.appendChild(el("div", { class: "empty" }, [
+      el("div", { class: "big", text: "🏷" }),
+      el("div", { text: "还没有工程标签 —— 在工程卡片上点「标签」给它打一个，这里就能按标签分组看。" }),
     ]));
-    const grid = el("div", { class: "proj-grid" });
-    for (const p of items) grid.appendChild(card(p));
-    wrap.appendChild(grid);
   }
   return wrap;
 }
@@ -167,10 +297,23 @@ function monthKey(ts) {
   return d.getFullYear() + "年" + (d.getMonth() + 1) + "月";
 }
 
-/** 卡片/清单共用的标签条：点标签即筛选（与声纹库同一交互口径）。 */
+/**
+ * 卡片/清单共用的标签条：点标签即筛选（与声纹库同一交互口径）。
+ *
+ * 自定义标签**不共用状态那颗长椭圆**（.tag）：状态是系统给的、要扫一眼就认出；
+ * 标签是用户自己定的、数量不定。两者同形会让一行里挤满一样的胶囊，分不清哪个是
+ * 状态、哪个是标签。所以标签走 .proj-tag（方角 + 左侧色条），颜色由后端自动分配（T-233）。
+ */
 function tagStrip(p) {
   const bits = (p.tags || []).map((t) => {
-    const c = el("span", { class: "tag", style: { cursor: "pointer" }, text: t.name });
+    const color = String(t.color || "").trim();
+    const c = el("span", {
+      class: "proj-tag",
+      // 颜色通过 CSS 变量下发：前端不写死任何色值，换配色只改后端那一处
+      style: color ? { "--tag-c": color } : {},
+      title: t.name + " · 点一下按这个标签筛选",
+      text: t.name,
+    });
     c.addEventListener("click", (e) => {
       e.stopPropagation();
       S.tagFilter = String(t.id);
@@ -188,8 +331,12 @@ function card(p) {
   node.addEventListener("click", () => { location.href = "/project.html?id=" + encodeURIComponent(p.id); });
 
   const busy = p.status === "processing" || p.status === "created";
-  node.appendChild(el("div", { class: "row", style: { marginBottom: "4px" } }, [
+  // T-233：状态与标签**同一行**（用户原话：「标签应该放在状态的后面，而不是应该单独起一行，
+  // 这样把整个卡片做的太高了」）。标签紧随状态徽标，卡片宽度不够时整体折行 ——
+  // 折行仍比多占一整行高度省空间，且「状态 + 标签」在视觉上还是一组。
+  node.appendChild(el("div", { class: "row proj-head", style: { marginBottom: "4px" } }, [
     el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
+    (p.tags || []).length ? tagStrip(p) : null,
     busy ? el("span", { class: "small muted pulse", text: "阶段 " + (p.last_stage || 1) + "/8" }) : null,
     p.status === "failed" && p.error ? el("span", { class: "small muted", text: String(p.error).slice(0, 42) }) : null,
   ]));
@@ -207,9 +354,6 @@ function card(p) {
     // T-190：金额默认收起（设置页可打开）
     costVisible() && p.cost_yuan ? el("span", { text: "¥" + Number(p.cost_yuan).toFixed(3) }) : null,
   ]));
-  // S11：标签跟在元信息后面（点它即按该标签筛选）。空标签时不占位，卡片保持紧凑。
-  if ((p.tags || []).length) node.appendChild(el("div", { class: "row", style: { gap: "6px", marginTop: "6px" } }, [tagStrip(p)]));
-
   const bar = el("div", {});
   if (busy || p.status === "failed") {
     node.appendChild(bar);
@@ -280,12 +424,15 @@ function renderTagBar() {
   const host = byId("tag-bar");
   if (!host) return;
   const tags = S.tags || [];
-  const chip = (label, value, count, extra = {}) => {
+  // 标签 chip 带上它自己的颜色（后端自动分配的）：筛选条上光看名字认不出「客户A」，
+  // 带色之后与卡片上的标签是同一种视觉，点哪个一眼能找到。
+  const chip = (label, value, count, color = "") => {
     const on = String(S.tagFilter) === String(value);
+    const c = String(color || "").trim();
     return el("span", {
-      class: "chip" + (on ? " on" : ""),
+      class: "chip" + (on ? " on" : "") + (c ? " tag-colored" : ""),
+      style: c ? { "--tag-c": c } : {},
       text: label + (count === undefined || count === null ? "" : " " + count),
-      ...extra,
       onclick: () => {
         S.tagFilter = on ? "" : String(value);
         renderTagBar();
@@ -301,9 +448,10 @@ function renderTagBar() {
     }));
   } else {
     bits.push(chip("全部", "", null));
-    for (const t of tags) bits.push(chip(t.name, t.id, t.count));
+    for (const t of tags) bits.push(chip(t.name, t.id, t.count, t.color));
   }
-  bits.push(el("span", { class: "spacer" }));
+  // 「管理标签」紧跟在标签后面（不再用 spacer 顶到最右）：整条工具栏已经并成一行，
+  // 把它推到行尾要多占一大段空白，反而看不出它管的是「标签」这一栏。
   bits.push(el("button", {
     class: "btn xs ghost", text: "管理标签",
     onclick: () => openTagManageDialog(),
@@ -404,13 +552,55 @@ async function openTagManageDialog() {
   const host = el("div", { class: "spk-list" });
   const newName = el("input", { type: "text", placeholder: "新标签名…", style: { minWidth: "160px" } });
 
+  // 改色：color 传具体色即用户指定，传空串即请后端「按离库内已有色最远」重算。
+  async function applyColor(t, color) {
+    try {
+      const r = await VS.patchProjectTag(t.id, { color });
+      t.color = r.color || color || t.color;
+      toast(color ? "颜色已更新" : "已恢复自动配色", "ok");
+      await refresh({ silent: true });
+      renderRows();
+      renderTagBar();
+    } catch (err) { toastError(err); }
+  }
+
   function renderRows() {
     host.replaceChildren();
     if (!tags.length) {
       host.appendChild(el("div", { class: "small muted", text: "还没有工程标签。" }));
     }
     for (const t of tags) {
-      const input = el("input", { type: "text", value: t.name, style: { flex: "1 1 140px" } });
+      const input = el("input", { type: "text", value: t.name, style: { flex: "1 1 90px", minWidth: "80px" } });
+      // T-228：配色入口。标签色由系统自动分配（后端 suggest_color + 启动时补齐存量），
+      // 但用户看到某个色不称心要能就地改，所以这里给「改色」而不是新建设计时才决定。
+      const swatch = el("span", {
+        class: "swatch tag-swatch",
+        title: "改颜色 / 恢复自动配色",
+        style: { background: t.color || "var(--bg-soft)" },
+      });
+      const palette = el("div", { class: "row tag-palette", hidden: true, style: { gap: "6px", flexWrap: "wrap" } });
+      const paintPalette = () => {
+        palette.replaceChildren();
+        // 第一格恒为「自动配色」：不传具体色，交回后端按「离库内已有色最远」重算。
+        palette.appendChild(el("span", {
+          class: "swatch tag-auto",
+          title: "恢复自动配色（离库内已有色最远）",
+          style: { background: suggestColor(tags.map((x) => x.color).filter(Boolean)) },
+          onclick: async () => { await applyColor(t, ""); },
+        }));
+        for (const c of COLOR_CHOICES.filter((x) => x.toUpperCase() !== String(t.color || "").toUpperCase())) {
+          palette.appendChild(el("span", {
+            class: "swatch",
+            title: c,
+            style: { background: c },
+            onclick: async () => { await applyColor(t, c); },
+          }));
+        }
+      };
+      swatch.addEventListener("click", () => {
+        if (palette.hidden) { paintPalette(); palette.hidden = false; }
+        else palette.hidden = true;
+      });
       const btnRename = el("button", { class: "btn xs", text: "改名" });
       btnRename.addEventListener("click", async () => {
         const nm = String(input.value || "").trim();
@@ -447,9 +637,12 @@ async function openTagManageDialog() {
             })],
         });
       });
-      host.appendChild(el("div", { class: "row" }, [
-        input, el("span", { class: "small muted", text: (t.count || 0) + " 个工程" }), btnRename, btnDel,
+      // 一行放完：色块 + 名字 + 计数 + 改名 + 删除。放不下时靠输入框收缩让位，
+      // 而不是把按钮挤到第二行（弹窗本身不宽，两行会让每组看着像两个标签）。
+      host.appendChild(el("div", { class: "row tag-row" }, [
+        swatch, input, el("span", { class: "small muted", text: (t.count || 0) + " 个工程" }), btnRename, btnDel,
       ]));
+      host.appendChild(palette);
     }
   }
 
