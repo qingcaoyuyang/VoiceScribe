@@ -46,6 +46,9 @@ node_modules/
 research/out/*
 !research/out/.gitkeep
 
+# ===== Graphify 生成产物（可随时重跑；忽略规则见 .graphifyignore）=====
+graphify-out/
+
 # ===== 系统 =====
 .DS_Store
 Thumbs.db

@@ -44,6 +44,7 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "speaker_tags",
     "project_tags",
     "project_tag_links",
+    "glossary",
 )
 
 
@@ -331,7 +332,7 @@ def list_tables() -> list[str]:
 
 
 def check_tables() -> dict[str, bool]:
-    """健康检查用：8 张表是否齐全。"""
+    """健康检查用：EXPECTED_TABLES 中的表是否齐全（与 schema.sql 保持一致）。"""
 
     have = set(list_tables())
     return {t: (t in have) for t in EXPECTED_TABLES}

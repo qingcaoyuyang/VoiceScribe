@@ -4,8 +4,9 @@
 > （sherpa-onnx + CAM++，Mac CPU 本地推理）→ 浏览器里逐字稿与音频双向跟随播放。
 > 单进程、单端口（8787）、SQLite 存储，`./preview.sh` 一键起并开预览、`./stop.sh` 停，不留任何后台服务。
 
-仓库：[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)（私有）· 当前版本 **v0.3.0**
-（界面右上角显示的版本号与 GitHub 上那一版始终一致）。
+仓库：[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)（私有）。
+当前版本以 `src/__init__.py` 的 `__version__` 为唯一事实源；界面右上角与 GitHub Release
+始终读取同一版本号，不在文档里另写一份。
 
 ## 快速开始
 
@@ -92,7 +93,7 @@ uv run python -m src.cli replay <pid>   # 从归档重跑 ④~⑧（零付费）
 uv run python -m src.cli resume <pid>   # 断点续跑
 uv run python -m src.cli costs          # 付费审计
 
-uv run pytest tests -q              # 全量测试（286 条，离线，~45s）
+uv run pytest tests -q              # 全量测试（条数以 --collect-only 为准，离线）
 uv run ruff check src tests scripts # 静态检查
 uv run mypy src                     # 类型检查（strict）
 ```
@@ -145,7 +146,7 @@ docker compose down         # 停止（数据保留在 ./data 卷）
 VoiceScribe/
 ├── src/            # 后端：api（路由）/ pipeline（8 阶段）/ voice（声纹）/ cloud（火山）/ storage
 ├── web/            # 前端：纯 HTML/CSS/JS，无构建步骤，FastAPI 静态托管
-├── tests/          # 286 条测试（离线为主；付费用例打 cloud 标记）
+├── tests/          # 测试集（离线为主；付费用例打 cloud 标记；条数以 --collect-only 为准）
 ├── scripts/        # p4_perf.py 性能对标 / recalibrate.py 阈值复校 / check_no_secrets.py
 ├── docs/           # 00 凭据验证 / 01 架构设计 / 02 全局计划 / 03 MVP 详细计划
 ├── data/           # 运行数据（gitignore）：DB / 工程 / 声纹库 / 模型

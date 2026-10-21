@@ -1,0 +1,17 @@
+# Never graph credential records or local secret material.
+docs/00-凭据与云服务验证报告.md
+.env
+.env.*
+!.env.example
+secrets/
+data/
+logs/
+backups/
+
+# Graph outputs are generated artifacts.
+graphify-out/
+
+# Vendor bundles and local environments add noise without project semantics.
+web/vendor/
+.venv/
+node_modules/

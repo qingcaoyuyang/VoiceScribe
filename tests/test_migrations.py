@@ -7,7 +7,19 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+
+def test_expected_tables_match_schema() -> None:
+    """健康检查的表清单必须与 schema.sql 的建表集合完全一致。"""
+
+    from src.storage import db
+
+    schema = db.SCHEMA_PATH.read_text(encoding="utf-8")
+    schema_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", schema))
+    assert set(db.EXPECTED_TABLES) == schema_tables
+    assert "glossary" in db.EXPECTED_TABLES
 
 
 def test_fresh_db_has_all_migrations(tmp_db: Path) -> None:
