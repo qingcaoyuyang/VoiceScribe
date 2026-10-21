@@ -288,6 +288,34 @@ def decode_pcm16(path: Path, *, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.int16)
 
 
+def decode_window_pcm16(
+    path: Path, start_ms: int, end_ms: int, *, sample_rate: int = SAMPLE_RATE
+) -> np.ndarray:
+    """只解码指定时间窗（声纹单句建档用）。
+
+    与 decode_pcm16 的区别不是「少读几个字节」—— ffmpeg 会按 seek 跳过前面的内容，
+    不会把整段录音先解成 PCM 再切片。长音频反复建档时，这是峰值内存与延迟的关键。
+    """
+
+    start = max(0, int(start_ms))
+    end = max(start + 1, int(end_ms))
+    duration_ms = end - start
+    proc = subprocess.run(
+        [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-ss", f"{start / 1000.0:.3f}", "-t", f"{duration_ms / 1000.0:.3f}",
+            "-i", str(path), "-vn", "-ac", "1", "-ar", str(sample_rate),
+            "-f", "s16le", "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 3200:
+        raise AudioUnsupported(f"音频窗口解码失败：{Path(path).name}")
+    raw = proc.stdout[: len(proc.stdout) - (len(proc.stdout) % 2)]
+    return np.frombuffer(raw, dtype=np.int16)
+
+
 def compute_peaks_sync(
     src: Path, samples: int = 4000, duration_ms: int | None = None
 ) -> list[float]:

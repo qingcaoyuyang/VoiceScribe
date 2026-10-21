@@ -9,7 +9,7 @@ PID_FILE="voicescribe.pid"
 LOG_DIR="logs"
 LOG_FILE="$LOG_DIR/voicescribe.log"
 BOOT_LOG="$LOG_DIR/boot.out"
-PORT="8787"
+PORT="${VS_PORT:-8787}"
 
 # ── 命令预检：先把「本脚本自己要用的命令」找齐，否则后面的报错会误导人 ─────────
 # 典型场景：uv 装在 ~/.local/bin，但从 GUI 快捷方式 / 精简 PATH 的终端里跑本脚本时

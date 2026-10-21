@@ -505,6 +505,10 @@ async def resolve_speaker(
         single = repo_utterances.get(body.utterance_id)
         if single is None or single.project_id != pid:
             raise InvalidRequest(f"逐字稿条目不存在：{body.utterance_id}")
+        if int(single.speaker_raw) != int(raw):
+            raise InvalidRequest(
+                f"句子不属于说话人 {raw}（实际为 {single.speaker_raw}），请刷新后重试"
+            )
         target = [single]
     elif body.only_unnamed:
         # 「说话人 N」卡的作用域：只动这一组里还挂着 NULL 的那批句子，已认名的一句不碰。
@@ -529,9 +533,9 @@ async def resolve_speaker(
     if body.action == "new":
         return ok(_do_new(pid, raw, target, body, st.settings.model_version, only_unnamed))
     if body.action == "unassign":
-        return ok(_do_unassign(pid, raw, target, single is not None))
+        return ok(_do_unassign(pid, raw, target, single is not None, only_unnamed))
     if body.action == "no_need":
-        return ok(_do_no_need(pid, raw, target, single is not None))
+        return ok(_do_no_need(pid, raw, target, single is not None, only_unnamed))
     raise InvalidRequest(f"未知 action：{body.action}")
 
 
@@ -687,7 +691,11 @@ def _do_new(
 
 
 def _do_unassign(
-    pid: str, raw: int, target: list[repo_utterances.UttRow], is_single: bool = False
+    pid: str,
+    raw: int,
+    target: list[repo_utterances.UttRow],
+    is_single: bool = False,
+    only_unnamed: bool = False,
 ) -> dict[str, Any]:
     """撤销认名：组回到 new，关联样本 revoked（TC-050 误判保护）。
 
@@ -701,7 +709,7 @@ def _do_unassign(
     for u in target:
         if u.speaker_id:
             revoked += repo_speakers.revoke_by_utterance(u.id)
-    if is_single:
+    if is_single or only_unnamed:
         for u in target:
             repo_utterances.update_utt(
                 u.id, speaker_id=None, match_state=MatchState.NEW.value,
@@ -716,7 +724,8 @@ def _do_unassign(
         _rebuild_center(osid)
     repo_audit.record(
         "speaker_unassign", target=f"说话人{raw}", project_id=pid,
-        detail=("单句" if is_single else "整组") + f"撤销 {len(target)} 句 · 剔除样本 {revoked}",
+        detail=("单句" if is_single else ("未认名子集" if only_unnamed else "整组"))
+        + f"撤销 {len(target)} 句 · 剔除样本 {revoked}",
     )
     _refresh_status(pid)
     log.info("撤销认名 project=%s raw=%d 单句=%s revoked=%d", pid, raw, is_single, revoked)
@@ -727,7 +736,11 @@ def _do_unassign(
 
 
 def _do_no_need(
-    pid: str, raw: int, target: list[repo_utterances.UttRow], is_single: bool
+    pid: str,
+    raw: int,
+    target: list[repo_utterances.UttRow],
+    is_single: bool,
+    only_unnamed: bool = False,
 ) -> dict[str, Any]:
     """T-202：标「无需识别」—— 旁听者只说了一两句，用户不需要知道他是谁。
 
@@ -751,22 +764,19 @@ def _do_no_need(
         _rebuild_center(osid)
     repo_audit.record(
         "speaker_no_need", target=f"说话人{raw}", project_id=pid,
-        detail=("单句" if is_single else "整组") +
+        detail=("单句" if is_single else ("未认名子集" if only_unnamed else "整组")) +
                f"标无需识别 · {changed} 句 · 剔除样本 {revoked}",
     )
     _refresh_status(pid)
     log.info("无需识别 project=%s raw=%d 句=%d revoked=%d", pid, raw, changed, revoked)
-    return {
-        "action": "no_need", "speaker_raw": raw, "applied": changed,
-        "revoked_samples": revoked,
-    }
+    return {"action": "no_need", "speaker_raw": raw, "applied": changed,
+            "revoked_samples": revoked}
 
 
 def _slice_embed(st: Any, path: Any, start_ms: int, end_ms: int) -> Any:
-    """同步：整段解码 → 按 ms 切片 → 声纹向量。走线程池调用，别堵事件循环。"""
+    """同步：按时间窗解码 → 声纹向量。走线程池调用，别堵事件循环。"""
 
-    pcm = ffmpeg.decode_pcm16(path)
-    return st.extractor.embed_slice(pcm, int(start_ms), int(end_ms))
+    return st.extractor.embed_window(path, int(start_ms), int(end_ms))
 
 
 @router.post("/api/projects/{pid}/utterances/{uid}/enroll")

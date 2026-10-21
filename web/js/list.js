@@ -23,7 +23,11 @@ const VIEW_KEY = "vs_project_view";
 // 分组视图里「哪些组被收起来了」也是偏好（用户收起「未打标签」这一堆之后，
 // 不该每次刷新都弹回来）。键名带视图前缀，避免按日期与按标签的同名组互相干扰。
 const COLLAPSE_KEY = "vs_group_collapsed";
-const S = { items: [], status: "", tagFilter: "", tags: [], view: "cards", pollTimer: 0, uploading: 0 };
+const PAGE_SIZE = 100;
+const S = {
+  items: [], status: "", tagFilter: "", tags: [], view: "cards", pollTimer: 0,
+  uploading: 0, total: 0, loadingMore: false,
+};
 
 const STATUS_FILTERS = [
   { key: "", label: "全部" },
@@ -65,14 +69,26 @@ function saveView(v) {
 
 // ---------------- 列表 ----------------
 
-async function refresh({ silent = false } = {}) {
+async function refresh({ silent = false, append = false, keepLoaded = false } = {}) {
   try {
+    // 静默轮询不能把用户已经「加载更多」出来的页缩回第一页：
+    // 首屏仍是 PAGE_SIZE，之后按已加载数量重取，滚动位置与列表长度保持稳定。
+    const limit = append
+      ? PAGE_SIZE
+      : (keepLoaded ? Math.max(PAGE_SIZE, S.items.length) : PAGE_SIZE);
     const data = await VS.listProjects({
-      limit: 200, status: S.status || undefined, tag: S.tagFilter || undefined,
+      limit,
+      offset: append ? S.items.length : 0,
+      status: S.status || undefined,
+      tag: S.tagFilter || undefined,
     });
-    S.items = data.items || [];
+    const incoming = data.items || [];
+    S.items = append ? [...S.items, ...incoming] : incoming;
+    S.total = Number(data.total || 0);
     render();
-    if (!silent) byId("count").textContent = "共 " + data.total + " 个";
+    byId("count").textContent = S.items.length < S.total
+      ? "已显示 " + S.items.length + " / 共 " + S.total + " 个"
+      : "共 " + S.total + " 个";
     schedulePoll();
   } catch (err) {
     if (!silent) toastError(err);
@@ -87,10 +103,28 @@ async function refresh({ silent = false } = {}) {
   renderTagBar();
 }
 
+/** 追加下一页；筛选变化时 refresh() 会回到 offset=0，不会把旧结果混进来。 */
+async function loadMore(btn) {
+  if (S.loadingMore || S.items.length >= S.total) return;
+  S.loadingMore = true;
+  if (btn) { btn.disabled = true; btn.textContent = "加载中…"; }
+  try {
+    await refresh({ silent: true, append: true });
+  } finally {
+    S.loadingMore = false;
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = "加载更多";
+    }
+  }
+}
+
 /** 有工程在跑 → 2s 轮询；没有就停（不留常驻定时器）。 */
 function schedulePoll() {
   const busy = S.items.some((p) => p.status === "processing" || p.status === "created");
-  if (busy && !S.pollTimer) S.pollTimer = setInterval(() => refresh({ silent: true }), 2000);
+  if (busy && !S.pollTimer) {
+    S.pollTimer = setInterval(() => refresh({ silent: true, keepLoaded: true }), 2000);
+  }
   if (!busy && S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = 0; }
 }
 
@@ -111,6 +145,15 @@ function render() {
   // 查不到就回卡片式：localStorage 里可能是旧版遗留的失效键值。
   const paint = VIEW_RENDERERS[S.view] || cardView;
   host.replaceChildren(paint());
+  if (S.items.length < S.total) {
+    const more = el("button", {
+      class: "btn ghost", type: "button",
+      text: "加载更多（还有 " + (S.total - S.items.length) + " 个）",
+      style: { display: "block", margin: "18px auto 0" },
+    });
+    more.addEventListener("click", () => { void loadMore(more); });
+    host.appendChild(more);
+  }
 }
 
 function cardView() {
@@ -410,7 +453,7 @@ function confirmDelete(p) {
       await VS.deleteProject(p.id, true);
       d.close();
       toast("已删除", "ok");
-      await refresh({ silent: true });
+      await refresh({ silent: true, keepLoaded: true });
     } catch (err) { toastError(err); btnDel.disabled = false; }
   });
 }
@@ -429,8 +472,9 @@ function renderTagBar() {
   const chip = (label, value, count, color = "") => {
     const on = String(S.tagFilter) === String(value);
     const c = String(color || "").trim();
-    return el("span", {
+    return el("button", {
       class: "chip" + (on ? " on" : "") + (c ? " tag-colored" : ""),
+      type: "button", "aria-pressed": on ? "true" : "false",
       style: c ? { "--tag-c": c } : {},
       text: label + (count === undefined || count === null ? "" : " " + count),
       onclick: () => {
@@ -465,8 +509,9 @@ function renderViewBar() {
   if (!host) return;
   host.replaceChildren(
     el("span", { class: "small muted", text: "视图：" }),
-    ...VIEWS.map((v) => el("span", {
+    ...VIEWS.map((v) => el("button", {
       class: "chip" + (S.view === v.key ? " on" : ""),
+      type: "button", "aria-pressed": S.view === v.key ? "true" : "false",
       text: v.icon + " " + v.label,
       onclick: () => {
         S.view = v.key;
@@ -495,8 +540,10 @@ async function openTagDialog(p) {
   function renderChips() {
     host.replaceChildren(...tags.map((t) => {
       const on = picked.has(String(t.id));
-      const c = el("span", {
-        class: "chip" + (on ? " on" : ""), text: t.name + (on ? " ✓" : ""),
+      const c = el("button", {
+        class: "chip" + (on ? " on" : ""), type: "button",
+        "aria-pressed": on ? "true" : "false",
+        text: t.name + (on ? " ✓" : ""),
         onclick: () => { if (on) picked.delete(String(t.id)); else picked.add(String(t.id)); renderChips(); },
       });
       return c;
@@ -537,7 +584,7 @@ async function openTagDialog(p) {
       p.tags = res.tags || [];
       d.close();
       toast("标签已更新", "ok");
-      await refresh({ silent: true });
+      await refresh({ silent: true, keepLoaded: true });
     } catch (err) { toastError(err); btnSave.disabled = false; }
   });
   renderChips();
@@ -558,7 +605,7 @@ async function openTagManageDialog() {
       const r = await VS.patchProjectTag(t.id, { color });
       t.color = r.color || color || t.color;
       toast(color ? "颜色已更新" : "已恢复自动配色", "ok");
-      await refresh({ silent: true });
+      await refresh({ silent: true, keepLoaded: true });
       renderRows();
       renderTagBar();
     } catch (err) { toastError(err); }
@@ -609,7 +656,7 @@ async function openTagManageDialog() {
           await VS.patchProjectTag(t.id, { name: nm });
           t.name = nm;
           toast("已改名", "ok");
-          await refresh({ silent: true });
+          await refresh({ silent: true, keepLoaded: true });
           renderRows();
         } catch (err) { toastError(err); }
       });
@@ -631,7 +678,7 @@ async function openTagManageDialog() {
                   toast("已删除标签", "ok");
                   renderRows();
                   renderTagBar();
-                  await refresh({ silent: true });
+                  await refresh({ silent: true, keepLoaded: true });
                 } catch (err) { toastError(err); }
               },
             })],
@@ -673,10 +720,20 @@ async function openTagManageDialog() {
 async function openMergeDialog() {
   let items;
   try {
-    // 不用 S.items —— 它受当前状态筛选影响，合并要能看到全库
-    const data = await VS.listProjects({ limit: 200 });
-    items = (data.items || []).filter(
-      (p) => p.source_kind !== "empty" && p.duration_ms && p.status !== "processing" && p.status !== "created",
+    // 不用 S.items —— 它受当前状态筛选与分页影响，合并要能看到全库。
+    // 逐页拉到 total 为止，避免第 201 个以后永远无法参与合并。
+    const all = [];
+    let total = Infinity;
+    while (all.length < total) {
+      const data = await VS.listProjects({ limit: PAGE_SIZE, offset: all.length });
+      const batch = data.items || [];
+      all.push(...batch);
+      total = Number(data.total || 0);
+      if (!batch.length) break;
+    }
+    items = all.filter(
+      (p) => p.source_kind !== "empty" && p.duration_ms &&
+        p.status !== "processing" && p.status !== "created",
     );
   } catch (err) { toastError(err); return; }
   if (items.length < 2) {
@@ -790,28 +847,66 @@ async function uploadFiles(files) {
   if (!list.length) return;
   const note = byId("queue-note");
   note.classList.remove("hidden");
+  const controller = new AbortController();
+  const cancel = el("button", {
+    class: "btn xs ghost", type: "button", text: "取消剩余上传",
+    style: { marginLeft: "10px" },
+  });
+  cancel.addEventListener("click", () => {
+    controller.abort();
+    cancel.disabled = true;
+    cancel.textContent = "正在取消…";
+  });
   let okN = 0;
   let failN = 0;
-  for (const f of list) {
+  for (let i = 0; i < list.length; i++) {
+    if (controller.signal.aborted) break;
+    const f = list[i];
     S.uploading += 1;
-    note.textContent = "正在上传 " + f.name + "（" + fmtSize(f.size) + "）… " +
-      (list.length > 1 ? "[" + S.uploading + "/" + list.length + "]" : "");
+    const progress = el("span", { text: "0%" });
+    note.replaceChildren(
+      el("span", {
+        text: "正在上传 " + f.name + "（" + fmtSize(f.size) + "）… " +
+          (list.length > 1 ? "[" + (i + 1) + "/" + list.length + "] " : ""),
+      }),
+      progress,
+      cancel,
+    );
     try {
-      // 并发上传：接口本身不阻塞（TC-040），但进度条更新更友好，所以顺序提交
-      await VS.createProject(buildForm(f));
+      // 顺序提交：每建一个工程就立即入队；同一时刻只占一个上传带宽，
+      // 但进度、取消、超时和失败重试都在单个文件粒度上可见。
+      await VS.createProjectUpload(buildForm(f), {
+        signal: controller.signal,
+        timeoutMs: Math.max(120_000, Math.ceil(f.size / (256 * 1024)) * 1000),
+        onProgress: ({ ratio, loaded, total }) => {
+          progress.textContent = ratio === null
+            ? fmtSize(loaded)
+            : Math.round(ratio * 100) + "%（" + fmtSize(loaded) + " / " + fmtSize(total) + "）";
+        },
+      });
       okN += 1;
     } catch (err) {
+      if (controller.signal.aborted) break;
       failN += 1;
-      toastError(new Error((f.name + "：" + (err && err.message ? err.message : err))));
+      toastError(new Error(f.name + "：" + ((err && err.message) || err)));
     } finally {
       S.uploading -= 1;
     }
   }
-  note.textContent = failN
-    ? "上传完成：" + okN + " 个成功、" + failN + " 个失败（失败原因见右下角提示）"
-    : "已创建 " + okN + " 个工程，正在排队处理 —— 点卡片可看 8 阶段实时进度。";
-  toast(failN ? okN + " 个已创建，" + failN + " 个失败" : okN + " 个工程已创建并开始处理", failN ? "error" : "ok");
-  await refresh({ silent: true });
+  const cancelled = controller.signal.aborted;
+  note.textContent = cancelled
+    ? "上传已取消：已完成 " + okN + " 个；未开始的文件没有创建工程。"
+    : failN
+      ? "上传完成：" + okN + " 个成功、" + failN + " 个失败（失败原因见右下角提示；" +
+        "可在已创建的工程上重新导入音频，不会重复建工程）"
+      : "已创建 " + okN + " 个工程，正在排队处理 —— 点卡片可看 8 阶段实时进度。";
+  toast(
+    cancelled
+      ? "已取消剩余上传（已完成 " + okN + " 个）"
+      : (failN ? okN + " 个已创建，" + failN + " 个失败" : okN + " 个工程已创建并开始处理"),
+    cancelled || failN ? "error" : "ok",
+  );
+  await refresh({ silent: true, keepLoaded: true });
   setTimeout(() => note.classList.add("hidden"), 9000);
 }
 
@@ -820,11 +915,23 @@ async function importFile(file) {
   try {
     const fd = new FormData();
     fd.append("file", file);
-    const res = await VS.importProject(fd);
+    const note = byId("queue-note");
+    note.classList.remove("hidden");
+    note.textContent = "正在导入 " + file.name + "（" + fmtSize(file.size) + "）… 0%";
+    const res = await VS.importProject(fd, {
+      timeoutMs: Math.max(120_000, Math.ceil(file.size / (256 * 1024)) * 1000),
+      onProgress: ({ ratio, loaded, total }) => {
+        note.textContent = "正在导入 " + file.name + " … " + (ratio === null
+          ? fmtSize(loaded)
+          : Math.round(ratio * 100) + "%（" + fmtSize(loaded) + " / " + fmtSize(total) + "）");
+      },
+    });
     // 后端给的是**个数**（len(name_to_id)），不是数组 —— 早先这里写成 .length 拿不到值
     const n = res && res.imported_speakers ? Number(res.imported_speakers) : 0;
     toast("导入成功" + (n ? "，同时导入 " + n + " 个声纹档案" : ""), "ok");
-    await refresh({ silent: true });
+    note.textContent = "导入完成：" + file.name;
+    setTimeout(() => note.classList.add("hidden"), 5000);
+    await refresh({ silent: true, keepLoaded: true });
   } catch (err) { toastError(err); }
 }
 
@@ -878,8 +985,9 @@ function wireUpload() {
 
 function wireFilters() {
   const host = byId("status-filter");
-  host.replaceChildren(...STATUS_FILTERS.map((f) => el("span", {
+  host.replaceChildren(...STATUS_FILTERS.map((f) => el("button", {
     class: "chip" + (S.status === f.key ? " on" : ""),
+    type: "button", "aria-pressed": S.status === f.key ? "true" : "false",
     text: f.label,
     onclick: () => { S.status = f.key; wireFilters(); refresh(); },
   })));

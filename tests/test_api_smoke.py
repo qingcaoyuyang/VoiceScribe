@@ -24,6 +24,7 @@ import wave
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote
 
@@ -169,6 +170,24 @@ def test_health_all_green(client: TestClient) -> None:
     # H6：健康检查绝不回凭据明文
     blob = json.dumps(d, ensure_ascii=False)
     assert FAKE_KEY not in blob and FAKE_AK not in blob and FAKE_SK not in blob
+
+
+def test_health_checks_tables_once(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """健康检查只做一次表完整性查询，避免每次探针都重复扫表。"""
+
+    calls = 0
+    real = db.check_tables
+
+    def _count() -> dict[str, bool]:
+        nonlocal calls
+        calls += 1
+        return real()
+
+    monkeypatch.setattr(db, "check_tables", _count)
+    d = client.get("/api/health").json()
+    assert d["status"] == "ok" and calls == 1
 
 
 def test_health_never_leaks_credentials(client: TestClient, env: dict[str, Any]) -> None:
@@ -322,6 +341,37 @@ def test_upload_accepts_chinese_filename_with_spaces(client: TestClient, env: di
         st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
 
 
+def test_upload_rolls_back_db_and_directory_when_enqueue_fails(
+    client: TestClient, env: dict[str, Any]
+) -> None:
+    """建工程后入队失败：DB 行和工程目录都不能留下。"""
+
+    st = client.app.state.vs
+    real_enqueue = st.orchestrator.enqueue
+    before = {p["id"] for p in _data(client.get("/api/projects?limit=500"))["items"]}
+
+    async def _fail_enqueue(project_id: str, **kw: Any) -> str:
+        raise RuntimeError("queue unavailable")
+
+    st.orchestrator.enqueue = _fail_enqueue  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            client.post(
+                "/api/projects",
+                files={"file": ("rollback.wav", _silent_wav(0.3), "audio/wav")},
+            )
+    finally:
+        st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
+
+    after = {p["id"] for p in _data(client.get("/api/projects?limit=500"))["items"]}
+    assert after == before
+    new_dirs = [
+        p for p in (Path(env["data_dir"]) / "projects").iterdir()
+        if p.is_dir() and p.name not in before
+    ]
+    assert new_dirs == [], f"入队失败后遗留工程目录：{new_dirs}"
+
+
 def test_project_soft_delete_marks_archived(client: TestClient, pid: str) -> None:
     """TC-027/TC-060：hard=false 只改状态，逐字稿与声纹关联全部保留。"""
 
@@ -385,6 +435,24 @@ def test_transcript_full_and_karaoke(client: TestClient, pid: str) -> None:
     # 时间线单调（同一 speaker 内不回跳）
     starts = [u["start_ms"] for u in d["utterances"]]
     assert starts == sorted(starts), "逐字稿必须按音频时间线排序"
+
+
+def test_transcript_degrades_instead_of_failing_when_over_full_limit(
+    client: TestClient, pid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超过整页上限时只返回前 N 句并明确标注，不让工程详情整体失败。"""
+
+    from src.api import routes_transcript
+
+    monkeypatch.setattr(routes_transcript, "MAX_FULL_TRANSCRIPT", 10)
+    r = client.get(f"/api/projects/{pid}/transcript")
+    assert r.status_code == 200, r.text
+    d = _data(r)
+    assert d["degraded"] is True
+    assert d["total"] == UTTERANCES
+    assert d["loaded"] == 10 and len(d["utterances"]) == 10
+    assert d["limit"] == 10
+    assert d["utterances"][0]["seq"] == 0
 
 
 def test_transcript_without_words(client: TestClient, pid: str) -> None:
@@ -565,6 +633,8 @@ def test_segment_slice_fast_and_validated(client: TestClient, pid: str) -> None:
     assert _err(bad)["error_code"] == "INVALID_REQUEST"
     rev = client.get(f"/api/projects/{pid}/segment?start=9000&end=1000")
     assert rev.status_code == 400
+    neg = client.get(f"/api/projects/{pid}/segment?start=-1&end=1000")
+    assert neg.status_code == 400
     long = client.get(f"/api/projects/{pid}/segment?start=0&end=200000")
     assert long.status_code == 400
     assert "120" in _err(long)["message"]
@@ -707,6 +777,44 @@ def test_resolve_rejects_bad_input(client: TestClient, pid: str) -> None:
 
     # 关卡必须真的挡住：一个人都没建出来
     assert _data(client.get("/api/speakers"))["total"] == 0
+
+
+def test_resolve_rejects_utterance_from_another_speaker_group(
+    client: TestClient, pid: str
+) -> None:
+    """单句 resolve 的 URL raw 与 body uid 必须属于同一组，否则会改错人的句子。"""
+
+    other = repo_utterances.rows_by_speaker_raw(pid, 2)[0]
+    before = repo_utterances.get(other.id)
+    assert before is not None
+
+    r = client.post(
+        f"/api/projects/{pid}/speakers/1/resolve",
+        json={
+            "action": "unassign",
+            "apply_all": False,
+            "utterance_id": other.id,
+        },
+    )
+    assert r.status_code == 400, r.text
+    err = _err(r)
+    assert err["error_code"] == "INVALID_REQUEST"
+    assert "不属于说话人 1" in err["message"]
+    assert "实际为 2" in err["message"]
+
+    after = repo_utterances.get(other.id)
+    assert after is not None
+    assert (
+        after.speaker_id,
+        after.match_state,
+        bool(after.corrected),
+        after.speaker_raw,
+    ) == (
+        before.speaker_id,
+        before.match_state,
+        bool(before.corrected),
+        before.speaker_raw,
+    ), "校验失败时不得改动任何句子"
 
 
 def test_resolve_new_enrolls_and_rejects_duplicate_name(client: TestClient, pid: str) -> None:
@@ -1360,6 +1468,43 @@ def test_costs_summary_counts_reuse_not_payment(client: TestClient) -> None:
     assert d["calls"] == d["paid_calls"] and d["reused"] == d["reused_archive_calls"]
     assert d["month_total_yuan"] == 0.0 and d["month_llm_calls"] == 0
     assert d["monthly_budget_yuan"] == 0.0 and d["over_budget"] is False
+
+
+def test_tos_cleanup_walks_all_project_pages(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TOS 清理必须翻完所有工程，不能只处理第一页。"""
+
+    from src.api import routes_settings
+    from src.cloud import tos_client
+
+    calls: list[int] = []
+
+    def _list_projects(*args: Any, **kw: Any) -> list[Any]:
+        offset = int(kw.get("offset", args[1] if len(args) > 1 else 0))
+        calls.append(offset)
+        limit = int(kw.get("limit", 500))
+        if offset >= limit:
+            return [SimpleNamespace(id=f"p{offset}", tos_cleaned=False)]
+        return [
+            SimpleNamespace(id=f"p{offset + i}", tos_cleaned=False)
+            for i in range(limit)
+        ]
+
+    class _Tos:
+        def __init__(self, *args: Any, **kw: Any) -> None:
+            pass
+
+        async def delete(self, key: str) -> bool:
+            return True
+
+    monkeypatch.setattr(routes_settings.repo_projects, "list_projects", _list_projects)
+    monkeypatch.setattr(routes_settings.repo_projects, "latest_task", lambda pid: None)
+    monkeypatch.setattr(routes_settings.repo_projects, "update_project", lambda *a, **k: None)
+    monkeypatch.setattr(tos_client, "TosClient", _Tos)
+    r = client.post("/api/settings/tos-cleanup")
+    assert r.status_code == 200
+    assert calls == [0, 500]
 
 
 # ================= P5：导出 / 导入（放最后：会新建工程）=================

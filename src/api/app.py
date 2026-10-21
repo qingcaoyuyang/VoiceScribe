@@ -218,22 +218,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.warning("业务异常 path=%s code=%s msg=%s", request.url.path, exc.error_code, exc.message)
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
-    @app.exception_handler(UnsafeProjectId)
-    async def _bad_pid(request: Request, exc: UnsafeProjectId) -> JSONResponse:
-        """工程 id 长得不像 id（含 .. / 分隔符）→ 404，而不是 500。
-
-        对调用方而言这与「工程不存在」无法区分、也不需要区分：路径参数本来就该是
-        new_id() 生成的 hex。回 404 而不是 400，是为了不暴露「这个 id 被特殊处理了」。
-        """
-
-        log.warning("非法工程 id path=%s err=%s", request.url.path, exc)
-        return JSONResponse(status_code=404, content={
-            "ok": False,
-            "error_code": str(ErrorCode.PROJECT_NOT_FOUND),
-            "message": "工程不存在",
-            "retryable": False,
-            "detail": {},
-        })
     @app.exception_handler(CryptoError)
     async def _crypto_error(request: Request, exc: CryptoError) -> JSONResponse:
         """T-183：主密钥不可用时说人话 —— 用户能做的是恢复钥匙串或 data/.keyfile。"""
@@ -279,10 +263,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         st: AppState | None = getattr(app.state, "vs", None)
         cur_settings = st.settings if st else s
         model_ok = cur_settings.model_path.exists()
-        tables_ok = all(db.check_tables().values()) if db_ok() else False
+        try:
+            tables_ok = all(db.check_tables().values())
+        except Exception:
+            tables_ok = False
         ffv = _ffmpeg_version()
         queue = st.orchestrator.snapshot_all() if st else {}
-        healthy = bool(model_ok and tables_ok and ffv)
+        crypto_ok = bool(getattr(st, "crypto_ok", True))
+        healthy = bool(model_ok and tables_ok and ffv and crypto_ok)
         return {
             "status": "ok" if healthy else "degraded",
             "version": VS_VERSION,
@@ -302,14 +290,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "credentials_configured": bool(
                 cur_settings.speech_api_key and cur_settings.tos_ak and cur_settings.tos_bucket
             ),
+            "crypto": crypto_ok,
+            "crypto_error": "" if crypto_ok else "主密钥不可用；声纹与 Provider 写入已禁用",
             "queue": queue,
         }
-
-    def db_ok() -> bool:
-        try:
-            return all(db.check_tables().values())
-        except Exception:
-            return False
 
     for router in (
         routes_projects.router,

@@ -161,7 +161,9 @@ def test_quota_detection() -> None:
     assert isinstance(cloud_error("42900001", ""), CloudQuotaExceeded)
     assert isinstance(cloud_error("45000007", "服务端处理失败"), CloudError)
     assert cloud_error("42900001", "").retryable is False
-    assert CloudError("45000007").retryable is True
+    # 未知/参数类云端状态按永久错误处理：只有网络抖动与 5xx 才值得退避。
+    assert CloudError("45000007").retryable is False
+    assert CloudError("55000001").retryable is True
 
 
 # ---------------- T-154 诊断包（TC-177） ----------------

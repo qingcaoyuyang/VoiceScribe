@@ -99,7 +99,59 @@ def _open_import_zip(raw: bytes) -> zipfile.ZipFile:
     total = sum(i.file_size for i in infos)
     if total > MAX_IMPORT_UNCOMPRESSED_BYTES:
         raise ImportTooLarge(uncompressed_bytes=total)
+    zf._vs_entry_count = len(infos)  # type: ignore[attr-defined]
+    zf._vs_uncompressed_used = 0  # type: ignore[attr-defined]
     return zf
+
+
+def _charge_uncompressed(zf: zipfile.ZipFile, size: int) -> int:
+    """累计本次导入**实际**解压的字节数，防止伪造 header 的 zip bomb。"""
+
+    used = int(getattr(zf, "_vs_uncompressed_used", 0)) + int(size)
+    if used > MAX_IMPORT_UNCOMPRESSED_BYTES:
+        raise ImportTooLarge(uncompressed_bytes=used)
+    zf._vs_uncompressed_used = used  # type: ignore[attr-defined]
+    return used
+
+
+def _read_zip_member_limited(zf: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """流式读取 zip 成员并累计**实际**解压字节，防伪造 header 的 zip bomb。"""
+
+    out = bytearray()
+    with zf.open(name) as src:
+        while True:
+            chunk = src.read(CHUNK)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > limit:
+                raise ImportTooLarge(uncompressed_bytes=len(out) + len(chunk))
+            _charge_uncompressed(zf, len(chunk))
+            out.extend(chunk)
+    return bytes(out)
+
+
+def _copy_zip_member_limited(
+    zf: zipfile.ZipFile, name: str, dst: Path, limit: int
+) -> int:
+    """把 zip 成员流式写到目标文件；超限或写入失败时不留半截文件。"""
+
+    written = 0
+    try:
+        with zf.open(name) as src, dst.open("wb") as out:
+            while True:
+                chunk = src.read(CHUNK)
+                if not chunk:
+                    break
+                if written + len(chunk) > limit:
+                    raise ImportTooLarge(uncompressed_bytes=written + len(chunk))
+                _charge_uncompressed(zf, len(chunk))
+                out.write(chunk)
+                written += len(chunk)
+    except Exception:
+        with contextlib.suppress(OSError):
+            dst.unlink(missing_ok=True)
+        raise
+    return written
 
 
 async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) -> int:
@@ -215,15 +267,22 @@ async def create_project(
 
     kind = "video" if ext in ffmpeg.VIDEO_EXTS else "audio"
     disp = name or Path(file.filename or pid).stem
-    row = repo_projects.create_project(
-        pid=pid,
-        name=disp,
-        source_path=f"{pid}/source.{ext}",
-        source_kind=kind,
-        source_ext=ext,
-        size_bytes=written,
-    )
-    tid = await st.orchestrator.enqueue(pid)
+    try:
+        row = repo_projects.create_project(
+            pid=pid,
+            name=disp,
+            source_path=f"{pid}/source.{ext}",
+            source_kind=kind,
+            source_ext=ext,
+            size_bytes=written,
+        )
+        tid = await st.orchestrator.enqueue(pid)
+    except Exception:
+        # 文件已写、DB 或入队失败：删库行与目录，避免列表出现打不开的孤儿工程。
+        with contextlib.suppress(Exception):
+            repo_projects.delete_project(pid, hard=True)
+        pf.destroy()
+        raise
     log.info("上传建工程 project=%s name=%s ext=%s size=%d task=%s", pid, disp, ext, written, tid)
     return ok({"project": _project_view(row), "task_id": tid})
 
@@ -292,15 +351,26 @@ async def import_audio(
         _discard_partial(pf, ext)
         raise
 
-    repo_projects.update_project(
-        pid,
-        source_path=f"{pid}/source.{ext}",
-        source_kind="video" if ext in ffmpeg.VIDEO_EXTS else "audio",
-        source_ext=ext,
-        size_bytes=written,
-    )
-    repo_projects.set_status(pid, "created", error=None)
-    tid = await st.orchestrator.enqueue(pid)
+    try:
+        repo_projects.update_project(
+            pid,
+            source_path=f"{pid}/source.{ext}",
+            source_kind="video" if ext in ffmpeg.VIDEO_EXTS else "audio",
+            source_ext=ext,
+            size_bytes=written,
+        )
+        repo_projects.set_status(pid, "created", error=None)
+        tid = await st.orchestrator.enqueue(pid)
+    except Exception:
+        # 保留空工程本身（用户刚建的），但把文件与状态恢复成可重试的 empty。
+        _discard_partial(pf, ext)
+        with contextlib.suppress(Exception):
+            repo_projects.update_project(
+                pid, source_path=f"{pid}/pending", source_kind="empty",
+                source_ext="", size_bytes=0,
+            )
+            repo_projects.set_status(pid, "empty", clear_error=True)
+        raise
     log.info("空工程导入音频 project=%s ext=%s size=%d task=%s", pid, ext, written, tid)
     return ok({"project": _project_view(_proj(pid)), "task_id": tid})
 
@@ -604,7 +674,8 @@ def _jsonl_lines(zf: zipfile.ZipFile, name: str) -> list[str]:
 
     if name not in zf.namelist():
         return []
-    return [ln for ln in zf.read(name).decode("utf-8").splitlines() if ln.strip()]
+    raw = _read_zip_member_limited(zf, name, MAX_IMPORT_UNCOMPRESSED_BYTES)
+    return [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
 
 
 def _restore_gender(raw: Any) -> str:
@@ -631,11 +702,21 @@ def _restore_speakers(
     """
 
     name_to_id: dict[str, str] = {}
-    for line in _jsonl_lines(zf, "speakers.jsonl"):
-        s = json.loads(line)
+    for lineno, line in enumerate(_jsonl_lines(zf, "speakers.jsonl"), 1):
+        try:
+            s = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise AudioUnsupported(
+                f"speakers.jsonl 第 {lineno} 行不是合法 JSON（{exc.msg}）"
+            ) from None
         nm = str(s["name"])
         existing = repo_speakers.get_speaker_by_name(nm)
         if existing is not None:
+            if existing.model_version != str(s.get("model_version") or model_version):
+                raise AudioUnsupported(
+                    f"声纹档案「{nm}」的模型版本与当前库不一致，"
+                    "请改名后导入或先重算声纹库"
+                )
             name_to_id[str(s["id"])] = existing.id
             continue
         center = repo_speakers.blob_to_emb(base64.b64decode(s["center_b64"]))
@@ -674,8 +755,13 @@ def _restore_utterances(
     """还原逐字稿行；包内 speaker_id 映射成本库 id，映不到就置空（宁可待确认也别错认）。"""
 
     rows: list[repo_utterances.UttRow] = []
-    for line in _jsonl_lines(zf, "utterances.jsonl"):
-        u = json.loads(line)
+    for lineno, line in enumerate(_jsonl_lines(zf, "utterances.jsonl"), 1):
+        try:
+            u = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise AudioUnsupported(
+                f"utterances.jsonl 第 {lineno} 行不是合法 JSON（{exc.msg}）"
+            ) from None
         emb = base64.b64decode(u["embedding_b64"]) if u.get("embedding_b64") else None
         sid = u.get("speaker_id")
         rows.append(repo_utterances.UttRow(
@@ -805,7 +891,9 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
     try:
         zf = _open_import_zip(raw)
         names = set(zf.namelist())
-        manifest = json.loads(zf.read("manifest.json"))
+        manifest = json.loads(
+            _read_zip_member_limited(zf, "manifest.json", MAX_IMPORT_UNCOMPRESSED_BYTES)
+        )
         if manifest.get("kind") != "voicescribe-project":
             raise ValueError("不是 VoiceScribe 工程包")
     except (KeyError, ValueError, json.JSONDecodeError) as exc:
@@ -823,13 +911,29 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
         if audio_entry:
             # 一律还原成 source.<ext>：mp3/wav/m4a 会被 ingest 判定为「原件直用」
             restored = pf.source_path(audio_entry.rsplit(".", 1)[-1])
-            restored.write_bytes(zf.read(audio_entry))
+            _copy_zip_member_limited(
+                zf, audio_entry, restored, MAX_IMPORT_UNCOMPRESSED_BYTES
+            )
         if "asr_raw.json" in names:
-            pf.asr_raw.write_bytes(zf.read("asr_raw.json"))
+            pf.asr_raw.write_bytes(
+                _read_zip_member_limited(zf, "asr_raw.json", MAX_IMPORT_UNCOMPRESSED_BYTES)
+            )
         if "transcript.json" in names:
-            pf.write_json(pf.transcript, json.loads(zf.read("transcript.json")))
+            pf.write_json(
+                pf.transcript,
+                json.loads(
+                    _read_zip_member_limited(
+                        zf, "transcript.json", MAX_IMPORT_UNCOMPRESSED_BYTES
+                    )
+                ),
+            )
         if "meta.json" in names:
-            pf.write_json(pf.meta, json.loads(zf.read("meta.json")))
+            pf.write_json(
+                pf.meta,
+                json.loads(
+                    _read_zip_member_limited(zf, "meta.json", MAX_IMPORT_UNCOMPRESSED_BYTES)
+                ),
+            )
 
         name_to_id = _restore_speakers(zf, pid, st.settings.model_version, created_speakers)
 
@@ -861,17 +965,21 @@ async def import_project(request: Request, file: UploadFile = File(...)) -> dict
         pkg_terms = manifest.get("glossary")
         if isinstance(pkg_terms, list) and pkg_terms:
             repo_glossary.add_terms([str(t) for t in pkg_terms])
+        play_path = pf.play_audio()
+        if play_path is not None and play_path.exists():
+            info = await ffmpeg.probe(play_path)
+            repo_projects.update_project(
+                pid, duration_ms=info.duration_ms,
+                sample_rate=info.sample_rate, channels=info.channels,
+            )
+        counts = repo_utterances.match_state_counts(pid)
+        pending = counts.get("candidate", 0) + counts.get("new", 0)
+        repo_projects.set_status(
+            pid, "completed_need_review" if pending else "completed_named"
+        )
     except Exception:
         _rollback_import(pid, pf, created_speakers)
         raise
-    repo_projects.set_status(pid, "completed_named")
-    play_path = pf.play_audio()
-    if play_path is not None and play_path.exists():
-        info = await ffmpeg.probe(play_path)
-        repo_projects.update_project(
-            pid, duration_ms=info.duration_ms,
-            sample_rate=info.sample_rate, channels=info.channels,
-        )
     log.info("导入工程 project=%s 句数=%d 声纹=%d", pid, len(new_rows), len(name_to_id))
     return ok({
         "project": _project_view(_proj(pid), with_stats=True),

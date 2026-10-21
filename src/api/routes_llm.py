@@ -18,7 +18,7 @@ from src.api.schemas import ProviderBody, ProviderTestBody, ok, vs
 from src.llm import prompts, registry
 from src.llm.client import chat, list_models
 from src.logging_setup import get_logger
-from src.pipeline.errors import InvalidRequest, LlmError, ProviderNotFound
+from src.pipeline.errors import InvalidRequest, LlmError, ProviderInUse, ProviderNotFound
 from src.storage import repo_llm
 
 log = get_logger(__name__)
@@ -74,7 +74,9 @@ async def create_provider(request: Request, body: ProviderBody) -> dict[str, Any
     if body.reasoning_effort is not None:
         extra["reasoning_effort"] = body.reasoning_effort.strip()
     if body.extra_headers is not None:
-        extra["extra_headers"] = (body.extra_headers or "{}").strip() or "{}"
+        raw_headers = (body.extra_headers or "{}").strip() or "{}"
+        registry.validate_extra_headers(raw_headers)
+        extra["extra_headers"] = raw_headers
     if body.price_in is not None:
         extra["price_in"] = float(body.price_in)
     if body.price_out is not None:
@@ -117,6 +119,8 @@ async def update_provider(request: Request, pid: str, body: ProviderBody) -> dic
             text = str(v).strip()
             if k in REQUIRED_ON_CREATE and not text:
                 raise InvalidRequest(f"{k} 不能为空")
+            if k == "extra_headers":
+                registry.validate_extra_headers(text or "{}")
             fields[k] = _check_url(text) if k == "base_url" else (text or "{}")
     for k in NUM_FIELDS:
         v = getattr(body, k)
@@ -138,11 +142,24 @@ async def update_provider(request: Request, pid: str, body: ProviderBody) -> dic
 
 
 @router.delete("/api/llm/providers/{pid}")
-async def delete_provider(request: Request, pid: str) -> dict[str, Any]:
+async def delete_provider(request: Request, pid: str, force: bool = False) -> dict[str, Any]:
+    """删除 Provider。被纪要或画像明确引用时先返回 409，确认后才允许级联改配置。
+
+    删除不会抹掉历史调用记录，但已有纪要再次补跑会回落到默认 Provider；
+    画像的 requested_provider_id 失效时也会回落。把影响范围先告诉用户，
+    比作业跑到一半才报「Provider 不存在」更可控。
+    """
+
+    refs = repo_llm.provider_references(pid)
+    if refs["total"] and not force:
+        raise ProviderInUse(
+            f"这个 Provider 仍被 {refs['notes']} 条纪要、{refs['profiles']} 份画像引用。"
+            "删除后这些资产会回落到默认 Provider；确认继续请带 force=true。",
+        )
     if not repo_llm.delete_provider(pid):
         raise ProviderNotFound(f"Provider 不存在：{pid}")
     log.info("删除 Provider id=%s", pid)
-    return ok({"deleted": pid})
+    return ok({"deleted": pid, "references": refs})
 
 
 @router.get("/api/llm/models")

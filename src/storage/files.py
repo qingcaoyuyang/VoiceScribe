@@ -133,6 +133,25 @@ class ProjectFiles:
 
         return self.dir / f"notes_v{int(version)}_brief.md"
 
+    def notes_map_cache(self, version: int) -> Path:
+        """纪要 map 中间结果：notes_v<N>_map.json（长稿失败续跑用）。
+
+        缓存的是每个分段已经成功的 JSON 结果，带内容与模板指纹。它只用于少付一次
+        map 调用，不替代 notes_v<N>.md；指纹不一致时 runner 会忽略并重算。
+        """
+
+        return self.dir / f"notes_v{int(version)}_map.json"
+
+    def notes_reduce_cache(self, version: int, kind: str) -> Path:
+        """某一版纪要的 reduce 结果缓存（详细 / 简洁各一份）。
+
+        长稿的 reduce 也是一次付费调用。详细版成功后简洁版失败、或进程在落库前中断时，
+        下一次重试应复用已经成功的那次 reduce，而不是把同一段摘要再买一遍。
+        文件带指纹；逐字稿、模板、Provider 或分段结果变化后会自动失效。
+        """
+
+        return self.dir / f"notes_v{int(version)}_reduce_{kind}.json"
+
     @property
     def export_path(self) -> Path:
         """导出包落地的**临时**文件：data/tmp/exports/<pid>-<ts>.vsproj。

@@ -5,7 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 PID_FILE="voicescribe.pid"
-PORT="8787"
+PORT="${VS_PORT:-8787}"
 
 stop_pid() {
   local pid="$1"

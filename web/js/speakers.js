@@ -58,8 +58,9 @@ function renderTagBar() {
   }
   const chip = (label, value, count) => {
     const on = String(S.tagFilter) === String(value);
-    const c = el("span", {
+    const c = el("button", {
       class: "tag" + (on ? " auto" : ""),
+      type: "button", "aria-pressed": on ? "true" : "false",
       style: { cursor: "pointer", opacity: on ? "1" : "0.7" },
       text: label + (count === undefined || count === null ? "" : " " + count),
     });
@@ -170,8 +171,20 @@ function renderOverview() {
 
   btnAll.addEventListener("click", async () => {
     btnAll.disabled = true;
-    status.replaceChildren(el("span", { class: "small muted pulse", text: "正在排队…" }));
+    status.replaceChildren(el("span", { class: "small muted pulse", text: "正在估算费用…" }));
     try {
+      const preview = await VS.profileSync({ scope: "needs_work", dry_run: true });
+      const est = preview.priced
+        ? "预计 ¥" + Number(preview.est_cost_yuan || 0).toFixed(3) + "–" +
+          Number(preview.est_cost_max_yuan || 0).toFixed(3) +
+          "（" + Number(preview.eligible || 0) + " 人）"
+        : "Provider 未配置单价，无法估算金额";
+      if (!window.confirm("批量补跑人物画像会调用大模型并产生费用。\n\n" + est +
+          "\n\n" + (preview.basis || "") + "\n\n继续排队？")) {
+        status.replaceChildren();
+        return;
+      }
+      status.replaceChildren(el("span", { class: "small muted pulse", text: "正在排队…" }));
       const r = await VS.profileSync({ scope: "needs_work" });
       const names = (r.enqueued || []).map((x) => x.name).join("、");
       const tail = r.skipped_count ? "；跳过 " + r.skipped_count + " 人（语料不足或已在跑）" : "";
@@ -250,7 +263,10 @@ function card(s) {
   if (s.birthday) attrBits.push(el("span", { class: "small muted", text: " " + s.birthday }));
   if (s.hobbies) attrBits.push(el("span", { class: "small muted", text: " " + s.hobbies }));
   const tagBits = (s.tags || []).map((t) => {
-    const c = el("span", { class: "tag", style: { cursor: "pointer" }, text: t.name });
+    const c = el("button", {
+      class: "tag", type: "button", style: { cursor: "pointer" }, text: t.name,
+      title: "只看这个标签下的人",
+    });
     c.addEventListener("click", () => {
       S.tagFilter = t.id;
       refresh({ silent: true });
@@ -1256,9 +1272,10 @@ function openEditDialog(s) {
   const colorRow = el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } });
   const swatches = [];
   for (const c of [color, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== String(color).toUpperCase())]) {
-    const sw = el("span", { class: "swatch",
+    const sw = el("button", { class: "swatch", type: "button",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
-               outline: c.toLowerCase() === String(color).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" } });
+               outline: c.toLowerCase() === String(color).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" },
+      title: "选择这个颜色" });
     sw.addEventListener("click", () => {
       color = c;
       colorTouched = true;

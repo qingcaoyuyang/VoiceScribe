@@ -337,6 +337,7 @@ class ProfileSyncBody(BaseModel):
 
     scope: str = Field(default="needs_work", pattern="^(needs_work|missing|stale|all)$")
     provider_id: str | None = None
+    dry_run: bool = False
 
 
 class SettingsPutBody(BaseModel):

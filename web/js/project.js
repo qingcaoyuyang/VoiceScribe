@@ -61,6 +61,7 @@ const S = {
   spkCards: null,
   hints: [],
   library: [],          // 全库人员（标注弹窗用：/transcript 的 speaker_index 不含 archived 标记）
+  confirmPct: 0.65,     // 当前自动认名相对阈值（来自 /api/settings，文案不得硬编码）
   player: null,
   list: null,
   progressPanel: null,
@@ -125,6 +126,16 @@ async function loadAll({ keepScroll = false } = {}) {
     VS.speakers(false).catch(() => ({ items: [] })),
     VS.costs().catch(() => null),
   ]);
+  // 工程页的卡拉OK默认值来自设置，而不是 HTML 的 checked 属性（BUG-18）。
+  // 读不到设置就保留页面默认，不因为一个偏好项挡住整页。
+  try {
+    const cfg = await VS.settings();
+    const karaoke = Boolean((cfg.tunable || {}).karaoke_enabled);
+    const pct = Number((cfg.tunable || {}).auto_confirm_pct);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 1) S.confirmPct = pct;
+    byId("opt-karaoke").checked = karaoke;
+    if (S.list) S.list.setKaraoke(karaoke);
+  } catch { /* 设置读取失败：使用当前页面默认值 */ }
   S.project = proj;
   S.transcript = tr;
   S.spkCards = spk;
@@ -139,6 +150,21 @@ async function loadAll({ keepScroll = false } = {}) {
   renderInfo();
   renderSeparation();
   renderRegions();
+  if (tr.degraded) {
+    const hidden = Math.max(0, Number(tr.total || 0) - Number(tr.loaded || 0));
+    const host = byId("transcript-degraded-host");
+    const tip = el("div", {
+      class: "card tight",
+      style: { marginBottom: "8px", borderColor: "var(--warn)" },
+      text: "逐字稿共 " + Number(tr.total || 0).toLocaleString() + " 句；为保证页面可打开，"
+        + "当前只加载前 " + Number(tr.loaded || 0).toLocaleString() + " 句"
+        + (hidden ? "，其余 " + hidden.toLocaleString() + " 句请用搜索/筛选或导出查看" : "") + "。",
+    });
+    if (host) host.replaceChildren(tip);
+  } else {
+    const host = byId("transcript-degraded-host");
+    if (host) host.replaceChildren();
+  }
   if (keepScroll && S.list) byId("scroller").scrollTop = prev;
 }
 
@@ -166,11 +192,15 @@ function renderRows() {
     });
   }
   S.list.setRows(rows);
+  // setRows 之前 S.list 可能刚创建，内部默认 karaoke=true；这里补一次，
+  // 让设置页关闭卡拉OK后首次打开工程也立即生效（BUG-18）。
+  S.list.setKaraoke(Boolean(byId("opt-karaoke").checked));
   applyFilterTo();
   const st = S.list.getStats();
   byId("t-foot").textContent =
     "共 " + tr.stats.utterance_count + " 句 · " + tr.stats.word_count + " 词 · " +
-    tr.stats.char_count + " 字 · 当前显示 " + st.visible + " 句";
+    tr.stats.char_count + " 字 · 当前显示 " + st.visible + " 句" +
+    (tr.degraded ? "（仅已加载部分）" : "");
 }
 
 function libSpeakers() {
@@ -239,8 +269,11 @@ function cardUids(card) {
   return isUnnamedCard(card) ? unnamedUids(card.speaker_raw) : groupUids(card.speaker_raw);
 }
 
-/** 改派会动的三列：说话人 + 认名状态 + 是否人工校准。 */
+/** 改派会动的四列：说话人 + 认名状态 + 是否人工校准 + 原说话人编号。
+ *  speaker_raw 必须进快照：撤销认名后 undo.js 要靠它把「说话人 N」卡重新送到眼前；
+ *  少了这一列，卡片虽然恢复，Cmd+Z 却无法定位（BUG-16）。 */
 const MATCH_FIELDS = ["speaker_id", "match_state", "corrected"];
+const RAW_MATCH_FIELDS = ["speaker_raw", ...MATCH_FIELDS];
 
 /** v0.16.8：把「说话人 N / 还没认名的卡」带到用户眼前 —— 滚进视野 + 闪两下。
  *  连续几轮反馈「撤销认名后右侧找不到说话人 2」：卡片其实一直都在（第 3 张往后），
@@ -654,9 +687,9 @@ function renderHeader() {
     el("span", { class: "tag " + p.status, text: STATUS_LABEL[p.status] || p.status }),
     btnHelp,
     // T-205：待确认不再是「只许看」—— 点它直接筛出这些句子，用户一眼看到要处理哪几句
-    pending ? el("span", {
+    pending ? el("button", {
+      type: "button",
       class: "tag candidate", text: pending + " 段待确认",
-      style: { cursor: "pointer" },
       title: pendTitle,
       onclick: () => setFilter({ kind: "pending", value: null }),
     }) : null,
@@ -762,21 +795,30 @@ function renderFilters() {
 }
 
 function chip(label, on, onClick, count) {
-  const node = el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+  const node = el("button", {
+    class: "chip" + (on ? " on" : ""), type: "button", "aria-pressed": on ? "true" : "false",
+    onclick: onClick,
+  }, [
     document.createTextNode(label),
     count !== undefined && count !== null ? el("span", { class: "cnt", text: String(count) }) : null,
   ]);
   return node;
 }
 function chipDot(label, color, on, onClick, count) {
-  return el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+  return el("button", {
+    class: "chip" + (on ? " on" : ""), type: "button", "aria-pressed": on ? "true" : "false",
+    onclick: onClick,
+  }, [
     el("i", { class: "swatch", style: { background: color } }),
     document.createTextNode(label),
     el("span", { class: "cnt", text: String(count || 0) }),
   ]);
 }
 function chipTag(label, cls, on, onClick, count) {
-  return el("span", { class: "chip" + (on ? " on" : ""), onclick: onClick }, [
+  return el("button", {
+    class: "chip" + (on ? " on" : ""), type: "button", "aria-pressed": on ? "true" : "false",
+    onclick: onClick,
+  }, [
     el("span", { class: "tag " + cls, text: label }),
     el("span", { class: "cnt", text: String(count || 0) }),
   ]);
@@ -928,7 +970,7 @@ function speakerCard(c) {
       btnDetach.addEventListener("click", async () => {
         try {
           const r = await S.undo.capture("独立未认名句子", groupUids(c.speaker_raw),
-            ["speaker_raw", ...MATCH_FIELDS],
+            RAW_MATCH_FIELDS,
             () => VS.detachUnnamed(PID, c.speaker_raw));
           const nm = ((S.spkCards && S.spkCards.cards) || [])
             .find((x) => x.speaker_raw === r.new_raw);
@@ -1062,7 +1104,7 @@ async function doHint(hid, action) {
       // 合并会把被并组的句子改挂到另一组（动 speaker_raw），撤销按整工程快照去重
       const all = ((S.transcript && S.transcript.utterances) || []).map((u) => u.id);
       await S.undo.capture("合并说话人", all,
-        ["speaker_raw", ...MATCH_FIELDS], () => VS.resolveMergeHint(PID, hid, action));
+        RAW_MATCH_FIELDS, () => VS.resolveMergeHint(PID, hid, action));
     } else {
       await VS.resolveMergeHint(PID, hid, action);
       await reload();
@@ -1079,7 +1121,7 @@ function topPct(c) {
   return cands.length ? (Number(cands[0].pct) || 0) * 100 : 0;
 }
 
-/** 待听判的组：没认名，且有候选（Top-1 <60%）或干脆没有候选 —— 按可能性从高到低排。
+/** 待听判的组：没认名，且有候选（Top-1 低于当前确认阈值）或干脆没有候选 —— 按可能性从高到低排。
  *  混组补出来的「说话人 N」卡（kind="unnamed"）也在这里：它代表的是同一编号下那批
  *  还没归属的句子，同样是「等你听一遍再定」。它虽与代表卡同 raw，却是另一个待办。 */
 function pendingCards() {
@@ -1162,10 +1204,13 @@ async function renderSeparation(target) {
       : "组间相似度矩阵 · 暂无异常";
   }
 
-  // ① 听判入口：百分比低于 60% 就不替用户拍板（优化点4）
+  // ① 听判入口：低于当前 auto_confirm_pct 就不替用户拍板（阈值只从设置读）
+  const confirmPct = Number(S.confirmPct || 0.65);
+  const confirmPctText = (confirmPct * 100).toFixed(0) + "%";
   nodes.push(el("div", { class: "row", style: { marginTop: "8px" } }, [
     el("span", { class: "small muted", text: q.length
-      ? "待听判 " + q.length + " 组（Top-1 相对可能性 <60%，或还没有匹配候选）—— 建议边听边定"
+      ? "待听判 " + q.length + " 组（Top-1 相对可能性 <" + confirmPctText +
+        "，或还没有匹配候选）—— 建议边听边定"
       : "所有说话人都有明确结论了" }),
     q.length ? btnListen : null,
   ]));
@@ -1290,7 +1335,7 @@ function askSplit(s, allUids) {
   btnSplit.addEventListener("click", async () => {
     btnSplit.disabled = true;
     try {
-      const r = await S.undo.capture("拆分说话人", allUids, ["speaker_raw", ...MATCH_FIELDS],
+      const r = await S.undo.capture("拆分说话人", allUids, RAW_MATCH_FIELDS,
         () => VS.groupSplit(PID, s.speaker_raw, s.uids_b));
       toast("已拆成两个编号（" + r.moved + " 句另起）", "ok");
       d.close();
@@ -1303,7 +1348,7 @@ function askSplit(s, allUids) {
 /** 复核改派（T-111）：把这一句并进目标组，采纳那一组已有的认名结论。 */
 async function reassignToRaw(u, target) {
   try {
-    await S.undo.capture("复核改派", [u.id], ["speaker_raw", ...MATCH_FIELDS],
+    await S.undo.capture("复核改派", [u.id], RAW_MATCH_FIELDS,
       () => VS.patchUtterance(PID, u.id, { speaker_raw: target }));
     toast("已改派给说话人 " + target, "ok");
   } catch (err) { toastError(err); }
@@ -2259,6 +2304,9 @@ async function openNotesDialog() {
   };
 
   btnNew.addEventListener("click", async () => {
+    const estimateHint = "生成前无法精确报价；长稿按分段 map-reduce 计费，" +
+      "完成后可在「AI 交互记录」查看实际调用与费用。";
+    if (!window.confirm("生成纪要会调用大模型并产生费用。\n\n" + estimateHint + "\n\n继续生成？")) return;
     btnNew.disabled = true;
     const pick = modelSel.hidden || !modelSel.options.length
       ? "默认模型"
@@ -2268,6 +2316,14 @@ async function openNotesDialog() {
     try {
       const r = await VS.createNote(PID,
         modelSel.hidden || !modelSel.value ? {} : { provider_id: modelSel.value });
+      const est = r.cost_estimate || {};
+      const estText = est.priced
+        ? "预计 ¥" + Number(est.min_yuan || 0).toFixed(3) + "–" +
+          Number(est.max_yuan || 0).toFixed(3) + "（" +
+          Number(est.min_calls || 0) + "–" + Number(est.max_calls || 0) + " 次调用）"
+        : "Provider 未配置单价，无法估算金额";
+      status.replaceChildren(el("span", { class: "small muted",
+        text: estText + "；正在生成…（长会议要分段跑，可能要一两分钟）" }));
       const snap = await waitTask(r.task_id, 900);
       const t = snap && snap.task;
       if (!t || t.status !== "succeeded") {

@@ -105,11 +105,13 @@ async def get_transcript(request: Request, pid: str, words: bool = True) -> dict
     proj = repo_projects.get_project(pid)
     if proj is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
+    total = repo_utterances.count_by_project(pid)
+    degraded = total > MAX_FULL_TRANSCRIPT
+    # 超长逐字稿不能让整页打不开：降级为前 6,000 句 + 明示还有多少句，
+    # 前端据此提示用户用搜索/筛选或导出查看其余内容。导出接口仍读全量。
     rows = repo_utterances.all_by_project(pid)
     if len(rows) > MAX_FULL_TRANSCRIPT:
-        raise VoiceScribeError(
-            f"逐字稿过长（{len(rows)} 句），请改用分页接口 /utterances?offset=&limit="
-        )
+        rows = rows[:MAX_FULL_TRANSCRIPT]
 
     spk_rows = repo_speakers.list_speakers(include_archived=True)
     spk_by_id = {s.id: s for s in spk_rows}
@@ -137,6 +139,10 @@ async def get_transcript(request: Request, pid: str, words: bool = True) -> dict
         "stats": repo_utterances.project_stats(pid),
         "match_states": repo_utterances.match_state_counts(pid),
         "karaoke": bool(words),
+        "degraded": degraded,
+        "total": total,
+        "loaded": len(rows),
+        "limit": MAX_FULL_TRANSCRIPT,
     })
 
 

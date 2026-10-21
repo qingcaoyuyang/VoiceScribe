@@ -39,18 +39,27 @@ def blob_to_emb(blob: bytes | None) -> np.ndarray | None:
 # 4 字节魔数头区分「已加密」与「历史明文」—— 老库不用批量重写也能读，读时自动识别。
 _ENC_MAGIC = b"VSE1"
 _BOX: Any = None
+_ENCRYPTION_REQUIRED = False
 
 
-def set_secret_box(box: Any) -> None:
-    """由启动流程注入密钥盒（与 API Key 用同一个）。None → 生成为明文（测试/无密钥环境）。"""
+def set_secret_box(box: Any, *, required: bool | None = None) -> None:
+    """由启动流程注入密钥盒（与 API Key 用同一个）。
 
-    global _BOX
+    ``required=True`` 表示生产启动已进入「必须加密」模式：密钥不可用时拒绝新增声纹，
+    绝不再静默写明文。测试里直接操作仓储、不启动 AppState 时仍保留明文替身能力。
+    """
+
+    global _BOX, _ENCRYPTION_REQUIRED
     _BOX = box
+    if required is not None:
+        _ENCRYPTION_REQUIRED = bool(required)
 
 
 def _spk_blob(vec: np.ndarray) -> tuple[bytes, int]:
     raw = emb_to_blob(vec)
     if _BOX is None:
+        if _ENCRYPTION_REQUIRED:
+            raise CryptoError("主密钥不可用，已拒绝写入未加密声纹；请恢复钥匙串或 data/.keyfile")
         return raw, 0
     return _ENC_MAGIC + _BOX.encrypt_bytes(raw), 1
 
@@ -434,32 +443,32 @@ def add_sample(
 
     from src.storage import db
 
-    if utterance_id and db.scalar(
-        "SELECT COUNT(*) FROM speaker_samples WHERE speaker_id=? AND utterance_id=?",
-        (speaker_id, utterance_id),
-        0,
-    ):
-        return False        # 已有这条：不重复入库，也不动 sample_count
-
     emb_blob, _ = _spk_blob(np.asarray(embedding, dtype=np.float32).reshape(-1))
-    db.execute(
-        """INSERT INTO speaker_samples(id,speaker_id,project_id,utterance_id,embedding,
-               duration_ms,quality,snr,source,scene,revoked,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,0,?)""",
-        (
-            sample_id,
-            speaker_id,
-            project_id,
-            utterance_id,
-            emb_blob,
-            int(duration_ms),
-            quality,
-            snr,
-            source,
-            scene or "",
-            now_sec(),
-        ),
-    )
+    # 幂等由数据库唯一索引兜底（并发安全）。不能「先查后写」：两个请求同时通过
+    # COUNT 检查时仍会各插一行，把同一句声音重复算进中心。
+    with db.transaction() as c:
+        cur = c.execute(
+            """INSERT OR IGNORE INTO speaker_samples(
+                   id,speaker_id,project_id,utterance_id,embedding,
+                   duration_ms,quality,snr,source,scene,revoked,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,0,?)""",
+            (
+                sample_id,
+                speaker_id,
+                project_id,
+                utterance_id,
+                emb_blob,
+                int(duration_ms),
+                quality,
+                snr,
+                source,
+                scene or "",
+                now_sec(),
+            ),
+        )
+        inserted = bool(cur.rowcount)
+    if not inserted:
+        return False
     # sample_count / total_dur_ms 统计口径同步（不参与实时比对）
     sp = get_speaker(speaker_id)
     if sp:

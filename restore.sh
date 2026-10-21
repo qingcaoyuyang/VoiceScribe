@@ -86,7 +86,13 @@ except Exception as exc:  # 在仓库目录之外运行
 
 db.close_thread_connection()
 db.init_db(data_dir / "voicescribe.db")          # 顺带验证迁移能跑通
-repo_speakers.set_secret_box(get_box(data_dir))   # 优先用随包 .keyfile（在 stage 里）
+if (data_dir / ".keyfile").exists():
+    # 恢复校验必须以包内密钥为准：当前机器钥匙串可能属于另一套数据。
+    repo_speakers.set_secret_box(get_box(data_dir, prefer_file=True), required=True)
+    print("  密钥来源：包内 data/.keyfile（不读取本机钥匙串）")
+else:
+    repo_speakers.set_secret_box(get_box(data_dir), required=True)
+    print("  密钥来源：包内无 .keyfile，回退本机钥匙串")
 
 try:
     rows = repo_speakers.list_speakers(include_archived=True)

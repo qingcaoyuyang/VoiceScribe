@@ -329,6 +329,17 @@ def test_record_retry_button_wired_and_auto_recovers_first_connect() -> None:
     assert "RW.tries = 0" in frame, "恢复出字那一刻才清零连续失败计数（T-214）"
 
 
+def test_topbar_height_is_measured_not_hardcoded() -> None:
+    """窄屏顶栏会换行：sticky 偏移必须读实际高度，不能再写死 56/104px。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    assert "getBoundingClientRect().height" in api
+    assert 'setProperty("--topbar-h"' in api
+    assert "ResizeObserver" in api
+    assert ":root { --topbar-h: 104px; }" not in css
+
+
 # ---------------- T-215 同名判定（前后端同一把尺子）----------------
 
 
@@ -442,6 +453,36 @@ def test_panel_dialogs_write_back_to_open_dialog() -> None:
     # close() 可能被 Esc / 点遮罩连着触发两次，收尾钩子只能跑一次
     close_body = api.split("function close() {", 1)[1].split("return { root, box, close }", 1)[0]
     assert "if (closed) return;" in close_body, "close() 要幂等，否则 onClose 会跑两遍"
+
+
+def test_dialog_has_aria_modal_focus_trap_and_restore() -> None:
+    """弹窗必须有对话框语义、Tab 焦点陷阱，并在关闭后把焦点还给触发元素。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert 'role: "dialog"' in api and '"aria-modal": "true"' in api
+    assert "aria-labelledby" in api
+    assert "e.key !== \"Tab\"" in api and "FOCUSABLE" in api
+    assert "previousFocus" in api and "previousFocus.focus" in api
+
+
+def test_clickable_chips_and_tags_use_button_semantics() -> None:
+    """可点击的筛选 chip / 标签不能是 span；键盘必须能 Tab 到并按 Enter 触发。"""
+
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    speakers = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    annotate = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    assert 'el("button", {\n    class: "chip"' in project
+    assert 'class: "tag", type: "button"' in speakers
+    assert 'const chip = el("button"' in annotate
+    assert 'const sw = el("button"' in annotate
+
+
+def test_settings_explain_current_default_provider() -> None:
+    """设置页必须明确当前默认模型；没有默认时要说清后果。"""
+
+    settings = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+    assert "当前默认模型：" in settings
+    assert "当前没有可用的默认模型" in settings
 
 
 def test_project_header_is_exactly_two_lines() -> None:

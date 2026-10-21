@@ -60,7 +60,48 @@ def extra_headers(p: repo_llm.ProviderRow) -> dict[str, str]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    return {str(k): str(v) for k, v in raw.items()}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        # 认证头只能由 api_key 路径生成；允许手填会静默覆盖 Bearer key，
+        # 也会把敏感值带进用户难以排查的配置里。
+        if key.lower() in BLOCKED_HEADERS:
+            log.warning("Provider %s 的 extra_headers 含受保护头 %s，已忽略", p.id, key)
+            continue
+        out[key] = str(v)
+    return out
+
+
+BLOCKED_HEADERS: frozenset[str] = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "host",
+    "content-length",
+    "content-type",
+})
+
+
+def validate_extra_headers(raw: str) -> None:
+    """保存前拒绝危险头，避免把错误配置延迟到真正调用时才暴露。"""
+
+    import json
+
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError as exc:
+        raise LlmError(f"额外请求头必须是合法 JSON：{exc.msg}") from None
+    if not isinstance(data, dict):
+        raise LlmError("额外请求头必须是 JSON 对象")
+    bad = [str(k) for k in data if str(k).strip().lower() in BLOCKED_HEADERS]
+    if bad:
+        raise LlmError(
+            "以下请求头由系统管理，不能通过 extra_headers 覆盖："
+            + "、".join(sorted(bad))
+        )
 
 
 def public_view(p: repo_llm.ProviderRow, settings: Settings) -> dict[str, Any]:

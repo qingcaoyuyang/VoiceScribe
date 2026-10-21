@@ -162,6 +162,11 @@ async def _query_existing(ctx: TaskContext, asr: AsrClient) -> QueryResult | Non
         ctx.asr_task_id = None
         return None
     except VoiceScribeError as exc:
+        if not exc.retryable:
+            # 鉴权、配额、参数等永久错误：保留原 task_id，直接上抛。
+            # 以前这里一律清空并重新提交，会把「Key 错了」伪装成「再试一次」，
+            # 既多等 21 秒，也可能重复提交。
+            raise
         log.warning("续查失败（%s）→ 改走重新提交 task_id=%s", exc.message, tid)
         ctx.asr_task_id = None
         return None

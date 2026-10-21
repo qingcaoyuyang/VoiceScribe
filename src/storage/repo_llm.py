@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, fields
 from typing import Any
@@ -165,6 +166,34 @@ def delete_provider(pid: str) -> bool:
         if rest:
             db.execute("UPDATE llm_providers SET is_default=1 WHERE id=?", (rest[0].id,))
     return True
+
+
+def provider_references(pid: str) -> dict[str, int]:
+    """删除 Provider 前的影响范围：有多少纪要与画像作业明确选过它。
+
+    历史调用记录不算「仍会被这个 Provider 影响的作业」—— llm_calls 冗余保存了
+    provider_name/model，删配置不会破坏审计。这里只统计将来重跑或补跑会解析
+    provider_id 的资产，供接口决定是否要求二次确认。
+    """
+
+    from src.storage import db
+
+    notes = int(db.scalar(
+        "SELECT COUNT(*) FROM notes WHERE provider_id=?", (pid,), default=0
+    ) or 0)
+    profiles = 0
+    for r in db.query(
+        "SELECT evidence_json FROM speaker_profiles WHERE evidence_json<>''"
+    ):
+        try:
+            evidence = json.loads(str(r["evidence_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(evidence, dict):
+            continue
+        if str(evidence.get("requested_provider_id") or "") == pid:
+            profiles += 1
+    return {"notes": notes, "profiles": profiles, "total": notes + profiles}
 
 
 # ---------------- llm_calls（H12 审计）----------------

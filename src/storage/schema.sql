@@ -116,8 +116,8 @@ CREATE INDEX IF NOT EXISTS idx_utt_state       ON utterances(project_id, match_s
 CREATE TABLE IF NOT EXISTS speaker_samples (
   id             TEXT PRIMARY KEY,
   speaker_id     TEXT NOT NULL REFERENCES speakers(id) ON DELETE CASCADE,
-  project_id     TEXT,
-  utterance_id   TEXT,
+  project_id     TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  utterance_id   TEXT REFERENCES utterances(id) ON DELETE CASCADE,
   embedding      BLOB NOT NULL,
   duration_ms    INTEGER NOT NULL,           -- 加权中心的权重
   quality        REAL,
@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS speaker_samples (
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_samples_speaker ON speaker_samples(speaker_id, revoked);
+CREATE INDEX IF NOT EXISTS idx_samples_project ON speaker_samples(project_id);
+CREATE INDEX IF NOT EXISTS idx_samples_utterance ON speaker_samples(utterance_id);
 
 -- 过度分离提示（R9 / M3）
 CREATE TABLE IF NOT EXISTS merge_hints (

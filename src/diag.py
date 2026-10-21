@@ -138,10 +138,19 @@ def _database_text(settings: Settings) -> str:
     if not settings.db_path.exists():
         return f"# 库文件不存在：{settings.db_path}（服务还没启动过？）\n"
     try:
+        # 诊断只读：不跑迁移、不建表、不生成 .bak。
+        # 直接用只读连接回答「表是否齐全 / 行数 / 失败任务」。
+        import sqlite3
+
         from src.storage import db
 
-        db.init_db(settings.db_path)  # 幂等；顺带验证库能被打开且表齐全
-        tables = db.check_tables()
+        con = sqlite3.connect(f"file:{settings.db_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        have = {
+            str(r["name"])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        tables = {t: t in have for t in db.EXPECTED_TABLES}
         lines.append(f"# 库文件：{settings.db_path}")
         lines.append(f"路径存在：{settings.db_path.exists()}")
         missing = [t for t, ok in tables.items() if ok is False]
@@ -150,21 +159,21 @@ def _database_text(settings: Settings) -> str:
         lines.append("# 各表行数")
         for name in sorted(getattr(db, "EXPECTED_TABLES", ())):
             try:
-                n = db.scalar(f"SELECT count(*) FROM {name}", default=-1)
+                n = con.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
             except Exception:
                 n = -1
             lines.append(f"{name:24} {n}")
         lines.append("")
         lines.append("# 任务分布（status → 条数）")
-        for r in db.query("SELECT status, count(*) AS n FROM tasks GROUP BY status"):
+        for r in con.execute("SELECT status, count(*) AS n FROM tasks GROUP BY status"):
             lines.append(f"  {r['status']:12} {r['n']}")
         lines.append("")
         lines.append(f"# 最近 {FAILED_TASK_LIMIT} 条失败任务")
-        rows = db.query(
+        rows = con.execute(
             "SELECT id, project_id, kind, stage, error_code, started_at "
             "FROM tasks WHERE status='failed' ORDER BY started_at DESC LIMIT ?",
             (FAILED_TASK_LIMIT,),
-        )
+        ).fetchall()
         for r in rows:
             lines.append(
                 f"  {r['id']} project={r['project_id']} kind={r['kind']} "
@@ -172,7 +181,7 @@ def _database_text(settings: Settings) -> str:
             )
         if not rows:
             lines.append("  （无）")
-        db.close_thread_connection()
+        con.close()
     except Exception as exc:
         lines.append(f"# 读取数据库失败：{type(exc).__name__}: {exc}")
     return "\n".join(lines) + "\n"

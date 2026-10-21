@@ -152,6 +152,8 @@ async def get_segment(request: Request, pid: str, start: int, end: int) -> Strea
     """
 
     _pf, path = _files(request, pid)
+    if start < 0:
+        raise InvalidRequest("切片区间非法：start 不能为负数")
     if end <= start:
         raise InvalidRequest("切片区间非法：end 必须大于 start")
     if end - start > 120_000:

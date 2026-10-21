@@ -239,6 +239,25 @@ def build_map_messages(rows: list[Any], names: dict[int, str], part: int, total:
     ]
 
 
+def build_shared_map_messages(rows: list[Any], names: dict[int, str], part: int, total: int
+                              ) -> list[dict[str, str]]:
+    """详细版与简洁版共用的中性 map：只提取事实，不预设最终版式。
+
+    自定义纪要模板通常描述「最终成稿长什么样」。把它塞进 map 会让简洁版也按详细版
+    的组织方式抽要点，和「两版只在 reduce 分叉」的承诺不一致。这里固定使用中性
+    MAP_PROMPT，版本差异全部留给 reduce。
+    """
+
+    user = (
+        f"这是第 {part}/{total} 部分。花名册：\n{roster_lines(names)}\n\n"
+        f"逐字稿：\n{transcript_text(rows, names)}"
+    )
+    return [
+        {"role": "system", "content": MAP_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
 def build_reduce_messages(parts: list[dict[str, Any]], names: dict[int, str],
                           template: str = "") -> list[dict[str, str]]:
     body = "\n\n".join(
@@ -329,12 +348,26 @@ def looks_like_markdown(text: str) -> bool:
     """粗判「这像不像一份纪要 Markdown」。
 
     只要有一个标题行（# / ## / ###）且不是两三行敷衍话，就当它是一份稿子。
-    门槛刻意松：真正的质量判断是用户的事，这里只拦「我无法生成纪要」这类拒答。
+    但拒答稿常有完整标题结构，不能只看标题 —— 开头明确说无法生成、内容全是道歉，
+    必须判失败，交给带错重试，而不是把「抱歉」收成纪要。
     """
 
     t = (text or "").strip()
     if len(t) < 40:
         return False
+    head = "\n".join(t.splitlines()[:8])
+    refusal_markers = (
+        "无法生成", "不能生成", "无法完成", "不能完成", "无法提供",
+        "抱歉，我", "对不起，我", "作为AI", "作为 AI", "无法协助",
+        "cannot generate", "can't generate", "unable to generate",
+        "i'm sorry", "i am sorry", "as an ai",
+    )
+    if any(marker.lower() in head.lower() for marker in refusal_markers):
+        # 只有「标题 + 一句拒答」时才判失败；正文确实展开了会议内容的不误杀。
+        body_lines = [ln.strip() for ln in t.splitlines()[1:] if ln.strip()]
+        substantive = [ln for ln in body_lines if not ln.startswith("#") and len(ln) >= 20]
+        if len(substantive) < 2:
+            return False
     for line in t.splitlines():
         s = line.lstrip()
         if s.startswith("# ") or s.startswith("## ") or s.startswith("### "):
@@ -371,6 +404,23 @@ def sanitize_md_cites(md: str, valid_seqs: set[int]) -> tuple[str, list[str]]:
         warns.append(f"删除了 {dropped} 处指向不存在句子的引用角标（防幻觉规则1）")
     if total == 0:
         warns.append("本版纪要没有任何引用角标，请人工核对结论是否有原文依据")
+    else:
+        # 有引用不等于每条结论都有引用。Markdown 是自由文本，本地无法证明语义，
+        # 至少把「哪些正文行完全没带引用」点出来，避免用户把可定位误当成已核实。
+        lines = [
+            ln.strip() for ln in (md or "").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        uncited = [
+            ln for ln in lines
+            if ln.startswith(("- ", "* ", "1. ", "2. ", "3. ", "4. ", "5. "))
+            and not _CITE_RE.search(ln)
+        ]
+        if uncited:
+            warns.append(
+                f"有 {len(uncited)} 条列表结论没有引用角标，请人工核对；"
+                "引用可定位不等于语义已核实"
+            )
     return out, warns
 
 

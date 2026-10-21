@@ -48,7 +48,7 @@ SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 # 排除 ASCII 可打印区间（空格 0x20 ～ ~ 0x7E）与所有空白：剩下的就是会把首字节
 # 并进变量名的非 ASCII 标点，而 tab/换行 这类本来就能正确终止变量名，不该误报。
 BAD_INTERP = re.compile(r"[$]([A-Za-z_][A-Za-z0-9_]*)([^ -~\s])")
-PORT_DECL = re.compile(r'^PORT="(\d+)"$', re.MULTILINE)
+PORT_DECL = re.compile(r'^PORT="\$\{VS_PORT:-(\d+)\}"$', re.MULTILINE)
 
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="本机无 bash")
 needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="本机无 lsof")
@@ -83,10 +83,14 @@ def _isolated_script(tmp_path: Path, name: str) -> Path:
     """
 
     src = (REPO_ROOT / name).read_text(encoding="utf-8")
-    patched = src.replace(f'PORT="{DEFAULT_PORT}"', f'PORT="{_free_port()}"')
+    patched = src.replace(
+        f'PORT="${{VS_PORT:-{DEFAULT_PORT}}}"', f'PORT="{_free_port()}"'
+    )
     assert patched != src, f"{name} 的 PORT 常量写法变了，请同步本用例"
     # 只要求「生效的端口常量」被换掉：注释里提到 8787 是文档说明，不参与 lsof，无需改写。
-    assert f'PORT="{DEFAULT_PORT}"' not in patched, f"{name} 的 PORT 常量未被替换"
+    assert f'PORT="${{VS_PORT:-{DEFAULT_PORT}}}"' not in patched, (
+        f"{name} 的 PORT 常量未被替换"
+    )
     target = tmp_path / name
     target.write_text(patched, encoding="utf-8")
     target.chmod(0o755)
@@ -284,10 +288,10 @@ def _tar_extract(pack: Path, member: str) -> str:
 
 @needs_bash
 def test_backup_sh_excludes_env_and_states_key_position(tmp_path: Path) -> None:
-    """TC-176：备份包必须**不含 .env**，且清单里说清「主密钥在不在包里」。
+    """TC-176：备份包必须**不含 .env**；主密钥默认不进包，显式 --with-key 才进。
 
     .env 放在仓库根（真实布局），刻意造一份 data/.keyfile 与一个工程目录，
-    验证「密钥进包、凭据不进包」这条分界线真的立住了。
+    验证「凭据永不进包；密钥默认不进包、灾备时显式选择」这条分界线真的立住了。
     """
 
     script = _place_script(tmp_path, "backup.sh")
@@ -307,14 +311,28 @@ def test_backup_sh_excludes_env_and_states_key_position(tmp_path: Path) -> None:
     names = _tar_names(packs[0])
     assert ".env" not in names, f"备份包内出现 .env（红线）：{names}"
     assert "data/voicescribe.db" in names
-    assert "data/.keyfile" in names
+    assert "data/.keyfile" not in names, f"默认备份不应携带主密钥：{names}"
     assert "source.wav" in names, f"--with-projects 未带上工程目录：{names}"
 
     manifest = _tar_extract(packs[0], "./MANIFEST.txt")
     assert "主密钥" in manifest, f"清单必须交代主密钥去向：{manifest}"
+    assert "--with-key" in manifest, f"清单要给出显式带密钥的选项：{manifest}"
     assert "fake-secret-value" not in manifest, f"清单里出现凭据明文：{manifest}"
     # 恢复命令要能直接照抄
     assert "restore.sh" in r.stdout
+
+    r2 = subprocess.run(
+        [_bash(), str(script), "--with-projects", "--with-key"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180, errors="replace",
+    )
+    assert r2.returncode == 0, f"显式 --with-key 备份失败：{r2.stdout}{r2.stderr}"
+    packs2 = sorted((tmp_path / "backups").glob("voicescribe-*.tar.gz"))
+    # 同一秒内重复备份会复用同一时间戳文件名（后一份覆盖前一份），
+    # 这里只验证显式 --with-key 的最终产物，不把「秒级唯一」当契约。
+    assert packs2, f"第二次备份应产出一个包：{r2.stdout}"
+    names2 = _tar_names(packs2[-1])
+    assert ".env" not in names2
+    assert "data/.keyfile" in names2, f"--with-key 应包含主密钥：{names2}"
 
 
 @needs_bash
@@ -428,7 +446,9 @@ def test_preview_sh_is_idempotent_when_service_already_up(tmp_path: Path) -> Non
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         src = (REPO_ROOT / "preview.sh").read_text(encoding="utf-8")
-        patched = src.replace(f'PORT="{DEFAULT_PORT}"', f'PORT="{port}"')
+        patched = src.replace(
+            f'PORT="${{VS_PORT:-{DEFAULT_PORT}}}"', f'PORT="{port}"'
+        )
         assert patched != src, "preview.sh 的 PORT 常量写法变了，请同步本用例"
         target = tmp_path / "preview.sh"
         target.write_text(patched, encoding="utf-8")

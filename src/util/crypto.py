@@ -211,13 +211,19 @@ class SecretBox:
 _boxes: dict[str, SecretBox] = {}
 
 
-def get_box(data_dir: Path | str, *, use_keychain: bool = True) -> SecretBox:
+def get_box(
+    data_dir: Path | str, *, use_keychain: bool = True, prefer_file: bool = False
+) -> SecretBox:
     """进程级缓存（同目录同一把密钥、同一次钥匙串查询）。"""
 
     key = str(Path(data_dir).resolve())
     box = _boxes.get(key)
     if box is None:
-        box = SecretBox(Path(data_dir), use_keychain=use_keychain)
+        if prefer_file:
+            # 恢复备份时「包内 .keyfile」才是事实源；当前机器的钥匙串可能属于另一套数据。
+            box = SecretBox(Path(data_dir), use_keychain=False)
+        else:
+            box = SecretBox(Path(data_dir), use_keychain=use_keychain)
         _boxes[key] = box
     return box
 

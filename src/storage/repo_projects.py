@@ -251,7 +251,11 @@ def delete_project(pid: str, *, hard: bool = False) -> bool:
     from src.storage import db
 
     if hard:
-        db.execute("DELETE FROM projects WHERE id=?", (pid,))
+        # 老库没有 speaker_samples 外键，不能只依赖 ON DELETE CASCADE。
+        # 显式清理样本，保证硬删后审计/重算不会读到孤儿向量。
+        with db.transaction() as c:
+            c.execute("DELETE FROM speaker_samples WHERE project_id=?", (pid,))
+            c.execute("DELETE FROM projects WHERE id=?", (pid,))
         return True
     update_project(pid, status="archived")
     return True

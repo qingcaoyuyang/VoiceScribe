@@ -21,7 +21,7 @@
  */
 "use strict";
 
-import { VS, costVisible, toast, toastError, fmtClock, initChrome, qs } from "/js/api.js";
+import { VS, costVisible, toast, toastError, fmtClock, fmtSize, initChrome, qs } from "/js/api.js";
 
 const TARGET_RATE = 16000;               // 流式识别只认 16k/16bit/单声道
 const FRAME_MS = 200;                    // 与后端 realtime_client.FRAME_MS 同口径
@@ -38,7 +38,13 @@ const S = {
   node: null,
   stream: null,
   workletUrl: "",
-  chunks: [],           // Int16Array 片段（本地 WAV 用，只增不减）
+  chunks: [],           // IndexedDB 不可用时的内存降级；正常情况下完整录音在 IndexedDB
+  pending: [],          // 尚未确认写入 IndexedDB 的片段
+  db: null,             // IndexedDB 句柄
+  sessionId: "",        // 本次录音的持久化键（刷新/崩溃后可恢复）
+  chunkSeq: 0,          // 下一个分块序号（每条分块独立存储）
+  persistError: "",     // IndexedDB 不可用时的降级原因
+  savePid: "",          // 已创建但尚未成功导入音频的工程 id（BUG-13）
   captured: 0,          // 已采集样本数（16k 口径，计时与费用都用它）
   sentMs: 0,            // 服务端回话里的上行时长（收尾后以它为准）
   metered: false,       // 本次是否真的把音频送上了云端（决定「费用」那一行怎么显示）
@@ -51,6 +57,166 @@ const S = {
   timer: null,
   tailGuard: null,
 };
+
+const REC_DB = "voicescribe-recordings";
+const REC_STORE = "sessions";
+const CHUNK_STORE = "chunks";
+const CHUNK_MEMORY_WARN = 32 * 1024 * 1024;   // 约 16 分钟；仅 IndexedDB 降级时提示
+
+function openRecordingDb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      reject(new Error("浏览器不支持 IndexedDB"));
+      return;
+    }
+    const req = indexedDB.open(REC_DB, 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(REC_STORE)) {
+        db.createObjectStore(REC_STORE, { keyPath: "sessionId" });
+      }
+      let chunkStore;
+      if (!db.objectStoreNames.contains(CHUNK_STORE)) {
+        chunkStore = db.createObjectStore(CHUNK_STORE, { keyPath: "key" });
+        chunkStore.createIndex("sessionId", "sessionId", { unique: false });
+      } else {
+        chunkStore = req.transaction.objectStore(CHUNK_STORE);
+      }
+      // v1 把全部分块塞在一个数组里；升级时拆成独立记录，避免旧会话继续触发 O(n²) 重写。
+      const sessions = req.transaction.objectStore(REC_STORE);
+      sessions.openCursor().onsuccess = (ev) => {
+        const cursor = ev.target.result;
+        if (!cursor) return;
+        const session = cursor.value;
+        if (Array.isArray(session.chunks) && session.chunks.length) {
+          session.chunks.forEach((pcm, seq) => {
+            chunkStore.put({
+              key: session.sessionId + ":" + String(seq).padStart(10, "0"),
+              sessionId: session.sessionId,
+              seq,
+              pcm,
+            });
+          });
+          session.chunkCount = session.chunks.length;
+        }
+        delete session.chunks;
+        cursor.update(session);
+        cursor.continue();
+      };
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB 打开失败"));
+  });
+}
+
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB 写入失败"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB 写入被中止"));
+  });
+}
+
+/** 会话只存元信息；PCM 分块在 CHUNK_STORE 中逐条写入。 */
+async function loadSession(sessionId) {
+  if (!S.db || !sessionId) return null;
+  return new Promise((resolve, reject) => {
+    const tx = S.db.transaction(REC_STORE, "readonly");
+    const req = tx.objectStore(REC_STORE).get(sessionId);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error || new Error("录音会话读取失败"));
+  });
+}
+
+async function saveSession(meta) {
+  if (!S.db || !S.sessionId) return;
+  const old = (await loadSession(S.sessionId)) || {};
+  const tx = S.db.transaction(REC_STORE, "readwrite");
+  tx.objectStore(REC_STORE).put({
+    ...old,
+    ...meta,
+    sessionId: S.sessionId,
+    updatedAt: Date.now(),
+  });
+  await txDone(tx);
+}
+
+async function appendChunks(chunks) {
+  if (!chunks.length) return;
+  if (!S.db || !S.sessionId) {
+    S.chunks.push(...chunks);
+    return;
+  }
+  const tx = S.db.transaction(CHUNK_STORE, "readwrite");
+  const store = tx.objectStore(CHUNK_STORE);
+  for (const pcm of chunks) {
+    const seq = S.chunkSeq++;
+    store.put({
+      key: S.sessionId + ":" + String(seq).padStart(10, "0"),
+      sessionId: S.sessionId,
+      seq,
+      pcm,
+    });
+  }
+  await txDone(tx);
+  // 元信息只是恢复提示的加速缓存；这里失败不能把已落盘分块退回内存重写。
+  await saveSession({ chunkCount: S.chunkSeq, captured: S.captured }).catch(() => {});
+}
+
+async function loadChunks(sessionId) {
+  if (!S.db || !sessionId) return [];
+  return new Promise((resolve, reject) => {
+    const tx = S.db.transaction(CHUNK_STORE, "readonly");
+    const req = tx.objectStore(CHUNK_STORE).index("sessionId").getAll(IDBKeyRange.only(sessionId));
+    req.onsuccess = () => {
+      const rows = (req.result || []).sort((a, b) => Number(a.seq) - Number(b.seq));
+      resolve(rows.map((r) => r.pcm));
+    };
+    req.onerror = () => reject(req.error || new Error("录音分块读取失败"));
+  });
+}
+
+let flushPromise = null;
+async function flushPending() {
+  if (!S.pending.length) return;
+  if (flushPromise) return flushPromise;
+  flushPromise = (async () => {
+    while (S.pending.length) {
+      const batch = S.pending.splice(0);
+      try {
+        await appendChunks(batch);
+      } catch (err) {
+        // 落盘失败不能阻断录音：退回内存，保存时仍能拿到这段声音。
+        S.pending.unshift(...batch);
+        S.persistError = String((err && err.message) || err);
+        const bytes = S.chunks.reduce((n, c) => n + c.length * 2, 0);
+        if (bytes > CHUNK_MEMORY_WARN) {
+          S.persistError += "；内存缓冲已超过 32MB，请尽快结束并保存";
+        }
+        break;
+      }
+    }
+  })();
+  try {
+    await flushPromise;
+  } finally {
+    flushPromise = null;
+  }
+}
+
+async function clearSession(sessionId = S.sessionId) {
+  if (!S.db || !sessionId) return;
+  const tx = S.db.transaction(REC_STORE, "readwrite");
+  tx.objectStore(REC_STORE).delete(sessionId);
+  const index = tx.objectStore(CHUNK_STORE).index("sessionId");
+  index.openKeyCursor(IDBKeyRange.only(sessionId)).onsuccess = (ev) => {
+    const cursor = ev.target.result;
+    if (!cursor) return;
+    tx.objectStore(CHUNK_STORE).delete(cursor.primaryKey);
+    cursor.continue();
+  };
+  await txDone(tx);
+}
 
 // ---------------- T-214 重连状态机 ----------------
 // 只影响「出字」，不影响「采集」：上行断了照样录，本地 WAV 一秒不停。
@@ -315,7 +481,7 @@ function onFrame(msg) {
   }
   if (msg.type === "closed") {
     if (typeof msg.sent_ms === "number") S.sentMs = msg.sent_ms;
-    if (S.phase === "stopping") showSavePanel();
+    if (S.phase === "stopping") void showSavePanel();
   }
 }
 
@@ -343,8 +509,7 @@ function onWsClosed() {
   // 走到这里只剩「暂停后再断开」这类边缘情形：音频不丢，直接进保存面板。
   stopReconnect();
   resumeSession();
-  stopCapture();
-  showSavePanel();
+  void stopCapture().then(() => showSavePanel());
 }
 
 function sendPcm(int16) {
@@ -384,7 +549,8 @@ function onAudio(f32, peak) {
   const rate = S.ctx ? S.ctx.sampleRate : TARGET_RATE;
   const pcm = toInt16(rate === TARGET_RATE ? f32 : resample(f32, rate));
   if (!pcm.length) return;
-  S.chunks.push(pcm);
+  S.pending.push(pcm);
+  if (S.pending.length >= 8) void flushPending();
   S.captured += pcm.length;
   S.level = Math.max(peak || 0, S.level * 0.8);
   sendPcm(pcm);
@@ -415,7 +581,8 @@ function toInt16(f32) {
   return out;
 }
 
-function stopCapture() {
+async function stopCapture() {
+  await flushPending();
   if (S.timer) { clearInterval(S.timer); S.timer = null; }
   if (S.node) { try { S.node.port.onmessage = null; S.node.disconnect(); } catch (e) { /* 已断开 */ } S.node = null; }
   if (S.ctx) { try { S.ctx.close(); } catch (e) { /* 已关闭 */ } S.ctx = null; }
@@ -440,9 +607,21 @@ async function begin() {
   byId("save-panel").classList.add("hidden");
   setPhase("starting");
   try {
+    S.db = await openRecordingDb();
+    S.sessionId = S.sessionId || (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+    S.chunkSeq = 0;
+    await clearSession();
+    await saveSession({ startedAt: Date.now(), captured: 0, chunkCount: 0, pid: S.pid });
+  } catch (err) {
+    S.db = null;
+    S.sessionId = S.sessionId || (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+    S.persistError = String((err && err.message) || err);
+    toast("本机录音持久化不可用，本次只保存在内存：" + S.persistError, "error", 7000);
+  }
+  try {
     await startCapture();
   } catch (e) {
-    stopCapture();
+    await stopCapture();
     S.err = "拿不到麦克风权限：" + String((e && e.message) || e);
     setPhase("idle");
     toastError(new Error(S.err));
@@ -461,7 +640,11 @@ async function begin() {
   // 首连没接上也要能自愈：录音已经在跑，让重连状态机在后台把上行接回来
   // （与「暂停后继续」同一条路径，用户看到的观感一致）。
   if (!S.ws) reconnectWs();
-  S.timer = setInterval(() => { S.level *= 0.55; render(); }, 250);
+  S.timer = setInterval(() => {
+    S.level *= 0.55;
+    void flushPending();
+    render();
+  }, 250);
   toast(S.ws ? "开始录制" : "本地录制中（无实时文字）", "ok", 2200);
 }
 
@@ -477,7 +660,7 @@ async function pauseOrResume() {
     resumeSession();
     S.pid = S.pid; // 保留：继续录制仍写回同一个工程
     finishCaptureOnServer();
-    stopCapture();
+    await stopCapture();
     setPhase("paused");
     render();
     return;
@@ -500,20 +683,20 @@ async function pauseOrResume() {
 }
 
 /** 用户点「结束」：停采集 → 让云端把最后一句定型 → 弹保存面板。 */
-function stopRecording() {
+async function stopRecording() {
   if (S.phase !== "recording" && S.phase !== "paused") return;
   stopReconnect();          // 用户要结束了：别再后台重连（否则关了页面还在建窗口）
   const wasLive = !!S.ws;
-  stopCapture();
+  await stopCapture();
   finishCaptureOnServer();
   setPhase("stopping");
   if (!wasLive) {
     // 上行一直没接上（或刚断）：没有末帧可等，直接进保存面板。
-    showSavePanel();
+    await showSavePanel();
     return;
   }
   S.tailGuard = setTimeout(() => {
-    if (S.phase === "stopping") showSavePanel();
+    if (S.phase === "stopping") void showSavePanel();
   }, TAIL_MAX_MS);
 }
 
@@ -529,12 +712,13 @@ function finishCaptureOnServer() {
   }
 }
 
-function showSavePanel() {
+async function showSavePanel() {
   if (S.panelShown) return;
   S.panelShown = true;
   if (S.tailGuard) { clearTimeout(S.tailGuard); S.tailGuard = null; }
   stopReconnect();
   resumeSession();
+  await flushPending();
   setPhase("stopped");
   const sec = Math.round(S.captured / TARGET_RATE);
   const name = defaultName();
@@ -547,7 +731,9 @@ function showSavePanel() {
   byId("btn-save").disabled = sec < 1;
   if (sec < 1) byId("save-hint").textContent = "这段没录到声音（不到 1 秒），不值得建工程。";
   byId("save-panel").classList.remove("hidden");
-  byId("rec-target").textContent = S.pid ? "保存目标：当前工程" : "保存为「" + name + "」";
+  byId("rec-target").textContent = S.savePid
+    ? "保存目标：已创建的工程（上次上传未完成，重试不会重复建工程）"
+    : S.pid ? "保存目标：当前工程" : "保存为「" + name + "」";
   updateRetryButton();
 }
 
@@ -558,49 +744,69 @@ function defaultName() {
     " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
-/** 16k/16bit/单声道 WAV（44 字节头 + 数据）。Int16Array 视图按本机字节序写，都是小端。 */
-function buildWav() {
+/** 16k/16bit/单声道 WAV。用 Blob 分片拼装，避免再分配一份完整 ArrayBuffer。 */
+function buildWav(chunks = S.chunks) {
   let total = 0;
-  for (const c of S.chunks) total += c.length;
-  const buf = new ArrayBuffer(44 + total * 2);
-  const v = new DataView(buf);
+  for (const c of chunks) total += c.length;
+  const header = new ArrayBuffer(44);
+  const v = new DataView(header);
   const ascii = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
   ascii(0, "RIFF"); v.setUint32(4, 36 + total * 2, true); ascii(8, "WAVE");
   ascii(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
   v.setUint32(24, TARGET_RATE, true); v.setUint32(28, TARGET_RATE * 2, true);
   v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   ascii(36, "data"); v.setUint32(40, total * 2, true);
-  const pcm = new Int16Array(buf, 44);
-  let off = 0;
-  for (const c of S.chunks) { pcm.set(c, off); off += c.length; }
-  return new Blob([buf], { type: "audio/wav" });
+  return new Blob([header, ...chunks], { type: "audio/wav" });
 }
 
 async function save() {
-  if (!S.chunks.length) { toast("没有录到音频", "error"); return; }
+  if (!S.captured) { toast("没有录到音频", "error"); return; }
   setPhase("saving");
   const name = defaultName();
   try {
-    let pid = S.pid;
+    await flushPending();
+    let pid = S.savePid || S.pid;
     if (!pid) {
       const r = await VS.createEmptyProject({ name });
       pid = r.project.id;
+      // 工程一创建就记住：后续上传失败时重试复用这个 id，不再建第二个空壳（BUG-13）。
+      S.savePid = pid;
+      await saveSession({ savePid: pid, pid }).catch(() => {});
     }
+    const chunks = [...await loadChunks(S.sessionId), ...S.pending, ...S.chunks];
+    if (!chunks.length) throw new Error("录音分块读取失败：没有可保存的音频");
     const fd = new FormData();
-    fd.append("file", new File([buildWav()], name + ".wav", { type: "audio/wav" }));
-    await VS.importAudio(pid, fd);
+    fd.append("file", new File([buildWav(chunks)], name + ".wav", { type: "audio/wav" }));
+    const note = byId("save-hint");
+    note.textContent = "正在把录音上传到本机工程… 0%";
+    await VS.importAudio(pid, fd, {
+      timeoutMs: Math.max(120_000, Math.ceil(chunks.reduce((n, c) => n + c.length * 2, 0) / (256 * 1024)) * 1000),
+      onProgress: ({ ratio, loaded, total }) => {
+        note.textContent = "正在把录音上传到本机工程… " + (ratio === null
+          ? fmtSize(loaded)
+          : Math.round(ratio * 100) + "%（" + fmtSize(loaded) + " / " + fmtSize(total) + "）");
+      },
+    });
+    await clearSession().catch(() => {});
     toast("已保存，正在排队处理", "ok");
     location.href = "/project.html?id=" + encodeURIComponent(pid);
   } catch (e) {
     toastError(e);
+    byId("save-hint").textContent = S.savePid
+      ? "保存未完成，但工程已经建好；录音仍在浏览器里。点「保存」重试会复用该工程，不会重复创建。"
+      : "保存未完成；录音仍在浏览器里，可直接重试。";
     setPhase("stopped");
   }
 }
 
-function reset() {
+async function reset() {
   stopReconnect();
-  stopCapture();
+  await stopCapture();
   finishCaptureOnServer();
+  await clearSession().catch(() => {});
+  S.sessionId = "";
+  S.savePid = "";
+  S.pending = [];
   S.chunks = [];
   S.captured = 0;
   S.sentMs = 0;
@@ -618,21 +824,21 @@ function reset() {
 function wire() {
   byId("btn-start").addEventListener("click", () => { void begin(); });
   byId("btn-pause").addEventListener("click", () => { void pauseOrResume(); });
-  byId("btn-stop").addEventListener("click", stopRecording);
+  byId("btn-stop").addEventListener("click", () => { void stopRecording(); });
   byId("btn-retry").addEventListener("click", retryTranscribe);
   byId("btn-discard").addEventListener("click", () => {
     if (!window.confirm("放弃这段录音？已经录到的内容会丢掉（云端已产生的费用不退）。")) return;
-    reset();
-    toast("已放弃这段录音", "info");
+    void reset().then(() => toast("已放弃这段录音", "info"));
   });
   byId("btn-cancel-save").addEventListener("click", () => {
     if (!window.confirm("丢弃这段录音？已经录到的内容会丢掉。")) return;
-    reset();
+    void reset();
   });
   byId("btn-save").addEventListener("click", () => { void save(); });
   // 录到一半关页面 = 白录，拦一下（浏览器只允许弹自己的确认框）
   window.addEventListener("beforeunload", (e) => {
-    if (S.phase === "recording" || S.phase === "paused" || S.phase === "stopping") {
+    if (S.phase === "recording" || S.phase === "paused" || S.phase === "stopping" ||
+        (S.phase === "stopped" && S.captured > 0)) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -643,8 +849,9 @@ async function loadTarget() {
   if (!S.pid) return;
   try {
     const p = await VS.getProject(S.pid);
-    if (p.project && p.project.source_kind === "empty") {
-      byId("rec-target").textContent = "保存目标：空工程「" + p.project.name + "」";
+    const proj = p.project || p;
+    if (proj && proj.source_kind === "empty") {
+      byId("rec-target").textContent = "保存目标：空工程「" + proj.name + "」";
     } else {
       byId("rec-target").textContent = "该工程已经有录音了，本次录制会另存为一个新工程。";
       S.pid = "";
@@ -655,7 +862,52 @@ async function loadTarget() {
   }
 }
 
+/** 页面刷新/崩溃后恢复最近一次未保存录音：分块在 IndexedDB，不依赖内存。 */
+async function restorePendingSession() {
+  try {
+    S.db = await openRecordingDb();
+    const sessions = await new Promise((resolve, reject) => {
+      const tx = S.db.transaction(REC_STORE, "readonly");
+      const req = tx.objectStore(REC_STORE).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error || new Error("录音会话读取失败"));
+    });
+    const pending = sessions
+      .filter((s) => !s.savedAt)
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))[0];
+    if (!pending) return;
+    const chunks = Array.isArray(pending.chunks)
+      ? pending.chunks
+      : await loadChunks(pending.sessionId);
+    if (!chunks.length) return;
+    S.sessionId = pending.sessionId;
+    S.chunkSeq = chunks.length;
+    S.savePid = pending.savePid || "";
+    S.pid = pending.pid || S.pid;
+    S.captured = chunks.reduce((n, c) => n + c.length, 0);
+    // 旧版本可能把分块放在内存数组里；恢复后只把它作为上传来源，不常驻渲染。
+    S.chunks = [];
+    S.pending = [];
+    S.phase = "stopped";
+    setPhase("stopped");
+    const when = pending.updatedAt ? new Date(pending.updatedAt).toLocaleString() : "上次";
+    byId("rec-status").textContent =
+      "检测到一段未保存的录音（" + when + "，约 " + fmtClock(S.captured / TARGET_RATE * 1000) +
+      "）。可点「保存为工程」继续，或点「丢弃这段录音」。";
+    byId("save-hint").textContent =
+      "浏览器本地已保留完整录音分块；保存失败可重试" +
+      (S.savePid ? "，重试会复用已创建的工程。" : "。");
+    byId("save-panel").classList.remove("hidden");
+    byId("btn-save").disabled = false;
+    byId("rec-target").textContent = S.savePid
+      ? "保存目标：已创建的工程（恢复会话）"
+      : (S.pid ? "保存目标：当前工程（恢复会话）" : "保存为「" + defaultName() + "」（恢复会话）");
+  } catch {
+    /* IndexedDB 不可用：按正常空闲页启动，不挡住录音 */
+  }
+}
+
 wire();
 setPhase("idle");
 void initChrome();
-void loadTarget();
+void loadTarget().then(restorePendingSession);

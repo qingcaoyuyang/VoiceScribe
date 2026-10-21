@@ -4,7 +4,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 PID_FILE="voicescribe.pid"
-PORT="8787"
+PORT="${VS_PORT:-8787}"
 LOG_FILE="logs/voicescribe.log"
 
 if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then

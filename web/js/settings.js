@@ -786,6 +786,18 @@ async function loadProviders() {
         text: "还没有 Provider。点下面的模板一键填充，或在方舟控制台建一个推理接入点后填进来。" }));
       return;
     }
+    const defaultP = items.find((p) => p.is_default && p.enabled);
+    const notice = el("div", {
+      class: "small",
+      style: {
+        marginBottom: "8px", padding: "7px 10px", borderRadius: "7px",
+        border: "1px solid var(--line)", background: "var(--bg-soft)",
+      },
+      text: defaultP
+        ? "当前默认模型：" + defaultP.name + " / " + defaultP.model +
+          "（未指定 Provider 的纪要、画像和自动任务都会用它）"
+        : "当前没有可用的默认模型：请启用一个 Provider 并设为默认，否则纪要/画像会明确报错。",
+    });
     const table = el("table", { class: "list" });
     table.appendChild(el("thead", {}, [el("tr", {}, [
       el("th", { text: "名称" }), el("th", { text: "协议" }), el("th", { text: "模型" }),
@@ -798,9 +810,28 @@ async function loadProviders() {
         el("button", {
           class: "btn xs bad", text: "删除",
           onclick: async () => {
-            if (!confirm("删除 Provider「" + p.name + "」？交互记录会保留（冗余了名称与模型）。")) return;
-            try { await VS.deleteProvider(p.id); toast("已删除", "ok"); await loadProviders(); }
-            catch (err) { toastError(err); }
+            const extra = p.is_default
+              ? "\n\n这是当前默认模型：删除后系统会自动选另一个，正在排队但还没开始的纪要/画像可能改用新模型。"
+              : "";
+            if (!confirm("删除 Provider「" + p.name + "」？交互记录会保留（冗余了名称与模型）。" + extra)) return;
+            try {
+              await VS.deleteProvider(p.id);
+            } catch (err) {
+              if (err && err.status === 409 && err.message && err.message.includes("仍被")) {
+                if (!confirm(err.message + "\n\n仍然删除？")) return;
+                try {
+                  await VS.deleteProvider(p.id, true);
+                } catch (err2) {
+                  toastError(err2);
+                  return;
+                }
+              } else {
+                toastError(err);
+                return;
+              }
+            }
+            toast("已删除", "ok");
+            await loadProviders();
           },
         }),
       ]);
@@ -833,7 +864,7 @@ async function loadProviders() {
       ]));
     }
     table.appendChild(tb);
-    host.replaceChildren(table);
+    host.replaceChildren(notice, table);
   } catch (err) {
     host.replaceChildren(el("div", { class: "small muted", text: "Provider 列表加载失败" }));
     toastError(err);
@@ -1176,7 +1207,14 @@ async function openCallsDialog(projectId) {
     ])]));
     const tb = el("tbody");
     for (const c of items) {
-      const row = el("tr", { style: { cursor: "pointer" }, onclick: () => showDetail(c.id) }, [
+      const row = el("tr", {
+        style: { cursor: "pointer" }, tabindex: "0", role: "button",
+        title: "查看这次调用的完整请求与回复",
+        onclick: () => showDetail(c.id),
+        onkeydown: (e) => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showDetail(c.id); }
+        },
+      }, [
         el("td", { class: "small", text: fmtDate(c.created_at) }),
         el("td", { class: "small", text: PURPOSE_LABEL[c.purpose] || c.purpose }),
         el("td", { class: "small mono", text: c.model }),

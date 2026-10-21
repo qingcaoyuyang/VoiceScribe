@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +40,54 @@ RETRY_INSTRUCTION = (
 # 模型偶尔会忘掉标题行，但一份 120 字以上的正经正文绝不是「我无法生成」这类拒答。
 # 门槛放在这里而不是 prompts 里，是因为它只服务于本作业的「收下还是重试」判断。
 PLAIN_PROSE_MIN_CHARS = 120
+MAP_CACHE_SCHEMA = 1
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _map_fingerprint(rows: list[Any], chunk_chars: int, template: str) -> str:
+    """只有逐字稿、分段方式与 map 模板都相同，缓存的中间结果才可复用。"""
+
+    payload = {
+        "schema": MAP_CACHE_SCHEMA,
+        "chunk_chars": int(chunk_chars),
+        "template": str(template or ""),
+        "rows": [[int(r.seq), int(r.start_ms), int(r.end_ms), int(r.speaker_raw),
+                  str(r.text)] for r in rows],
+    }
+    return _sha(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
+def _part_fingerprint(part: list[Any], total: int, part_no: int, template: str) -> str:
+    payload = {
+        "schema": MAP_CACHE_SCHEMA,
+        "part": int(part_no),
+        "total": int(total),
+        "template": str(template or ""),
+        "rows": [[int(r.seq), str(r.text)] for r in part],
+    }
+    return _sha(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
+def _reduce_fingerprint(
+    parts: list[dict[str, Any]], template: str, kind: _MinutesKind,
+    provider: Any, project_name: str,
+) -> str:
+    """reduce 缓存指纹：分段结果、模板、产物类型、Provider 与工程名任一变化都失效。"""
+
+    payload = {
+        "schema": MAP_CACHE_SCHEMA,
+        "kind": kind.key,
+        "brief": kind.brief,
+        "template": str(template or ""),
+        "project_name": str(project_name or ""),
+        "provider_id": str(getattr(provider, "id", "") or ""),
+        "model": str(getattr(provider, "model", "") or ""),
+        "parts": parts,
+    }
+    return _sha(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
 @dataclass(frozen=True)
@@ -164,24 +213,51 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     last_call_of: dict[str, str] = {}
 
     async def _map_partials(base: float, span: float) -> list[dict[str, Any]]:
-        """分段要点（map）：两种产物**共用一次** —— 长稿不重复付 map 的钱。"""
+        """分段要点（map）：两种产物共用，并按指纹跨任务复用成功的分段。"""
         nonlocal partials, chunk_count
         if partials is not None:
             return partials
         parts = prompts.split_chunks(rows, ctx.settings.notes_chunk_chars)
         chunk_count = len(parts)
+        # map 两版共用，必须保持中性；详细/简洁模板只在 reduce 分叉。
+        template = ""
+        cache_path = ctx.files.notes_map_cache(note.version)
+        fingerprint = _map_fingerprint(rows, ctx.settings.notes_chunk_chars, template)
+        cached: dict[str, Any] = {}
+        old = ctx.files.read_json(cache_path)
+        if isinstance(old, dict) and old.get("fingerprint") == fingerprint:
+            by_part = old.get("parts")
+            if isinstance(by_part, dict):
+                cached = {
+                    str(k): v for k, v in by_part.items()
+                    if isinstance(v, dict) and isinstance(v.get("partial"), dict)
+                }
+
         acc: list[dict[str, Any]] = []
         for i, part in enumerate(parts, 1):
+            part_key = _part_fingerprint(part, len(parts), i, template)
+            hit = cached.get(part_key)
+            if hit is not None:
+                acc.append(dict(hit["partial"]))
+                continue
             emit(base + span * i / max(1, len(parts)),
                  {"stage": "map", "part": i, "total": len(parts)})
             res = await chat(
-                prompts.build_map_messages(part, roster, i, len(parts),
-                                           template=ctx.settings.notes_prompt_template),
+                prompts.build_shared_map_messages(part, roster, i, len(parts)),
                 settings=ctx.settings, provider=provider, project_id=ctx.project_id,
                 purpose="notes_map",
             )
             calls.append(res)
-            acc.append(prompts.parse_json(res.text))
+            partial = prompts.parse_json(res.text)
+            acc.append(partial)
+            cached[part_key] = {"partial": partial}
+            # 每成功一段就落盘：后续段失败时，重试只需补没成功的段。
+            with contextlib.suppress(OSError):
+                ctx.files.write_json(cache_path, {
+                    "schema": MAP_CACHE_SCHEMA,
+                    "fingerprint": fingerprint,
+                    "parts": cached,
+                })
         partials = acc
         return acc
 
@@ -191,6 +267,23 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         res: ChatResult
         if chars > ctx.settings.notes_chunk_chars:
             pts = await _map_partials(base, span * 0.6)
+            cache_path = ctx.files.notes_reduce_cache(note.version, kind.key)
+            fingerprint = _reduce_fingerprint(
+                pts, template, kind, provider, project_name
+            )
+            old = ctx.files.read_json(cache_path)
+            if (
+                not extra
+                and isinstance(old, dict)
+                and old.get("fingerprint") == fingerprint
+                and isinstance(old.get("text"), str)
+                and old["text"].strip()
+            ):
+                # 重试或补跑：复用已经成功、且输出可解析的 reduce，不再重复付费。
+                clean, content, warns = _md_or_json(
+                    str(old["text"]), valid_seqs, name_whitelist, project_name
+                )
+                return clean, content, warns
             emit(base + span * 0.8, {"stage": "reduce", "kind": kind.key})
             res = await chat(
                 prompts.build_md_reduce_messages(pts, roster, template=template,
@@ -198,6 +291,22 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 settings=ctx.settings, provider=provider, project_id=ctx.project_id,
                 purpose=kind.reduce_purpose,
             )
+            try:
+                clean, content, warns = _md_or_json(
+                    res.text, valid_seqs, name_whitelist, project_name
+                )
+            except LlmBadJson:
+                # 解析失败不落缓存：下一次重试仍要重新调用，不能把坏输出当成功。
+                pass
+            else:
+                with contextlib.suppress(OSError):
+                    ctx.files.write_json(cache_path, {
+                        "schema": MAP_CACHE_SCHEMA,
+                        "fingerprint": fingerprint,
+                        "text": res.text,
+                    })
+                calls.append(res)
+                return clean, content, warns
         else:
             emit(base + span * 0.3, {"stage": "call", "kind": kind.key})
             res = await chat(

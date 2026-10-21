@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # backup.sh —— 一键备份（S5 T-153）
-# 内容：数据库（含声纹库）+ 主密钥 + 可选工程目录；**绝不含 .env**。
-# 用法：./backup.sh [--with-projects]      产物：backups/voicescribe-<时间戳>.tar.gz
+# 内容：数据库（含声纹库）+ 可选主密钥 + 可选工程目录；**绝不含 .env**。
+# 默认不把主密钥放进同一个包：否则拿到备份即可解密声纹，违背本地隐私定位。
+# 用法：./backup.sh [--with-projects] [--with-key]
+#       产物：backups/voicescribe-<时间戳>.tar.gz
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,12 +13,14 @@ KEY_FILE="${DATA_DIR}/.keyfile"
 PROJECTS_DIR="${DATA_DIR}/projects"
 BACKUP_DIR="backups"
 WITH_PROJECTS=0
+WITH_KEY=0
 
 for arg in "$@"; do
   case "${arg}" in
     --with-projects) WITH_PROJECTS=1 ;;
-    -h|--help) echo "用法：./backup.sh [--with-projects]"; exit 0 ;;
-    *) echo "✗ 未知参数：${arg}（只支持 --with-projects）" >&2; exit 2 ;;
+    --with-key) WITH_KEY=1 ;;
+    -h|--help) echo "用法：./backup.sh [--with-projects] [--with-key]"; exit 0 ;;
+    *) echo "✗ 未知参数：${arg}（只支持 --with-projects / --with-key）" >&2; exit 2 ;;
   esac
 done
 
@@ -64,9 +68,13 @@ cp -p "${DB_FILE}" "${stage}/data/voicescribe.db"
 
 key_note="未包含（data/.keyfile 不存在）"
 if [[ -f "${KEY_FILE}" ]]; then
-  cp -p "${KEY_FILE}" "${stage}/data/.keyfile"
-  chmod 600 "${stage}/data/.keyfile"
-  key_note="已包含 data/.keyfile"
+  if [[ "${WITH_KEY}" == "1" ]]; then
+    cp -p "${KEY_FILE}" "${stage}/data/.keyfile"
+    chmod 600 "${stage}/data/.keyfile"
+    key_note="已包含 data/.keyfile（--with-key；此包可解密声纹，请单独保管）"
+  else
+    key_note="未包含（默认安全模式；需要整机灾备时显式加 --with-key）"
+  fi
 fi
 
 proj_note="未包含（需要时加 --with-projects）"
@@ -104,7 +112,11 @@ echo "✓ 备份完成：${out}（$(du -h "${out}" | cut -f1)）"
 echo "  主密钥：${key_note}"
 echo "  工程：${proj_note}"
 if [[ -f "${KEY_FILE}" ]]; then
-  echo "  ⚠ 声纹库与主密钥绑定：请把 data/.keyfile 与备份包一起保存，缺了它声纹库无法恢复。"
+  if [[ "${WITH_KEY}" == "1" ]]; then
+    echo "  ⚠ 本包内含主密钥，等同于声纹库钥匙：请与普通备份分开保管。"
+  else
+    echo "  ⚠ 主密钥未进包：请单独保管 data/.keyfile；缺了它声纹库无法恢复。"
+  fi
 elif [[ "$(uname -s)" == "Darwin" ]]; then
   echo "  ⚠ 主密钥在 macOS 钥匙串里（不在备份包内）：换机恢复前先在钥匙串恢复该密钥。"
 fi

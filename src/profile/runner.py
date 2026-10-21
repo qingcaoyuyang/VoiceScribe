@@ -75,7 +75,17 @@ def _project_list(
     by_project: dict[str, list[Any]], proj_names: dict[str, str]
 ) -> list[dict[str, Any]]:
     return [
-        {"project_id": pid, "name": proj_names.get(pid, pid), "sentences": len(by_project[pid])}
+        {
+            "project_id": pid,
+            "name": proj_names.get(pid, pid),
+            "sentences": len(by_project[pid]),
+            # 新证据同时记录有效语音时长与文本量；老画像没有这两个键，
+            # profile_state 会退回句子数口径，保证旧数据仍可判断。
+            "corpus_ms": sum(
+                max(0, int(r.end_ms) - int(r.start_ms)) for r in by_project[pid]
+            ),
+            "chars": sum(len(str(r.text or "")) for r in by_project[pid]),
+        }
         for pid in by_project
     ]
 

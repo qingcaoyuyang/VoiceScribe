@@ -221,6 +221,11 @@ async def profiles_sync(
     st = vs(request)
     b = body or ProfileSyncBody()
     try:
+        if b.dry_run:
+            preview = profile_sync.estimate_batch(
+                st, scope=b.scope, provider_id=b.provider_id
+            )
+            return ok({**preview, "scope": b.scope, "dry_run": True})
         result = await profile_sync.batch(st, scope=b.scope, provider_id=b.provider_id)
     except ValueError as exc:
         raise InvalidRequest(str(exc)) from None

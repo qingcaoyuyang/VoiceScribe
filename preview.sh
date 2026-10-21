@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PORT="8787"
+PORT="${VS_PORT:-8787}"
 URL="http://127.0.0.1:${PORT}"
 PID_FILE="voicescribe.pid"
 LAUNCH_LOG="logs/preview.out"

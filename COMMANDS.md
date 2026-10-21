@@ -123,7 +123,8 @@
 
 | 命令 | 作用 |
 |---|---|
-| `./backup.sh` | 备份数据库 + 主密钥（**不含 .env**） |
+| `./backup.sh` | 备份数据库（默认不含主密钥；**不含 .env**） |
+| `./backup.sh --with-key` | 连同主密钥一起备份（整机灾备；需单独保管） |
 | `./backup.sh --with-projects` | 连工程音频一起备份 |
 | `./restore.sh backups/xxx.tar.gz` | 恢复（先校验再覆盖，覆盖前自动留回滚快照） |
 | `./diagnose.sh` | 生成脱敏诊断包 `logs/diag-*.zip` |
@@ -131,8 +132,9 @@
 | `uv run python scripts/shrink_projects.py --apply` | 真删旧版派生音频（只删写死的三类） |
 | `uv run python scripts/verify_no_plaintext_embedding.py` | 校验声纹库无明文向量 |
 
-备份/恢复的边界：`.env`（凭据）永不进备份包；`data/.keyfile`（主密钥）进包，
-缺了它声纹库解不开 —— 请与备份包一起保存。
+备份/恢复的边界：`.env`（凭据）永不进备份包；`data/.keyfile`（主密钥）默认**不进包**，
+需要整机灾备时显式加 `--with-key`。不带密钥的备份更安全，但换机恢复声纹库前必须先恢复
+原钥匙串或 `.keyfile`；带密钥的包等同于声纹库钥匙，必须单独保管。
 
 ## 排障
 

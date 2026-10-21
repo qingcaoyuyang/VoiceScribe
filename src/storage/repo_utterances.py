@@ -252,6 +252,40 @@ def all_by_speaker(speaker_id: str) -> list[UttRow]:
     return [UttRow.from_row(r) for r in db.query(sql, (speaker_id,))]
 
 
+def speaker_coverage_map() -> dict[str, dict[str, Any]]:
+    """一次聚合所有已认名发言：speaker_id → 句数/时长/字符/工程集合。
+
+    画像总览用它替代「每个人一次 all_by_speaker」的 N+1 查询。只返回聚合值，
+    不把逐字稿正文带进内存。
+    """
+
+    from src.storage import db
+
+    rows = db.query(
+        """SELECT speaker_id,
+                  COUNT(*) AS sentences,
+                  COALESCE(SUM(MAX(0,end_ms-start_ms)),0) AS corpus_ms,
+                  COALESCE(SUM(LENGTH(COALESCE(text,''))),0) AS chars,
+                  GROUP_CONCAT(DISTINCT project_id) AS project_ids
+             FROM utterances
+            WHERE speaker_id IS NOT NULL AND speaker_id<>''
+            GROUP BY speaker_id"""
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        pids = sorted(
+            {str(x) for x in str(r["project_ids"] or "").split(",") if x}
+        )
+        out[str(r["speaker_id"])] = {
+            "sentences": int(r["sentences"] or 0),
+            "corpus_ms": int(r["corpus_ms"] or 0),
+            "seconds": round(int(r["corpus_ms"] or 0) / 1000),
+            "chars": int(r["chars"] or 0),
+            "project_ids": pids,
+        }
+    return out
+
+
 def count_by_project(
     project_id: str,
     *,

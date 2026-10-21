@@ -238,7 +238,9 @@ def test_t161_legacy_backfill_and_verify_script(tmp_path: Path) -> None:
     db.init_db(db_path)
     verify = _verify()
     try:
-        repo_speakers.set_secret_box(None)  # 模拟「老库 + 当时还没有加密」
+        # 模拟「老库 + 当时还没有加密」。生产启动会传 required=True，
+        # 测试要单独降级，不能为了测试放宽生产的安全边界。
+        repo_speakers.set_secret_box(None, required=False)
         sid = "legacy00000000000000000000000001"
         repo_speakers.create_speaker(
             sid=sid, name="老库甲", center=_unit_vec(0), color="#3B82F6", model_version="v4"
@@ -257,7 +259,28 @@ def test_t161_legacy_backfill_and_verify_script(tmp_path: Path) -> None:
         sp = repo_speakers.get_speaker(sid)  # 迁移不丢数据
         assert sp is not None and float(sp.center[0]) == pytest.approx(1.0)
     finally:
-        repo_speakers.set_secret_box(None)
+        repo_speakers.set_secret_box(None, required=False)
+        db.close_thread_connection()
+
+
+def test_t161_production_mode_refuses_plaintext_embedding(tmp_path: Path) -> None:
+    """生产启动密钥不可用时，必须拒绝写声纹，而不是静默降级成明文。"""
+
+    db_path = tmp_path / "voicescribe.db"
+    db.close_thread_connection()
+    db.init_db(db_path)
+    try:
+        repo_speakers.set_secret_box(None, required=True)
+        with pytest.raises(crypto.CryptoError, match="主密钥不可用"):
+            repo_speakers.create_speaker(
+                sid="blocked000000000000000000000001",
+                name="禁止明文",
+                center=_unit_vec(0),
+                color="#3B82F6",
+                model_version="v4",
+            )
+    finally:
+        repo_speakers.set_secret_box(None, required=False)
         db.close_thread_connection()
 
 

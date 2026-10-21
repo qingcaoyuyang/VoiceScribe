@@ -16,6 +16,7 @@ from src.api.schemas import NoteBody, NotePatchBody, ok, vs
 from src.constants import TaskKind
 from src.llm import prompts
 from src.llm import registry as llm_registry
+from src.llm.cost import compute_cost_yuan
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound
 from src.state import AppState
@@ -26,6 +27,50 @@ from src.util.mdtext import md_to_blocks
 log = get_logger(__name__)
 
 router = APIRouter(tags=["notes"])
+
+# 估算不是报价：按字符数近似 token，再留出提示词/输出/重试的区间。
+CHARS_PER_TOKEN = 1.6
+PROMPT_OVERHEAD_TOKENS = 900
+OUTPUT_TOKENS_PER_CALL = 1800
+
+
+def _estimate_calls(chars: int, chunk_chars: int, *, kinds: int = 2) -> tuple[int, int]:
+    """返回 (最少, 最多) 次调用。
+
+    短稿一次成稿 = 每种产物 1 次；长稿 = 每个 chunk 1 次 map + 每种产物 1 次 reduce。
+    最多按每种产物各带一次重试估算，避免把「模型抽风」说成免费。
+    """
+
+    if chars <= chunk_chars:
+        return kinds, kinds * 2
+    chunks = max(1, (chars + chunk_chars - 1) // chunk_chars)
+    return chunks + kinds, chunks + kinds * 2
+
+
+def estimate_note_cost(
+    *, chars: int, chunk_chars: int, price_in: float, price_out: float
+) -> dict[str, Any]:
+    """纪要约花费的保守区间；单价为 0 时明确标成「未配置单价」。"""
+
+    lo_calls, hi_calls = _estimate_calls(chars, chunk_chars)
+    prompt_tokens = max(1, int(chars / CHARS_PER_TOKEN)) + PROMPT_OVERHEAD_TOKENS
+    per_call_out = OUTPUT_TOKENS_PER_CALL
+    lo = compute_cost_yuan(
+        prompt_tokens=prompt_tokens * lo_calls,
+        completion_tokens=per_call_out * lo_calls,
+        price_in=price_in, price_out=price_out,
+    )
+    hi = compute_cost_yuan(
+        prompt_tokens=prompt_tokens * hi_calls,
+        completion_tokens=per_call_out * hi_calls,
+        price_in=price_in, price_out=price_out,
+    )
+    return {
+        "min_calls": lo_calls, "max_calls": hi_calls,
+        "min_yuan": lo, "max_yuan": hi,
+        "priced": bool(price_in or price_out),
+        "basis": f"按 {chars} 字、分段 {chunk_chars} 字与 Provider 单价估算；实际以调用记录为准",
+    }
 
 
 def _content_of(n: repo_llm.NoteRow) -> dict[str, Any]:
@@ -109,6 +154,12 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
         raise InvalidRequest("该工程还没有逐字稿，无法生成纪要")
     b = body or NoteBody()
     provider = llm_registry.resolve(st.settings, b.provider_id)
+    rows = repo_utterances.all_by_project(pid)
+    chars = sum(len(r.text) for r in rows)
+    estimate = estimate_note_cost(
+        chars=chars, chunk_chars=st.settings.notes_chunk_chars,
+        price_in=provider.price_in, price_out=provider.price_out,
+    )
     note = repo_llm.create_note(
         project_id=pid,
         template=b.template,
@@ -124,8 +175,11 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
         "task_id": tid,
         "version": note.version,
         "project": proj.name,
-        # 费用要等真跑完才知道（分段数取决于逐字稿长度）→ 这里不猜，报 0
-        "est_cost_yuan": 0.0,
+        # 这是「可预期的保守区间」，不是最终账单；完成后以 llm_calls 的实际费用为准。
+        "est_cost_yuan": estimate["min_yuan"],
+        "est_cost_max_yuan": estimate["max_yuan"],
+        "est_calls": [estimate["min_calls"], estimate["max_calls"]],
+        "cost_estimate": estimate,
     })
 
 

@@ -254,10 +254,20 @@ async def tos_cleanup(request: Request, project_id: str | None = None) -> dict[s
     st = vs(request)
     from src.cloud.tos_client import TosClient  # 局部导入：H9 外网只在 cloud/*
 
-    if project_id:
-        rows = [r for r in repo_projects.list_projects(limit=1000) if r.id == project_id]
-    else:
-        rows = [r for r in repo_projects.list_projects(limit=1000) if not r.tos_cleaned]
+    rows: list[repo_projects.ProjectRow] = []
+    offset = 0
+    page = 500
+    while True:
+        batch = repo_projects.list_projects(limit=page, offset=offset)
+        if not batch:
+            break
+        if project_id:
+            rows.extend(r for r in batch if r.id == project_id)
+        else:
+            rows.extend(r for r in batch if not r.tos_cleaned)
+        if len(batch) < page:
+            break
+        offset += page
 
     tos = TosClient(st.settings)
     cleaned: list[str] = []

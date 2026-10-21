@@ -329,6 +329,61 @@ def test_profile_state_missing_then_ok_then_stale(s7_env: dict[str, Any]) -> Non
     assert profile_sync.profile_state(sid)["state"] == "stale"
 
 
+def test_profile_state_uses_effective_corpus_not_just_sentence_count(
+    s7_env: dict[str, Any],
+) -> None:
+    """同一批工程里语音时长或文本量增长 20% 才算过期，不再被大量短句误导。"""
+
+    sid = _attribution(s7_env, name="语料口径", raw=RAW_MAIN)
+    pid = s7_env["pid"]
+    cov = profile_sync.coverage(sid)
+    # 句数很多但每条只有 1 秒/2 字：旧口径会因句子数翻倍判 stale。
+    repo_profiles.upsert_profile(
+        sid, status="ok", generation=1,
+        evidence_json={"projects": [{
+            "project_id": pid, "sentences": max(1, cov["sentences"] // 2),
+            "corpus_ms": cov["corpus_ms"], "chars": cov["chars"],
+        }]},
+    )
+    assert profile_sync.profile_state(sid)["state"] == "ok"
+
+    # 有效语音时长明显增加 → stale，即使句子数没变。
+    repo_profiles.upsert_profile(
+        sid, evidence_json={"projects": [{
+            "project_id": pid, "sentences": cov["sentences"],
+            "corpus_ms": max(1, int(cov["corpus_ms"] * 0.7)), "chars": cov["chars"],
+        }]},
+    )
+    state = profile_sync.profile_state(sid)
+    assert state["state"] == "stale" and "语音" in state["reason"]
+    assert state["corpus_ms"] == cov["corpus_ms"] and state["chars"] == cov["chars"]
+
+    # 文本量明显增加也触发 stale。
+    repo_profiles.upsert_profile(
+        sid, evidence_json={"projects": [{
+            "project_id": pid, "sentences": cov["sentences"],
+            "corpus_ms": cov["corpus_ms"], "chars": max(1, int(cov["chars"] * 0.7)),
+        }]},
+    )
+    assert profile_sync.profile_state(sid)["state"] == "stale"
+
+
+def test_profile_state_legacy_evidence_falls_back_to_sentences(
+    s7_env: dict[str, Any],
+) -> None:
+    """老画像只有句数证据时仍按句数判断，不因缺字段永远显示「已是最新」。"""
+
+    sid = _attribution(s7_env, name="旧证据", raw=RAW_MAIN)
+    pid = s7_env["pid"]
+    repo_profiles.upsert_profile(
+        sid, status="ok", generation=1,
+        evidence_json={"projects": [{"project_id": pid, "sentences": 10}]},
+    )
+    state = profile_sync.profile_state(sid)
+    assert state["state"] == "stale"
+    assert "新增" in state["reason"] and state["new_sentences"] > 0
+
+
 def test_profile_state_insufficient_is_honest_and_free(s7_env: dict[str, Any]) -> None:
     """语料不足：明说不足、说清门槛，且**不排任何作业**（不花钱）。"""
 
@@ -426,6 +481,51 @@ def test_batch_rejects_unknown_scope(s7_env: dict[str, Any]) -> None:
     st = _FakeState(s7_env["settings"])
     with pytest.raises(ValueError, match="scope"):
         asyncio.run(profile_sync.batch(st, scope="everything"))
+
+
+def test_speaker_coverage_map_aggregates_in_one_query(s7_env: dict[str, Any]) -> None:
+    """总览一次聚合出句数/时长/字符/工程，和逐人 coverage 口径一致。"""
+
+    sid = _attribution(s7_env, name="聚合", raw=RAW_MAIN)
+    cov = profile_sync.coverage(sid)
+    agg = repo_utterances.speaker_coverage_map()[sid]
+    assert agg["sentences"] == cov["sentences"]
+    assert agg["corpus_ms"] == cov["corpus_ms"]
+    assert agg["chars"] == cov["chars"]
+    assert agg["project_ids"] == cov["project_ids"]
+    assert agg["seconds"] == round(cov["corpus_ms"] / 1000)
+
+
+def test_estimate_batch_prices_before_enqueue(s7_env: dict[str, Any]) -> None:
+    """批量预估有单价时给出非零区间，且不写画像行、不排队。"""
+
+    sid = _attribution(s7_env, name="预估", raw=RAW_MAIN)
+    provider = _provider(s7_env["settings"], name="预估模型", is_default=0,
+                         price_in=1.0, price_out=2.0)
+    st = _FakeState(s7_env["settings"])
+
+    out = profile_sync.estimate_batch(st, scope="needs_work", provider_id=provider.id)
+    assert out["priced"] is True
+    assert out["estimated_count"] == 1 and out["eligible"] == 1
+    item = next(x for x in out["items"] if x["speaker_id"] == sid)
+    assert item["est_cost_yuan"] > 0 and item["est_cost_max_yuan"] >= item["est_cost_yuan"]
+    assert item["est_calls"][0] >= 1
+    assert st.orchestrator.calls == []
+    assert repo_profiles.get_profile(sid) is None
+
+
+def test_estimate_batch_says_unpriced_when_provider_has_no_price(
+    s7_env: dict[str, Any],
+) -> None:
+    """没填单价时明确 priced=false，不把 0 元伪装成免费。"""
+
+    _attribution(s7_env, name="无单价", raw=RAW_MAIN)
+    provider = _provider(s7_env["settings"], name="无单价模型", is_default=0,
+                         price_in=0.0, price_out=0.0)
+    st = _FakeState(s7_env["settings"])
+    out = profile_sync.estimate_batch(st, scope="needs_work", provider_id=provider.id)
+    assert out["priced"] is False
+    assert out["est_cost_yuan"] == 0 and out["est_cost_max_yuan"] == 0
 
 
 def test_on_project_finalized_gates_on_status_and_switches(s7_env: dict[str, Any]) -> None:
@@ -532,6 +632,22 @@ def test_sync_route_enqueues_and_audits(
     assert any(a["action"] == "profile_sync" for a in repo_audit.list_recent(limit=50))
     # 非法 scope 由 schema 的 pattern 挡住（全局异常处理器统一翻成 400）
     assert api.post("/api/profiles/sync", json={"scope": "everything"}).status_code == 400
+
+
+def test_sync_dry_run_returns_estimate_without_writing_or_queueing(
+    api: TestClient, s7_env: dict[str, Any]
+) -> None:
+    """dry_run 只读：返回预估、不建 pending 行、不入队、不写审计。"""
+
+    sid = _attribution(s7_env, name="预演", raw=RAW_MAIN)
+    before_audit = len(repo_audit.list_recent(limit=200))
+    r = api.post("/api/profiles/sync", json={"scope": "needs_work", "dry_run": True})
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["dry_run"] is True and data["scope"] == "needs_work"
+    assert data["eligible"] == 1
+    assert repo_profiles.get_profile(sid) is None
+    assert len(repo_audit.list_recent(limit=200)) == before_audit
 
 
 def test_profile_view_before_generation_has_state_and_empty_history(

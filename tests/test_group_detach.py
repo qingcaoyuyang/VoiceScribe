@@ -170,6 +170,40 @@ def test_group_confirm_does_not_swallow_individual_revocations(
                if r.speaker_id == sid_other) == 146 - 4
 
 
+def test_only_unnamed_unassign_does_not_clear_named_rows(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """混组卡片的「撤销认名」只能作用于未认名子集，不能顺手清空 A 的句子。"""
+
+    pid = pristine_golden["pid"]
+    sid_a = _make_speaker(pristine_client, pid, 3, "撤销作用域-甲")
+    revoked = _mimic_ab_merged(pristine_client, pid, 1, sid_a, keep=5)
+    named = {
+        r.id: (r.speaker_id, r.match_state, bool(r.corrected))
+        for r in repo_utterances.rows_by_speaker_raw(pid, 1)
+        if r.id not in revoked
+    }
+    assert len(named) == 141
+    assert all(v[0] == sid_a for v in named.values())
+
+    d = _data(pristine_client.post(
+        f"/api/projects/{pid}/speakers/1/resolve",
+        json={
+            "action": "unassign",
+            "apply_all": True,
+            "only_unnamed": True,
+        },
+    ))
+    assert d["action"] == "unassign" and d["applied"] == 5
+
+    for uid, expected in named.items():
+        r = _row(pid, uid)
+        assert (r.speaker_id, r.match_state, bool(r.corrected)) == expected, uid
+    for uid in revoked:
+        r = _row(pid, uid)
+        assert r.speaker_id is None and r.match_state == "new" and bool(r.corrected)
+
+
 def test_whole_group_unassign_then_confirm_can_name_back(
     pristine_client: TestClient, pristine_golden: dict[str, Any]
 ) -> None:

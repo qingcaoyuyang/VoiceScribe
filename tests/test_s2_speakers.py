@@ -425,8 +425,22 @@ def test_enroll_single_utterance_new_then_confirm(
 
     pid = golden_copy['pid']
     u = _longest(pid)
-    r = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
-                    json={'action': 'new', 'name': '单句-王小明', 'consent': True})
+    from src.voice import extractor as extractor_mod
+
+    window_calls: list[tuple[int, int]] = []
+    real_embed_window = extractor_mod.EmbeddingExtractor.embed_window
+
+    def _record_window(self: Any, path: Any, start_ms: int, end_ms: int) -> Any:
+        window_calls.append((int(start_ms), int(end_ms)))
+        return real_embed_window(self, path, start_ms, end_ms)
+
+    extractor_mod.EmbeddingExtractor.embed_window = _record_window  # type: ignore[method-assign]
+    try:
+        r = client.post(f'/api/projects/{pid}/utterances/{u.id}/enroll',
+                        json={'action': 'new', 'name': '单句-王小明', 'consent': True})
+    finally:
+        extractor_mod.EmbeddingExtractor.embed_window = real_embed_window  # type: ignore[method-assign]
+    assert window_calls == [(u.start_ms, u.end_ms)], "单句建档只应解码该句时间窗"
     assert r.status_code == 200, r.text
     d = _data(r)
     assert d['action'] == 'new' and d['dur_ms'] == _dur_ms(u) >= 1500

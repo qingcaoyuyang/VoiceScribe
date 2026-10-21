@@ -4,6 +4,7 @@
  * 规则：这里每一个颜色都走变量 —— 画布/内联样式要色时读 rgb()（见 api.js 的 cssColor）。
  */
 :root {
+  --topbar-h: 56px;
   --bg: #0f1115;
   --bg-soft: #161a22;
   --panel: #1b2029;
@@ -11,10 +12,10 @@
   --line: #2b3340;
   --text: #e6e9ef;
   --muted: #97a1b0;
-  --accent: #3b82f6;
+  --accent: #60a5fa;
   --ok: #10b981;
-  --warn: #f59e0b;
-  --bad: #ef4444;
+  --warn: #fbbf24;
+  --bad: #f87171;
   --radius: 10px;
   --shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
   /* 语义色：深色取下面这组值，浅色块里整组换掉（两套主题的骨架必须完全一致） */
@@ -23,7 +24,7 @@
   --hover: rgba(255, 255, 255, 0.025);
   --hover-soft: rgba(255, 255, 255, 0.03);
   --press: rgba(255, 255, 255, 0.08);
-  --on-accent: #ffffff;
+  --on-accent: #08111f;
   --on-ok: #06281d;                         /* 绿底按钮上的文字（深色底需要深字） */
   --accent-2: #06b6d4;                       /* 进度条渐变第二色 */
   --utt-text: #d6dbe4;
@@ -35,7 +36,7 @@
   --grid-hot: #f5c14e;
   --chart-prev: #cbd5e1;
   --chart-alt: #cbd5e1;
-  --warn-fg: #f5c14e;
+  --warn-fg: #fcd34d;
   --tag-ok-fg: #6ee7b7;
   --tag-warn-fg: #fcd34d;
   --tag-new-fg: #c4b5fd;
@@ -55,8 +56,8 @@
   --stage-active-bg: rgba(59, 130, 246, 0.25);
   --stage-active-line: rgba(59, 130, 246, 0.5);
   --stage-active-fg: #ffffff;
-  --karaoke-bg: rgba(59, 130, 246, 0.42);
-  --karaoke-fg: #ffffff;
+  --karaoke-bg: rgba(96, 165, 250, 0.38);
+  --karaoke-fg: #f8fbff;
   /* 色板选中环：深色底用白环才看得见，浅色底必须换深环（此前写死 #fff，
      在浅色下白环压在白卡片上等于没有选中提示；另有一处引用了从未定义的 --fg）。 */
   --swatch-ring: #ffffff;
@@ -289,6 +290,29 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
   .ph-actions { flex: 1 1 100%; margin-left: 0; }
 }
 
+/* 394px 级窄屏：工程详情页不再横向溢出。
+   页头动作允许换行、筛选工具区单独一行；所有 grid/flex 子项补 min-width:0，
+   让长工程名/费用胶囊在自身容器里截断，而不是把整页撑出屏幕。 */
+@media (max-width: 520px) {
+  .wrap { padding-left: 12px; padding-right: 12px; }
+  .page-head.ph-head { grid-template-columns: auto minmax(0, 1fr); }
+  .ph-actions { flex-wrap: wrap; overflow-x: visible; }
+  .ph-actions .menu-wrap { min-width: 0; }
+  .detail, .detail > *, .filter-row, .filter-row > *, .wave-toolbar { min-width: 0; }
+  .filter-row { flex-wrap: nowrap; gap: 6px; }
+  .filter-row .filters {
+    flex: 1 1 0; min-width: 0; width: auto;
+    flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+  }
+  .filter-tools { flex: 0 0 auto; width: auto; gap: 6px; }
+  .filter-tools input[type="text"] {
+    flex: 1 1 auto; width: auto; min-width: 0; max-width: none;
+  }
+  .wave-toolbar { gap: 6px; }
+  .wave-toolbar .time-now { min-width: 92px; }
+  .card { padding: 12px; }
+}
+
 .grid { display: grid; gap: 14px; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 
@@ -325,8 +349,9 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn.primary { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 .btn.ok { background: var(--ok); border-color: transparent; color: var(--on-ok); }
-.btn.warn { background: var(--warn); border-color: transparent; color: var(--on-accent); }
-.btn.bad { background: var(--bad); border-color: transparent; color: var(--on-accent); }
+.btn.warn, .btn.bad { border-color: transparent; color: #160b02; }
+.btn.warn { background: var(--warn); }
+.btn.bad { background: var(--bad); }
 .btn.ghost { background: transparent; }
 .btn.sm { padding: 4px 9px; font-size: 12.5px; border-radius: 7px; }
 .btn.xs { padding: 2px 7px; font-size: 12px; border-radius: 6px; }
@@ -352,6 +377,8 @@ label.field input, label.field select, label.field textarea { width: 100%; }
 
 /* ---------- 徽标 ---------- */
 .tag {
+  appearance: none;
+  font: inherit;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -459,14 +486,18 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 /* 关键在高度上限：栏比视口还高时，sticky 就没有可粘的余量（grid area 与自身等高）。
    把栏（内层卡片）的高度钉在「一屏以内」，它才有地方可粘 —— 滚动页面时栏跟着走，
    而栏内超出的一截由栏自己的滚动条承接（滚动条就出现在栏里，用户一眼看见）。 */
-.detail-rail { position: sticky; top: 66px; max-height: calc(100dvh - 160px); min-height: 0; }
+.detail-rail {
+  position: sticky; top: calc(var(--topbar-h) + 10px);
+  max-height: calc(100dvh - var(--topbar-h) - 92px); min-height: 0;
+}
 /* ⚠️ 这里**不能**写 `scrollbar-width`：Chromium 一旦看到这个属性，就会整体禁用该元素
    的 `::-webkit-scrollbar` 规则 —— 实测「滚 8px 常驻条」写了却始终只有 2px，
    栏内根本没有可见滚动条，用户看到的仍是「第 3 张卡就到头了」。
    `overflow-y: scroll` 让滚动条**常驻**（而不是 overlay 那种要滚才出现），
    它是「这一栏下面还有 9 张卡」的唯一提示。 */
 .detail-rail > .card {
-  max-height: calc(100dvh - 160px); overflow-y: scroll; overscroll-behavior: contain;
+  max-height: calc(100dvh - var(--topbar-h) - 92px);
+  overflow-y: scroll; overscroll-behavior: contain;
 }
 .detail-rail > .card::-webkit-scrollbar { width: 10px; }
 .detail-rail > .card::-webkit-scrollbar-track { background: transparent; }
@@ -497,7 +528,7 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .sub-card[open] .sub-card-head::after { content: "▴"; }
 .sub-card > div { padding: 0 16px 14px; }
 
-.player-panel { position: sticky; top: 56px; z-index: 20; }
+.player-panel { position: sticky; top: calc(var(--topbar-h) + 4px); z-index: 20; }
 .wave-box { position: relative; margin: 8px 0 4px; }
 .wave-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 6px; flex-wrap: wrap; }
 .time-now { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); min-width: 108px; }
@@ -578,6 +609,10 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chip:hover { border-color: var(--edge); color: var(--text); }
 .chip.on { background: var(--panel-2); color: var(--text); border-color: var(--accent); }
 .chip .cnt { font-variant-numeric: tabular-nums; opacity: 0.75; }
+button.chip { appearance: none; font-family: inherit; }
+button.chip:focus-visible, .tag:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 button.chip { font-family: inherit; }
 .chip.primary { background: var(--accent); border-color: transparent; color: var(--on-accent); font-weight: 600; }
 .chip.primary:hover { filter: brightness(1.1); color: var(--on-accent); }
@@ -905,7 +940,10 @@ button.chip { font-family: inherit; }
 th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--text); }
 
-.settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 56px; }
+.settings-nav {
+  display: flex; flex-direction: column; gap: 4px;
+  position: sticky; top: calc(var(--topbar-h) + 4px);
+}
 .settings-nav-btn {
   appearance: none; display: flex; flex-direction: column; gap: 1px;
   text-align: left; border: 1px solid transparent; border-radius: 9px;

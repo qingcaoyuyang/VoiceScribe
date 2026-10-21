@@ -270,8 +270,8 @@ def _record(
 ) -> str:
     """H12 的唯一落库点：先算钱、再落记录、最后按保留策略裁剪。
 
-    裁剪只对「工程内调用」做 —— 连通性测试（project_id 为空）不进任何工程的配额，
-    否则点几次「测试连接」就会把某工程的交互记录挤掉。
+    工程调用与全局调用（画像、连通性测试）分别计数；全局调用不会挤掉任何工程的
+    交互记录，但自身也必须有上限，否则画像长期运行会把 llm_calls 无限撑大。
     """
 
     u = usage_of(usage)
@@ -286,11 +286,11 @@ def _record(
         total_tokens=u["total_tokens"] or None, latency_ms=latency_ms, cost_yuan=cost,
         status=status, error=scrub(error) if error else None,
     )
-    if project_id and settings.llm_calls_keep > 0:
+    if settings.llm_calls_keep > 0:
         try:
             repo_llm.trim_calls(project_id, settings.llm_calls_keep)
         except Exception:   # 裁剪失败不能影响调用本身
-            log.warning("交互记录裁剪失败 project=%s", project_id, exc_info=True)
+            log.warning("交互记录裁剪失败 project=%s", project_id or "(global)", exc_info=True)
     return cid
 
 

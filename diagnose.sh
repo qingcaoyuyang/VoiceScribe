@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 LOG_DIR="logs"
-PORT="8787"
+PORT="${VS_PORT:-8787}"
 
 PYTHON=""
 if [[ -x ".venv/bin/python" ]]; then

@@ -89,3 +89,14 @@ class EmbeddingExtractor:
         seg = full_pcm[s0:s1]
         pcm = seg.astype(np.float32) / 32768.0 if int16_in else seg
         return self.embed_pcm(pcm)
+
+    def embed_window(self, path: Path, start_ms: int, end_ms: int) -> np.ndarray:
+        """直接从音视频时间窗解码并提取声纹（单句建档专用）。
+
+        不先解码整段音频，避免长会议里每点一次「用这句建档」都复制一份整段 PCM。
+        """
+
+        from src.util import ffmpeg
+
+        pcm = ffmpeg.decode_window_pcm16(path, start_ms, end_ms)
+        return self.embed_slice(pcm, 0, max(1, int(end_ms) - int(start_ms)))

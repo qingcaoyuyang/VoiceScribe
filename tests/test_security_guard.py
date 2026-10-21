@@ -232,6 +232,30 @@ def test_open_import_zip_accepts_normal_package() -> None:
     assert set(zf.namelist()) == {"manifest.json", "audio.wav"}
 
 
+def test_copy_zip_member_limited_charges_actual_bytes_and_cleans_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨成员累计的是实际解压字节；第二个成员超限时不能留下半截文件。"""
+
+    from src.api import routes_projects
+    from src.pipeline.errors import ImportTooLarge
+
+    blob = _zip_with({"a.wav": b"a" * 1024, "b.wav": b"b" * 768})
+    zf = routes_projects._open_import_zip(blob)
+    monkeypatch.setattr(routes_projects, "MAX_IMPORT_UNCOMPRESSED_BYTES", 1500)
+
+    first = tmp_path / "a.wav"
+    second = tmp_path / "b.wav"
+    assert routes_projects._copy_zip_member_limited(zf, "a.wav", first, 1500) == 1024
+
+    with pytest.raises(ImportTooLarge) as ei:
+        routes_projects._copy_zip_member_limited(zf, "b.wav", second, 1500)
+
+    assert ei.value.detail["uncompressed_bytes"] == 1792
+    assert first.read_bytes() == b"a" * 1024
+    assert not second.exists(), "超限后必须删除已经打开的半截目标文件"
+
+
 def test_bad_zip_raises_audio_unsupported() -> None:
     """不是 zip -> AUDIO_UNSUPPORTED（沿用原有口径，前端已有对应提示）。"""
 

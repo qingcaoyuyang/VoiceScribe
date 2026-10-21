@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 
 def test_expected_tables_match_schema() -> None:
@@ -71,6 +74,26 @@ def test_migration_backfills_dropped_column(tmp_db: Path) -> None:
     cols = {r["name"] for r in db.query("PRAGMA table_info(projects)")}
     assert "scene" in cols
     assert db.scalar("SELECT COUNT(*) FROM migrations WHERE id='M-01'") == 1
+
+
+def test_migration_backup_never_overwrites_existing_bak(tmp_db: Path) -> None:
+    """已有 .bak 时必须另存时间戳文件，不能删除用户原备份。"""
+
+    from src.storage import db
+
+    bak = tmp_db.with_suffix(tmp_db.suffix + ".bak")
+    bak.write_bytes(b"user-owned-backup")
+    db.execute("ALTER TABLE projects DROP COLUMN scene")
+    db.execute("DELETE FROM migrations WHERE id='M-01'")
+
+    db.close_thread_connection()
+    db.init_db(tmp_db)
+
+    assert bak.read_bytes() == b"user-owned-backup"
+    backups = list(tmp_db.parent.glob(f"{bak.name}-*"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as con:
+        assert con.execute("SELECT COUNT(*) FROM migrations").fetchone()[0] > 0
 
 
 def _put_setting(key: str, value: str) -> None:
@@ -149,3 +172,90 @@ def test_migration_keeps_user_tuned_thresholds(tmp_db: Path) -> None:
 
     assert db.scalar("SELECT value FROM settings WHERE key='auto_confirm_pct'") == "0.42"
     assert db.scalar("SELECT value FROM settings WHERE key='auto_name_min_ms'") == "999"
+
+
+def test_sample_orphans_are_cleaned_and_uniqueness_is_enforced(tmp_db: Path) -> None:
+    """M-23：清工程/句子孤儿与重复样本，并用唯一索引守住后续写入。"""
+
+    from src.storage import db
+
+    db.execute(
+        "INSERT INTO projects(id,name,source_path,source_kind,source_ext,status,"
+        "created_at,updated_at) VALUES('p1','工程','p1/source.wav','audio','wav','created',1,1)"
+    )
+    db.execute(
+        "INSERT INTO utterances(id,project_id,seq,start_ms,end_ms,text,speaker_raw,"
+        "match_state) VALUES('u1','p1',0,0,1000,'你好',1,'new')"
+    )
+    db.execute(
+        "INSERT INTO speakers(id,name,note,color,center_embedding,center_version,"
+        "total_dur_ms,sample_count,model_version,owner_id,role,org,enc_version,"
+        "archived,created_at,updated_at) VALUES('s1','甲','','#000',X'00',1,0,0,"
+        "'mv','local','','',0,0,1,1)"
+    )
+    db.close_thread_connection()
+    db.init_db(tmp_db)
+
+    con = sqlite3.connect(tmp_db)
+    try:
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("DROP INDEX IF EXISTS idx_samples_speaker_utterance")
+        for sid in ("bad-p", "bad-u", "dup-1", "dup-2"):
+            con.execute(
+                "INSERT INTO speaker_samples(id,speaker_id,project_id,utterance_id,embedding,"
+                "duration_ms,source,created_at) VALUES(?,?,?,?,X'00',1000,'user_created',1)",
+                (
+                    sid, "s1",
+                    "missing" if sid == "bad-p" else "p1",
+                    "u1" if sid == "dup-2" else ("missing" if sid == "bad-u" else None),
+                ),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    db.execute("DELETE FROM migrations WHERE id LIKE 'M-23%'")
+    db.close_thread_connection()
+    db.init_db(tmp_db)
+
+    assert db.scalar("SELECT COUNT(*) FROM speaker_samples WHERE id LIKE 'bad-%'") == 0
+    assert db.scalar(
+        "SELECT COUNT(*) FROM speaker_samples WHERE utterance_id='u1'"
+    ) == 1
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute(
+            "INSERT INTO speaker_samples(id,speaker_id,project_id,utterance_id,embedding,"
+            "duration_ms,source,created_at) VALUES('dup-3','s1','p1','u1',X'00',1000,"
+            "'user_created',2)"
+        )
+
+
+def test_diagnose_is_read_only_and_does_not_create_backup(tmp_db: Path) -> None:
+    """诊断包不能通过 init_db 产生迁移或 .bak。"""
+
+    from src import diag
+    from src.config import Settings
+    from src.storage import db
+
+    bak = tmp_db.with_suffix(tmp_db.suffix + ".bak")
+    bak.unlink(missing_ok=True)
+    before = tmp_db.stat().st_mtime_ns
+    assert not bak.exists()
+    s = Settings(data_dir=tmp_db.parent, model_path=Path("missing.onnx"))
+    db.close_thread_connection()
+    before = tmp_db.stat().st_mtime_ns
+    text = diag._database_text(s)
+    assert "表齐全" in text
+    assert tmp_db.stat().st_mtime_ns == before
+    assert not bak.exists()
+
+
+def test_connect_does_not_mask_original_error_with_rollback(tmp_db: Path) -> None:
+    """无活动事务时抛错，connect() 不能再用 ROLLBACK 覆盖原始异常。"""
+
+    from src.storage import db
+
+    db.close_thread_connection()
+    db.init_db(tmp_db)
+    with pytest.raises(RuntimeError, match="original"), db.connect():
+        raise RuntimeError("original")

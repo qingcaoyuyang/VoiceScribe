@@ -140,6 +140,25 @@ def test_keyfile_is_private_and_reused(tmp_path: Path) -> None:
     assert again.decrypt(first.encrypt("y")) == "y"
 
 
+def test_restore_prefers_bundled_keyfile_over_current_keychain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨机器恢复：包内 .keyfile 是事实源，不能被本机另一套钥匙串密钥覆盖。"""
+
+    from src.util import crypto
+
+    bundled = SecretBox(tmp_path, use_keychain=False)
+    expected = bundled.key()
+    assert (tmp_path / crypto.KEYFILE_NAME).is_file()
+
+    monkeypatch.setattr(crypto, "_keychain_get", lambda: b"x" * crypto.KEY_LEN)
+    crypto.reset_cache()
+    restored = crypto.get_box(tmp_path, prefer_file=True)
+
+    assert restored.key() == expected
+    assert restored.backend == "file"
+
+
 # ---------------- T-131：docx（不引 python-docx）----------------
 
 
@@ -175,16 +194,27 @@ def test_deleting_default_promotes_another(tmp_db: Path, test_settings: Settings
 
 
 def test_trim_calls_keeps_newest_and_spares_connectivity_tests(tmp_db: Path) -> None:
-    """TC-141：每工程只留最近 N 条；连通性测试（project_id 为空）不占任何工程配额。"""
+    """TC-141：每工程只留最近 N 条，且不波及全局调用。"""
 
     ids = [_call("p1") for _ in range(5)]
-    _call(None)
+    global_id = _call(None)
     assert repo_llm.trim_calls("p1", 2) == 3
     left = repo_llm.list_calls(project_id="p1")
     assert [r.id for r in left] == list(reversed(ids[-2:]))   # 新的在前
     assert repo_llm.spend_summary(project_id="p1")["calls"] == 2
-    assert repo_llm.spend_summary()["calls"] == 3            # 测试记录仍在
+    assert repo_llm.get_call(global_id) is not None
     assert repo_llm.trim_calls("p1", 0) == 0                 # keep<=0 → 不清理
+
+
+def test_trim_calls_bounds_global_records_too(tmp_db: Path) -> None:
+    """TC-141：画像等无工程归属的调用也必须按同一个保留上限裁剪。"""
+
+    global_ids = [_call(None) for _ in range(5)]
+    project_id = _call("p1")
+    assert repo_llm.trim_calls(None, 2) == 3
+    remaining = [c.id for c in repo_llm.list_calls(limit=500) if c.project_id is None]
+    assert remaining == list(reversed(global_ids[-2:]))
+    assert repo_llm.get_call(project_id) is not None
 
 
 def test_spend_summary_splits_by_project_and_month(tmp_db: Path, test_settings: Settings) -> None:
@@ -394,6 +424,26 @@ def test_markdown_renders_cites_and_unresolved_owner() -> None:
     assert "（未识别负责人）" in md
 
 
+def test_markdown_refusal_and_uncited_conclusions_are_flagged() -> None:
+    """拒答不冒充纪要；列表结论无引用时明确告警，越界引用被删除。"""
+
+    assert prompts.looks_like_markdown(
+        "# 会议纪要\n\n抱歉，我无法生成这份纪要。"
+    ) is False
+    assert prompts.looks_like_markdown(
+        "# 会议纪要\n\n## 摘要\n本次会议确认了排产计划。\n\n"
+        "## 议题\n- 产线切换完成 [12]\n- 交付日期待确认"
+    ) is True
+    clean, warns = prompts.sanitize_md_cites(
+        "# 会议纪要\n\n## 议题\n- 产线切换完成 [12]\n- 交付日期待确认\n- 越界 [999]",
+        {12},
+    )
+    assert "[999]" not in clean and "[12]" in clean
+    assert any("1 处" in w for w in warns)
+    assert any("没有引用角标" in w for w in warns)
+    assert any("引用可定位不等于语义已核实" in w for w in warns)
+
+
 # ---------------- 纪要作业（T-127/T-128）----------------
 
 
@@ -505,6 +555,144 @@ def test_long_transcript_goes_map_reduce(s3_env: dict[str, Any],
     assert note is not None and note.status == "ok"
 
 
+def test_shared_map_is_neutral_for_both_minutes_versions(
+    s3_env: dict[str, Any], llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """map 用中性模板：自定义详细版模板不能污染简洁版的中间提取。"""
+
+    pid = s3_env["pid"]
+    s0 = int(repo_utterances.all_by_project(pid)[0].seq)
+    partial = json.dumps({
+        "topics": [{"title": "T", "points": [{"text": "p", "cites": [s0]}]}],
+        "decisions": [], "actions": [],
+    }, ensure_ascii=False)
+    systems: list[str] = []
+
+    def handler(req: Any) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        systems.append(str((body.get("messages") or [{}])[0].get("content") or ""))
+        if "只提取这一部分里的要点" in systems[-1]:
+            return httpx.Response(200, json=_chat_body(partial))
+        return httpx.Response(200, json=_chat_body("# 纪要\n" + "议题与结论。" * 40))
+
+    llm_transport(handler)
+    s = dataclasses.replace(
+        s3_env["settings"], notes_chunk_chars=1000,
+        notes_prompt_template="DETAIL_ONLY_TEMPLATE",
+        notes_brief_prompt_template="BRIEF_ONLY_TEMPLATE",
+    )
+    _note_id, ctx = _notes_ctx(s, pid)
+    asyncio.run(notes_runner.run(ctx))
+
+    map_systems = [x for x in systems if "只提取这一部分里的要点" in x]
+    assert map_systems and all("DETAIL_ONLY_TEMPLATE" not in x for x in map_systems)
+    assert any("DETAIL_ONLY_TEMPLATE" in x for x in systems)
+    assert any("BRIEF_ONLY_TEMPLATE" in x for x in systems)
+
+
+def test_long_notes_resume_from_saved_map_partials(
+    s3_env: dict[str, Any], llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """map 每成功一段就落盘；后续段失败后重试，只补没成功的段。"""
+
+    pid = s3_env["pid"]
+    s0 = int(repo_utterances.all_by_project(pid)[0].seq)
+    partial = json.dumps({
+        "topics": [{"title": "T", "points": [{"text": "p", "cites": [s0]}]}],
+        "decisions": [], "actions": [],
+    }, ensure_ascii=False)
+    good_md = "# 详细纪要\n" + "议题与结论。" * 40
+    state = {"map": 0, "reduce": 0, "failed_reduces": 0}
+
+    def handler(req: Any) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        system = str((body.get("messages") or [{}])[0].get("content") or "")
+        if "只提取这一部分里的要点" in system:
+            state["map"] += 1
+            return httpx.Response(200, json=_chat_body(partial))
+        if "分段提取结果" in system:
+            state["reduce"] += 1
+            # 首轮详细版与简洁版的 reduce 都失败：作业结束，但 map 已全部落盘。
+            if state["failed_reduces"] < 2:
+                state["failed_reduces"] += 1
+                return httpx.Response(200, json=_chat_body("抱歉，我无法生成纪要。"))
+        return httpx.Response(200, json=_chat_body(good_md))
+
+    llm_transport(handler)
+    map_before = _count_purpose(pid, "notes_map")
+    note_id, ctx = _notes_ctx(s3_env["settings"], pid, chunk_chars=1000)
+    with pytest.raises(LlmBadJson):
+        asyncio.run(notes_runner.run(ctx))
+
+    cache = ProjectFiles(s3_env["settings"].projects_dir, pid).notes_map_cache(
+        repo_llm.get_note(note_id).version  # type: ignore[union-attr]
+    )
+    assert cache.exists(), "成功的分段必须已经落盘"
+    first_run_calls = _count_purpose(pid, "notes_map") - map_before
+    assert first_run_calls >= 2
+
+    # 重试：第一段命中缓存，不再调用 map；只补剩余段与 reduce。
+    out = asyncio.run(notes_runner.run(ctx))
+    assert out["chunks"] >= 2
+    assert _count_purpose(pid, "notes_map") == map_before + out["chunks"]
+    assert repo_llm.get_note(note_id).status == "ok"  # type: ignore[union-attr]
+    assert state["reduce"] >= 3, "重试只需跑 reduce，不应重新调用 map"
+
+
+def test_successful_detail_reduce_is_reused_when_brief_retry(
+    s3_env: dict[str, Any], llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """详细版 reduce 成功后简洁版失败：补跑只调简洁版 reduce，详细版不再付费。"""
+
+    pid = s3_env["pid"]
+    s0 = int(repo_utterances.all_by_project(pid)[0].seq)
+    partial = json.dumps({
+        "topics": [{"title": "T", "points": [{"text": "p", "cites": [s0]}]}],
+        "decisions": [], "actions": [],
+    }, ensure_ascii=False)
+    state = {"map": 0, "detail_reduce": 0, "brief_reduce": 0}
+
+    def handler(req: Any) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        system = str((body.get("messages") or [{}])[0].get("content") or "")
+        if "只提取这一部分里的要点" in system:
+            state["map"] += 1
+            return httpx.Response(200, json=_chat_body(partial))
+        if "分段提取结果" in system:
+            if "精简版" in system:
+                state["brief_reduce"] += 1
+                if state["brief_reduce"] <= 2:   # 首次 + 自动重试都失败
+                    return httpx.Response(200, json=_chat_body("抱歉，我无法生成纪要。"))
+                return httpx.Response(
+                    200, json=_chat_body("# 简洁纪要\n" + "一句话结论。" * 40)
+                )
+            state["detail_reduce"] += 1
+            return httpx.Response(
+                200, json=_chat_body("# 详细纪要\n" + "议题与结论。" * 40)
+            )
+        return httpx.Response(200, json=_chat_body("# 纪要\n" + "议题与结论。" * 40))
+
+    llm_transport(handler)
+    note_id, ctx = _notes_ctx(s3_env["settings"], pid, chunk_chars=1000)
+    out = asyncio.run(notes_runner.run(ctx))
+    note = repo_llm.get_note(note_id)
+    assert note is not None and note.status == "partial"
+    assert state["detail_reduce"] == 1
+    assert state["brief_reduce"] >= 2          # 首次 + 自动重试一次
+
+    detail_before = _count_purpose(pid, "notes_reduce")
+    brief_before = _count_purpose(pid, "notes_brief_reduce")
+    map_before = _count_purpose(pid, "notes_map")
+    out2 = asyncio.run(notes_runner.run(ctx))
+
+    assert out["brief_ok"] is False and out2["brief_ok"] is True
+    assert _count_purpose(pid, "notes_reduce") == detail_before
+    assert _count_purpose(pid, "notes_brief_reduce") == brief_before + 1
+    assert _count_purpose(pid, "notes_map") == map_before
+    fixed = repo_llm.get_note(note_id)
+    assert fixed is not None and fixed.status == "ok"
+
+
 def test_notes_fail_without_transcript(s3_env: dict[str, Any]) -> None:
     """没有逐字稿时明确报错，并留下 failed 记录（不留半截纪要）。"""
 
@@ -572,6 +760,22 @@ def test_provider_api_never_returns_plaintext_key(api: TestClient) -> None:
     )["data"]["temperature"] == 0.9
     assert api.delete(f"/api/llm/providers/{pid}").json()["data"]["deleted"] == pid
     assert api.get(f"/api/llm/providers/{pid}").status_code >= 400
+
+
+def test_provider_delete_requires_force_when_notes_or_profiles_reference_it(
+    api: TestClient, s3_env: dict[str, Any]
+) -> None:
+    """被纪要/画像引用的 Provider：先 409 说明影响范围，force 后才删除。"""
+
+    p = _provider(s3_env["settings"], name="仍被引用")
+    note = repo_llm.create_note(
+        project_id=s3_env["pid"], provider_id=p.id, provider_name=p.name, model=p.model,
+    )
+    assert api.delete(f"/api/llm/providers/{p.id}").status_code == 409
+    assert repo_llm.get_provider(p.id) is not None
+    data = api.delete(f"/api/llm/providers/{p.id}?force=true").json()["data"]
+    assert data["deleted"] == p.id and data["references"]["notes"] >= 1
+    assert repo_llm.get_note(note.id) is not None   # 历史纪要保留
 
 
 def test_connectivity_test_lands_in_llm_calls(

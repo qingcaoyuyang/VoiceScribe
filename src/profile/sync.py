@@ -27,7 +27,7 @@ log = get_logger(__name__)
 MIN_CORPUS_MS = stats.MIN_CORPUS_MS
 MIN_UTTERANCES = stats.MIN_UTTERANCES
 
-STALE_SENTENCE_RATIO = 1.2   # 同一批工程里又多出 20% 发言 → 也算该重算
+STALE_CORPUS_RATIO = 1.2     # 有效语料量（语音时长 / 字符数）增长 20% → 该重算
 
 STATE_LABEL = {
     "missing": "未生成",
@@ -41,20 +41,32 @@ STATE_LABEL = {
 
 
 def coverage(sid: str) -> dict[str, Any]:
-    """这个人的当前语料覆盖：工程集合 + 句数 + 时长（全部来自已认名的发言）。"""
+    """这个人的当前语料覆盖：工程集合 + 句数 + 时长 + 文本量。"""
 
     rows = repo_utterances.all_by_speaker(sid)
     per_project: dict[str, int] = {}
+    ms_per_project: dict[str, int] = {}
+    chars_per_project: dict[str, int] = {}
     total_ms = 0
+    total_chars = 0
     for r in rows:
         pid = str(r.project_id)
+        dur = max(0, int(r.end_ms) - int(r.start_ms))
+        n_chars = len(str(r.text or ""))
         per_project[pid] = per_project.get(pid, 0) + 1
-        total_ms += max(0, int(r.end_ms) - int(r.start_ms))
+        ms_per_project[pid] = ms_per_project.get(pid, 0) + dur
+        chars_per_project[pid] = chars_per_project.get(pid, 0) + n_chars
+        total_ms += dur
+        total_chars += n_chars
     return {
         "sentences": len(rows),
         "seconds": round(total_ms / 1000),
+        "corpus_ms": total_ms,
+        "chars": total_chars,
         "project_ids": sorted(per_project),
         "per_project": per_project,
+        "ms_per_project": ms_per_project,
+        "chars_per_project": chars_per_project,
         "enough": len(rows) >= MIN_UTTERANCES and total_ms >= MIN_CORPUS_MS,
     }
 
@@ -77,6 +89,7 @@ def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, A
     row = repo_profiles.get_profile(sid)
     base: dict[str, Any] = {
         "sentences": cov["sentences"], "seconds": cov["seconds"],
+        "corpus_ms": cov["corpus_ms"], "chars": cov["chars"],
         "projects": len(cov["project_ids"]), "enough": cov["enough"],
         "generation": int(row.generation) if row else 0,
         "updated_at": int(row.updated_at) if row else 0,
@@ -122,6 +135,14 @@ def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, A
         int(p.get("sentences") or 0)
         for p in (evidence.get("projects") or []) if isinstance(p, dict)
     )
+    recorded_ms = sum(
+        int(p.get("corpus_ms") or 0)
+        for p in (evidence.get("projects") or []) if isinstance(p, dict)
+    )
+    recorded_chars = sum(
+        int(p.get("chars") or 0)
+        for p in (evidence.get("projects") or []) if isinstance(p, dict)
+    )
     new_pids = [p for p in cov["project_ids"] if p not in recorded_pids]
     base["new_projects"] = [
         {"project_id": p, "name": name, "sentences": cov["per_project"].get(p, 0)}
@@ -150,7 +171,20 @@ def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, A
         base["stale"] = True
         base["reason"] = "有 " + str(len(new_pids)) + " 个新工程还没纳入画像"
         return base
-    if cov["sentences"] > recorded_sentences * STALE_SENTENCE_RATIO and cov["sentences"]:
+    # 新证据优先用有效语音时长与文本量：短句大量增加不再被误判成「语料翻倍」。
+    # 老画像两者都没有时退回句子数，保持向后兼容。
+    measured = [
+        (int(cov["corpus_ms"]), recorded_ms),
+        (int(cov["chars"]), recorded_chars),
+    ]
+    if any(old > 0 and new > old * STALE_CORPUS_RATIO for new, old in measured):
+        base["state"] = "stale"
+        base["stale"] = True
+        base["reason"] = "同一批工程里的有效语音或文本量增长了 20% 以上"
+        return base
+    if not any(old > 0 for _, old in measured) and (
+        cov["sentences"] > recorded_sentences * STALE_CORPUS_RATIO and cov["sentences"]
+    ):
         base["state"] = "stale"
         base["stale"] = True
         base["reason"] = "同一批工程里又新增了 " + str(base["new_sentences"]) + " 句发言"
@@ -162,9 +196,24 @@ def profile_state(sid: str, *, cov: dict[str, Any] | None = None) -> dict[str, A
 def overview(*, include_archived: bool = False) -> dict[str, Any]:
     """声纹库里每个人的画像状态一览（声纹库页的「画像总览」整块由它渲染）。"""
 
+    agg = repo_utterances.speaker_coverage_map()
     items: list[dict[str, Any]] = []
     for sp in repo_speakers.list_speakers(include_archived=include_archived):
-        st = profile_state(sp.id)
+        c = agg.get(sp.id, {})
+        corpus_ms = int(c.get("corpus_ms") or 0)
+        cov = {
+            "sentences": int(c.get("sentences") or 0),
+            "seconds": round(corpus_ms / 1000),
+            "corpus_ms": corpus_ms,
+            "chars": int(c.get("chars") or 0),
+            "project_ids": list(c.get("project_ids") or []),
+            "per_project": {},
+            "ms_per_project": {},
+            "chars_per_project": {},
+            "enough": int(c.get("sentences") or 0) >= MIN_UTTERANCES
+            and corpus_ms >= MIN_CORPUS_MS,
+        }
+        st = profile_state(sp.id, cov=cov)
         items.append({"speaker_id": sp.id, "name": str(sp.name),
                       "color": sp.color, "archived": bool(sp.archived), **st})
     items.sort(key=lambda x: (x["state"] == "ok", -int(x["seconds"] or 0), x["name"]))
@@ -246,6 +295,65 @@ async def batch(st: Any, *, scope: str = "needs_work", provider_id: str | None =
     log.info("画像批量入队 scope=%s 入队=%d 跳过=%d", scope, len(enqueued), len(skipped))
     return {"enqueued": enqueued, "skipped": skipped,
             "enqueued_count": len(enqueued), "skipped_count": len(skipped)}
+
+
+def estimate_batch(
+    st: Any, *, scope: str = "needs_work", provider_id: str | None = None
+) -> dict[str, Any]:
+    """批量补跑的**入队前**费用预览：不写库、不排队、不调用模型。"""
+
+    from src.llm import registry as llm_registry
+    from src.llm.cost import compute_cost_yuan
+
+    want = {"needs_work": ("missing", "stale", "failed"),
+            "missing": ("missing",),
+            "stale": ("stale",),
+            "all": ("missing", "stale", "failed", "ok", "insufficient")}.get(scope)
+    if want is None:
+        raise ValueError("未知的 scope：" + str(scope))
+    provider = llm_registry.resolve(st.settings, provider_id)
+    items: list[dict[str, Any]] = []
+    total_lo = 0.0
+    total_hi = 0.0
+    for sp in repo_speakers.list_speakers():
+        state = profile_state(sp.id)
+        if state["state"] not in want:
+            continue
+        if not state.get("enough"):
+            items.append({"speaker_id": sp.id, "name": str(sp.name),
+                          "skip": state.get("reason") or "语料不足"})
+            continue
+        # 画像与纪要共用分段阈值；每段一次 map + 一次 reduce，另留一次重试余量。
+        chars = int(state.get("chars") or 0)
+        chunks = max(1, (chars + st.settings.notes_chunk_chars - 1)
+                     // st.settings.notes_chunk_chars)
+        calls_lo = chunks + 1 if chunks > 1 else 1
+        calls_hi = calls_lo * 2
+        prompt_tokens = max(1, int(chars / 1.6)) + 900
+        lo = compute_cost_yuan(
+            prompt_tokens=prompt_tokens * calls_lo, completion_tokens=1800 * calls_lo,
+            price_in=provider.price_in, price_out=provider.price_out,
+        )
+        hi = compute_cost_yuan(
+            prompt_tokens=prompt_tokens * calls_hi, completion_tokens=1800 * calls_hi,
+            price_in=provider.price_in, price_out=provider.price_out,
+        )
+        total_lo += lo
+        total_hi += hi
+        items.append({"speaker_id": sp.id, "name": str(sp.name),
+                      "est_cost_yuan": lo, "est_cost_max_yuan": hi,
+                      "est_calls": [calls_lo, calls_hi]})
+    return {
+        "items": items,
+        "eligible": sum(1 for x in items if "est_cost_yuan" in x),
+        "skipped": sum(1 for x in items if "skip" in x),
+        "estimated_count": sum(1 for x in items if "est_cost_yuan" in x),
+        "est_cost_yuan": round(total_lo, 6),
+        "est_cost_max_yuan": round(total_hi, 6),
+        "priced": bool(provider.price_in or provider.price_out),
+        "provider": provider.name,
+        "basis": "按字符数、分段阈值与 Provider 单价估算；实际以调用记录为准",
+    }
 
 
 def _speakers_in_project(pid: str) -> list[str]:

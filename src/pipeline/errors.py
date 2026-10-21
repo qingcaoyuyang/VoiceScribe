@@ -105,7 +105,7 @@ class ImportTooLarge(VoiceScribeError):
 
 class AuthFailed(VoiceScribeError):
     error_code = ErrorCode.AUTH_FAILED
-    retryable = True
+    retryable = False
     status_code = 401
 
     def __init__(self, message: str = "语音服务 API Key 无效，请检查 .env") -> None:
@@ -142,7 +142,7 @@ class CloudTimeout(VoiceScribeError):
 
 class CloudError(VoiceScribeError):
     error_code = ErrorCode.CLOUD_ERROR
-    retryable = True
+    retryable = False
     status_code = 502
 
     def __init__(self, status_code_str: str, message: str = "") -> None:
@@ -150,7 +150,10 @@ class CloudError(VoiceScribeError):
         super().__init__(
             f"云端返回错误（状态码 {status_code_str}）：{explain}" + (f"；{message}" if message else "")
         )
-        self.detail = {"status_code": status_code_str}
+        # 只有网络抖动 / 服务端 5xx 值得退避；参数、格式、时长等 4xx 类状态
+        # 重试只会重复失败并拖长用户等待。未知状态码按永久错误处理，避免盲目付费。
+        self.retryable = status_code_str in TRANSIENT_ASR_STATUS
+        self.detail = {"status_code": status_code_str, "retryable": self.retryable}
 
 
 class CloudQuotaExceeded(VoiceScribeError):
@@ -268,6 +271,14 @@ class ProviderNotFound(VoiceScribeError):
     status_code = 404
 
 
+class ProviderInUse(VoiceScribeError):
+    """Provider 仍被纪要/画像引用，删除前必须明确确认影响范围。"""
+
+    error_code = ErrorCode.INVALID_REQUEST
+    retryable = False
+    status_code = 409
+
+
 class LlmError(VoiceScribeError):
     """Provider 返回非 2xx 或响应不合契约 → 把 Provider 原始返回带回给用户。"""
 
@@ -341,6 +352,10 @@ ASR_STATUS_EXPLAIN: dict[str, str] = {
     "45000007": "服务端处理失败",
     "55000001": "服务内部错误",
 }
+
+# 可重试的云端状态：网络异常（00000000）与服务端内部错误。
+# 45000006（预签名过期）由专门异常处理，不在这里重复。
+TRANSIENT_ASR_STATUS: frozenset[str] = frozenset({"00000000", "55000001"})
 
 
 # 配额/限流信号：火山对超配额不一定用固定状态码，故同时看状态码与文案（T-152）

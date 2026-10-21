@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -148,6 +149,44 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "WHERE json_valid(p.hotwords_json) "
         "  AND length(replace(trim(j.value),' ','')) BETWEEN 2 AND 10",
     ),
+    # v0.16.12 数据治理：先清历史孤儿/重复样本，再建立数据库级约束。
+    # 顺序不能反：旧库里真实存在 24 个工程孤儿、36 个句子孤儿；直接加唯一索引会失败。
+    (
+        "M-23a",
+        "DELETE FROM speaker_samples "
+        "WHERE project_id IS NOT NULL AND project_id NOT IN (SELECT id FROM projects)",
+    ),
+    (
+        "M-23b",
+        "DELETE FROM speaker_samples "
+        "WHERE utterance_id IS NOT NULL AND utterance_id NOT IN (SELECT id FROM utterances)",
+    ),
+    (
+        "M-23c",
+        "DELETE FROM speaker_samples WHERE id NOT IN ("
+        "  SELECT id FROM speaker_samples s1 WHERE utterance_id IS NOT NULL "
+        "  AND EXISTS (SELECT 1 FROM speaker_samples s2 "
+        "              WHERE s2.speaker_id=s1.speaker_id AND s2.utterance_id=s1.utterance_id "
+        "              AND (s2.created_at<s1.created_at "
+        "                   OR (s2.created_at=s1.created_at AND s2.rowid<=s1.rowid))) "
+        "  UNION ALL SELECT id FROM speaker_samples WHERE utterance_id IS NULL"
+        ")",
+    ),
+    (
+        "M-23d",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_samples_speaker_utterance "
+        "ON speaker_samples(speaker_id, utterance_id) WHERE utterance_id IS NOT NULL",
+    ),
+    (
+        "M-23e",
+        "UPDATE speakers SET sample_count=("
+        "  SELECT COUNT(*) FROM speaker_samples s "
+        "  WHERE s.speaker_id=speakers.id AND s.revoked=0"
+        "), total_dur_ms=("
+        "  SELECT COALESCE(SUM(duration_ms),0) FROM speaker_samples s "
+        "  WHERE s.speaker_id=speakers.id AND s.revoked=0"
+        ")",
+    ),
 )
 
 
@@ -181,13 +220,14 @@ def _apply_migrations(con: sqlite3.Connection, *, backup: bool = True) -> list[s
 
 
 def _backup_db(con: sqlite3.Connection) -> None:
-    """迁移前落一份 .bak（VACUUM INTO 是 SQLite 原生的安全拷备，不走文件复制）。"""
+    """迁移前落一份备份；已有 .bak 时改用带时间戳的新文件，绝不覆盖旧备份。"""
 
     path = get_db_path()
     bak = path.with_suffix(path.suffix + ".bak")
+    if bak.exists():
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        bak = bak.with_name(f"{bak.name}-{stamp}")
     try:
-        if bak.exists():
-            bak.unlink()
         con.execute("VACUUM INTO ?", (str(bak),))
     except sqlite3.Error as exc:  # 备份失败不阻塞启动，但必须留痕
         log.warning("迁移前备份失败（继续执行）：%s", exc)
@@ -275,7 +315,10 @@ def connect() -> Iterator[sqlite3.Connection]:
     try:
         yield con
     except Exception:
-        con.execute("ROLLBACK")
+        # autocommit 连接通常没有活动事务；无条件 ROLLBACK 会用
+        # 「cannot rollback - no transaction is active」覆盖真正异常。
+        if con.in_transaction:
+            con.execute("ROLLBACK")
         raise
 
 
@@ -290,7 +333,8 @@ def transaction() -> Iterator[sqlite3.Connection]:
             yield con
             con.execute("COMMIT")
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 

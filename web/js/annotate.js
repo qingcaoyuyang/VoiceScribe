@@ -272,8 +272,9 @@ export function tagPicker(o) {
     }
     for (const t of store.all) {
       const on = chosen.has(String(t.id));
-      const chip = el("span", {
+      const chip = el("button", {
         class: "tag" + (on ? " auto" : ""),
+        type: "button", "aria-pressed": on ? "true" : "false",
         style: { cursor: "pointer", opacity: on ? "1" : "0.65" },
         text: t.name + (t.count ? " " + t.count : ""),
         title: on ? "点击取消选择" : "点击选中",
@@ -283,7 +284,8 @@ export function tagPicker(o) {
         render();
       });
       if (opts.manage) {
-        const x = el("span", { style: { marginLeft: "4px", cursor: "pointer", opacity: "0.7" },
+        const x = el("button", { type: "button",
+          style: { marginLeft: "4px", cursor: "pointer", opacity: "0.7" },
           text: "✕", title: "删除这个标签（所有人身上都会被移除）" });
         x.addEventListener("click", async (ev) => {
           ev.stopPropagation();
@@ -640,8 +642,9 @@ export async function openSpeakerDialog(o) {
   const colorRow = el("div", { class: "row", style: { marginTop: "8px", gap: "6px", flexWrap: "wrap" } });
   const swatches = [];
   for (const c of [chosenColor, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== chosenColor.toUpperCase())]) {
-    const sw = el("span", {
+    const sw = el("button", {
       class: "swatch",
+      type: "button",
       title: c === chosenColor && !colorTouched ? "系统按「离库里已有色最远」自动分配" : "",
       style: { background: c, width: "18px", height: "18px", borderRadius: "5px", cursor: "pointer",
                outline: c.toLowerCase() === String(chosenColor).toLowerCase() ? "2px solid var(--swatch-ring, #fff)" : "none" },
@@ -920,8 +923,9 @@ export async function openUttDialog(o) {
     const picked = { color: suggestColor(lib.map((s) => s.color).filter(Boolean)), touched: false };
     const swatches = el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
       [picked.color, ...COLOR_CHOICES.filter((x) => x.toUpperCase() !== picked.color.toUpperCase())].map((c) => {
-        const b = el("i", { style: { background: c, width: "16px", height: "16px", cursor: "pointer",
-          borderRadius: "3px" } });
+        const b = el("button", { type: "button", title: "选择这个颜色",
+          style: { background: c, width: "16px", height: "16px", cursor: "pointer",
+                   border: "0", borderRadius: "3px" } });
         b.addEventListener("click", () => {
           picked.color = c;
           picked.touched = true;

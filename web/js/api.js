@@ -17,15 +17,41 @@ export class ApiError extends Error {
   }
 }
 
-async function request(method, path, { body, form, raw } = {}) {
-  const init = { method, headers: {} };
+async function request(method, path, { body, form, raw, signal, timeoutMs } = {}) {
+  const init = { method, headers: {}, signal };
   if (form) {
     init.body = form; // FormData：不要手动设 Content-Type，浏览器会带 boundary
   } else if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(path, init);
+  let timer = 0;
+  if (timeoutMs) {
+    const timeout = new AbortController();
+    const parent = signal;
+    const relay = () => timeout.abort();
+    if (parent) {
+      if (parent.aborted) timeout.abort();
+      else parent.addEventListener("abort", relay, { once: true });
+    }
+    init.signal = timeout.signal;
+    timer = setTimeout(() => timeout.abort(), timeoutMs);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new ApiError({
+        message: timeoutMs ? `请求超过 ${Math.round(timeoutMs / 1000)} 秒未完成` : "请求已取消",
+        error_code: "REQUEST_ABORTED",
+        retryable: true,
+      }, 0);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (raw) return res;
   let payload;
   const text = await res.text();
@@ -43,11 +69,98 @@ async function request(method, path, { body, form, raw } = {}) {
 export const api = {
   get: (p, opts) => request("GET", p, opts),
   post: (p, body, opts) => request("POST", p, { ...opts, body }),
-  postForm: (p, form) => request("POST", p, { form }),
+  postForm: (p, form, opts = {}) => request("POST", p, { ...opts, form }),
   patch: (p, body) => request("PATCH", p, { body }),
   put: (p, body) => request("PUT", p, { body }),
   del: (p) => request("DELETE", p),
 };
+
+/**
+ * 带字节进度的上传（XHR 是浏览器里唯一能稳定拿上传进度的 API）。
+ *
+ * 返回值与 api.postForm 完全一致：成功回 data，失败抛 ApiError。
+ * signal 用于用户取消；取消时后端会看到连接断开并清理半成品。
+ */
+export function uploadWithProgress(path, form, { onProgress, signal, timeoutMs = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    let timer = 0;
+    let timedOut = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    const onAbort = () => {
+      xhr.abort();
+      finish(reject, new ApiError({
+        message: "上传已取消", error_code: "UPLOAD_ABORTED", retryable: true,
+      }, 0));
+    };
+    xhr.open("POST", path);
+    xhr.responseType = "text";
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (!onProgress) return;
+      onProgress({
+        loaded: ev.loaded,
+        total: ev.lengthComputable ? ev.total : 0,
+        ratio: ev.lengthComputable && ev.total ? ev.loaded / ev.total : null,
+      });
+    };
+    xhr.onerror = () => finish(reject, new ApiError({
+      message: "上传连接中断（可重试；已保存的工程不会重复创建）",
+      error_code: "UPLOAD_NETWORK", retryable: true,
+    }, 0));
+    xhr.ontimeout = () => finish(reject, new ApiError({
+      message: `上传超过 ${Math.round(timeoutMs / 1000)} 秒未完成`,
+      error_code: "UPLOAD_TIMEOUT", retryable: true,
+    }, 0));
+    // xhr.abort() 不一定触发 ontimeout；没有 onabort 时 Promise 会永久悬挂。
+    // 超时由定时器先置 timedOut，再统一在 onabort 里以 UPLOAD_TIMEOUT 结算。
+    xhr.onabort = () => finish(reject, new ApiError({
+      message: timedOut
+        ? `上传超过 ${Math.round(timeoutMs / 1000)} 秒未完成`
+        : "上传已取消",
+      error_code: timedOut ? "UPLOAD_TIMEOUT" : "UPLOAD_ABORTED",
+      retryable: true,
+    }, 0));
+    xhr.onload = () => {
+      let payload = {};
+      try { payload = xhr.responseText ? JSON.parse(xhr.responseText) : {}; }
+      catch {
+        finish(reject, new ApiError({
+          message: `服务端返回非 JSON（HTTP ${xhr.status}）`, error_code: "INTERNAL",
+        }, xhr.status));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || payload.ok === false) {
+        finish(reject, new ApiError(payload, xhr.status));
+        return;
+      }
+      finish(resolve, payload.data);
+    };
+    if (timeoutMs) {
+      xhr.timeout = timeoutMs;
+      timer = setTimeout(() => {
+        timedOut = true;
+        xhr.abort();
+        // 极端情况下 abort 未触发事件，也必须给调用方一个确定结果。
+        finish(reject, new ApiError({
+          message: `上传超过 ${Math.round(timeoutMs / 1000)} 秒未完成`,
+          error_code: "UPLOAD_TIMEOUT", retryable: true,
+        }, 0));
+      }, timeoutMs);
+    }
+    xhr.send(form);
+  });
+}
 
 /** 文件下载（三种导出共用一个实现）：文件名以后端 content-disposition 为准。 */
 async function downloadFile(path, fallbackName, method = "GET") {
@@ -97,10 +210,14 @@ export const VS = {
   patchProjectTag: (tid, body) => api.patch(`/api/project-tags/${tid}`, body),
   deleteProjectTag: (tid) => api.del(`/api/project-tags/${tid}`),
   createProject: (form) => api.postForm("/api/projects", form),
+  /** 上传建工程（带字节进度 / 取消 / 超时）：失败后由页面重试，不会先建空工程。 */
+  createProjectUpload: (form, opts = {}) =>
+    uploadWithProgress("/api/projects", form, opts),
   getProject: (pid) => api.get(`/api/projects/${pid}`),
   /** S8a：先建空壳（¥0，不入队），之后 importAudio 补音频才开始处理。 */
   createEmptyProject: (body = {}) => api.post("/api/projects/empty", body),
-  importAudio: (pid, form) => api.postForm(`/api/projects/${pid}/import-audio`, form),
+  importAudio: (pid, form, opts = {}) =>
+    uploadWithProgress(`/api/projects/${pid}/import-audio`, form, opts),
   /** PATCH 白名单：name / hotwords / scene（后端校验，见 routes_projects）。 */
   patchProject: (pid, body) => api.patch(`/api/projects/${pid}`, body),
   // ---- 全局术语表（v0.16.0）：**整个系统一套**，设置页与工程页读写的是同一份 ----
@@ -109,7 +226,8 @@ export const VS = {
   /** 整组覆盖：提交的是最终集合（不是差量），返回落库后的全表。 */
   putGlossary: (terms) => api.put("/api/glossary", { terms }),
   deleteProject: (pid, hard = true) => api.del(`/api/projects/${pid}?hard=${hard}`),
-  importProject: (form) => api.postForm("/api/projects/import", form),
+  importProject: (form, opts = {}) =>
+    uploadWithProgress("/api/projects/import", form, opts),
   /** 工程合并（T-212）：project_ids 的顺序即合并顺序，第一个工程名成为新工程名。 */
   mergeProjects: (projectIds) => api.post("/api/projects/merge", { project_ids: projectIds }),
   exportProject: (pid) => downloadFile(`/api/projects/${pid}/export`, "project.vsproj", "POST"),
@@ -242,7 +360,8 @@ export const VS = {
   providers: () => api.get("/api/llm/providers"),
   createProvider: (body) => api.post("/api/llm/providers", body),
   updateProvider: (pid, body) => api.put(`/api/llm/providers/${pid}`, body),
-  deleteProvider: (pid) => api.del(`/api/llm/providers/${pid}`),
+  deleteProvider: (pid, force = false) =>
+    api.del(`/api/llm/providers/${pid}${force ? "?force=true" : ""}`),
   /** mode = "ping"（连通+鉴权）| "json"（结构化输出能力，纪要强依赖）。 */
   testProvider: (pid, mode) => api.post(`/api/llm/providers/${pid}/test`, { mode }),
   /** 拉 Provider 的模型清单（S9）：openai_compatible → /models，ollama → /api/tags。
@@ -540,6 +659,20 @@ export async function initChrome(opts = {}) {
   const pill = document.getElementById("health");
   const txt = document.getElementById("health-text");
   initTheme();
+  // 顶栏在窄屏会换行，高度不再是固定 56px。用实际高度驱动 sticky 偏移，
+  // 避免设置页导航/播放器/说话人栏被第二行顶栏盖住。
+  const topbar = document.querySelector(".topbar");
+  const syncTopbar = () => {
+    if (!topbar) return;
+    const h = Math.ceil(topbar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty("--topbar-h", h + "px");
+  };
+  syncTopbar();
+  if (topbar && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(syncTopbar).observe(topbar);
+  } else {
+    window.addEventListener("resize", syncTopbar, { passive: true });
+  }
   const paint = (state, label) => {
     if (!pill || !txt) return;
     pill.className = "health-pill " + (state === "ok" ? "ok" : state === "bad" ? "bad" : "");
@@ -594,19 +727,51 @@ export function pidFromUrl() {
   return qs("id") || location.hash.replace(/^#\/?/, "") || "";
 }
 
-/** 弹窗骨架：返回 {root, close}；点击遮罩或 Esc 关闭。 */
+const FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]), " +
+  "select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+/** 弹窗骨架：返回 {root, close}；点击遮罩或 Esc 关闭，并管理焦点与对话框语义。 */
 export function dialog(titleText, bodyNode, opts = {}) {
+  const previousFocus = document.activeElement;
+  const titleId = "dialog-title-" + Math.random().toString(36).slice(2, 9);
   const root = el("div", { class: "modal-mask" });
-  const box = el("div", { class: "modal" + (opts.wide ? " modal-wide" : "") });
-  const title = el("div", { class: "modal-title", text: titleText });
-  const closeBtn = el("button", { class: "modal-close", text: "✕", onclick: () => close() });
+  const box = el("div", {
+    class: "modal" + (opts.wide ? " modal-wide" : ""),
+    role: "dialog", "aria-modal": "true", "aria-labelledby": titleId, tabindex: "-1",
+  });
+  const title = el("div", { class: "modal-title", id: titleId, text: titleText });
+  const closeBtn = el("button", {
+    class: "modal-close", type: "button", "aria-label": "关闭弹窗",
+    text: "✕", onclick: () => close(),
+  });
   box.append(title, closeBtn, bodyNode);
   if (opts.footer) box.appendChild(el("div", { class: "modal-footer" }, opts.footer));
   root.appendChild(box);
   document.body.appendChild(root);
   requestAnimationFrame(() => root.classList.add("show"));
   const onKey = (e) => {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const nodes = [...box.querySelectorAll(FOCUSABLE)]
+      .filter((n) => !n.hidden && n.offsetParent !== null);
+    if (!nodes.length) {
+      e.preventDefault();
+      box.focus();
+      return;
+    }
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === box)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   };
   document.addEventListener("keydown", onKey);
   root.addEventListener("mousedown", (e) => {
@@ -619,9 +784,16 @@ export function dialog(titleText, bodyNode, opts = {}) {
     document.removeEventListener("keydown", onKey);
     root.classList.remove("show");
     setTimeout(() => root.remove(), 200);
+    if (previousFocus && typeof previousFocus.focus === "function") {
+      setTimeout(() => previousFocus.focus(), 0);
+    }
     // onClose：调用方借它做收尾（例如把「面板当前挂在哪个弹窗里」的引用清掉，
     // 见 project.js 的 S.panelHost —— 页面重渲染时才知道该写回哪儿）。
     if (typeof opts.onClose === "function") opts.onClose();
   }
+  requestAnimationFrame(() => {
+    const first = [...box.querySelectorAll(FOCUSABLE)].find((n) => !n.hidden && n.offsetParent !== null);
+    (first || box).focus();
+  });
   return { root, box, close };
 }

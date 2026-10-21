@@ -45,6 +45,8 @@ class AppState:
         self._extractor: Any = None
         self._orchestrator: Any = None
         self._tasks: list[asyncio.Task[None]] = []
+        self.crypto_ok = False
+        self.crypto_error = ""
 
     # ---------- Settings（settings 表 > .env > 默认）----------
     @property
@@ -93,9 +95,18 @@ class AppState:
         # S6 T-161：注入声纹加密盒（与 API Key 同一把主密钥）。没有密钥文件也会自动生成，
         # 因此这一步不阻塞启动；真要解密老库却拿不到钥匙时，读向量处会明确报错而不是静默出错。
         try:
-            repo_speakers.set_secret_box(get_box(self._settings.data_dir))
-        except Exception:
-            log.warning("主密钥初始化失败，声纹将按明文落库", exc_info=True)
+            repo_speakers.set_secret_box(
+                get_box(self._settings.data_dir), required=True
+            )
+            self.crypto_ok = True
+            self.crypto_error = ""
+        except Exception as exc:
+            repo_speakers.set_secret_box(None, required=True)
+            self.crypto_ok = False
+            self.crypto_error = str(exc)
+            log.warning(
+                "主密钥初始化失败：禁止新增/更新加密资产，仅允许只读浏览", exc_info=True
+            )
         else:
             # T-161：老库的明文向量在这里一次性补加密（失败不阻塞启动 —— 读时按魔数识别，
             # 明文行照样能用，只是脚本验不到「0 命中」）。
