@@ -247,13 +247,21 @@ const MATCH_FIELDS = ["speaker_id", "match_state", "corrected"];
  *  病根是说话人栏太高而 sticky 失效、逐字稿又有自己的内层滚动条 —— 栏的下半部分
  *  在物理上根本滚不到（CSS 侧已修）。这里再主动把用户送到那张卡上，不必自己翻。
  *  pick 从「没有归属的卡」里挑一张；挑不到就取下标的第 0 张。 */
-function revealSpeakerCard(pick) {
+function revealSpeakerCard(pick, forceFlash) {
   const cards = (S.spkCards && S.spkCards.cards) || [];
   // 「说话人 N」有两个形态：混组补出来的 kind="unnamed"，以及整组都没认名的组卡（无归属）
   const loose = cards.filter((c) => isUnnamedCard(c) || !c.speaker_id);
   if (!loose.length) return;
   const target = pick(loose) || loose[0];
   if (!railOpen()) setRailOpen(true);            // 栏收着的时候先展开，否则找到了也看不见
+  // 卡片本来就在视野里（顶部那排定位条就看得见）时不再强行滚动 —— 拦腰跳一下反而让人一愣。
+  // 但「点了栏顶那一排按钮」必须给反馈：条一闪，用户才确认自己跳对了卡（forceFlash）。
+  const btn = document.querySelector('#spk-list .spk-card[data-raw="' + target.speaker_raw
+    + '"][data-kind="' + (isUnnamedCard(target) ? "unnamed" : "group") + '"]');
+  const view = document.querySelector(".detail-rail > .card");
+  const alnumVisible = !!(btn && view)
+    && btn.getBoundingClientRect().top >= view.getBoundingClientRect().top - 4
+    && btn.getBoundingClientRect().bottom <= view.getBoundingClientRect().bottom + 4;
   setTimeout(() => {
     const box = document.querySelector(".detail-rail > .card");   // 栏自己的滚动容器
     const list = byId("spk-list");
@@ -263,7 +271,9 @@ function revealSpeakerCard(pick) {
     if (!node) return;
     const nr = node.getBoundingClientRect();
     const br = box.getBoundingClientRect();
-    box.scrollTop += (nr.top - br.top) - Math.max(8, (box.clientHeight - nr.height) / 2);
+    if (!alnumVisible || forceFlash) {
+      box.scrollTop += (nr.top - br.top) - Math.max(8, (box.clientHeight - nr.height) / 2);
+    }
     node.classList.remove("spk-flash");
     void node.offsetWidth;                       // 强制重排：连点两次也要能重播动画
     node.classList.add("spk-flash");
@@ -800,34 +810,47 @@ function renderSpeakerPanel() {
       .map((c) => String(c.speaker_raw)));
     const hot = cards.filter((c) => raws.has(String(c.speaker_raw)));
     const cold = cards.filter((c) => !raws.has(String(c.speaker_raw)));
-    host.replaceChildren(...(hot.length ? [railTodoBar(hot)] : []),
-      ...[...hot, ...cold].map((c) => speakerCard(c)));
+    host.replaceChildren(...[...hot, ...cold].map((c) => speakerCard(c)));
   }
+  // v0.16.10：栏顶摘要（待确认段数 + 有未认名句子的组数）写在标题下、卡片列表**之外** ——
+  // 以前这段「待处理」提示长在列表里，光它自己就吃掉 248px，把紧随其后的「说话人 2」卡
+  // 挤出栏底（实测只露出 17px）。现在它只剩一行，且不属于列表，不占卡片的位置。
+  renderRailSummary(cards);
   renderMergeHints();
 }
 
-/** 栏顶的「待处理」定位条：一句话点破「下面还有没认名的句子」，并给出一键跳转。
- *  用户看不到这张卡时，至少能看到这条 —— 它是「说话人 2 存在」最显式的证据。 */
-function railTodoBar(todo) {
-  const rows = todo.map((c) => {
-    // 同一个编号可能两张卡一起上浮（代表卡 + 「说话人 N」卡），按钮文案必须能区分开，
-    // 否则栏顶会出现两个一模一样的「张丽锋」——用户点了也不知道去了哪一张。
-    const label = isUnnamedCard(c)
-      ? "说话人 " + c.speaker_raw + " · " + c.utterance_count + " 句未认名"
-      : (c.name || "说话人 " + c.speaker_raw) + " · 组内 " + c.unnamed_count + " 句";
-    const btn = el("button", { class: "btn xs ghost", type: "button",
-      text: label,
-      title: "跳到这张卡：" + (isUnnamedCard(c) ? c.utterance_count + " 句还没认给任何人"
-        : "组内 " + c.unnamed_count + " 句未认名") });
-    btn.addEventListener("click", () => revealSpeakerCard((loose) =>
-      loose.find((x) => String(x.speaker_raw) === String(c.speaker_raw)
-        && (x.kind === "unnamed") === (c.kind === "unnamed")) || loose[0]));
-    return btn;
-  });
-  return el("div", { class: "rail-todo" }, [
-    el("div", { class: "small", text: "⚠ 有没认名句子的说话人（含你撤销过认名的），点一下跳到那张卡：" }),
-    el("div", { class: "rail-todo-row" }, rows),
-  ]);
+/** 栏顶的一行摘要：把「还剩什么没定」摆出来，并给两个定位入口。
+ *  这里是整个「A、B 被认成同一个人 → 撤销认名 → 找不到『说话人 2』」链路的第一落点：
+ *  用户不必先在一屏装不下的卡片里翻，也不必等系统播种，一眼就能看出「还有人没认名」。 */
+function renderRailSummary(cards) {
+  const host = byId("spk-summary");
+  if (!host) return;
+  const all = cards || [];
+  const pend = (S.spkCards && S.spkCards.pending_count) || 0;
+  // 「还没认给任何人」的句子一共多少、落在多少个编号上（混组 + 未认名的组，都算）。
+  const cu = (c) => (isUnnamedCard(c) ? Number(c.utterance_count || 0) : Number(c.unnamed_count || 0));
+  const loose = all.filter((c) => !c.speaker_id || isUnnamedCard(c));
+  const hole = loose.reduce((n, c) => n + cu(c), 0);
+  if (!pend && !hole) { host.replaceChildren(); return; }
+  const jump = (pool) => (ev) => {
+    // 优先跳「整组都没认名」的那个编号：那才是用户要单独认给某个人的句子（比如「说话人 2」）。
+    const whole = pool.filter((c) => !c.speaker_id);
+    const pickPool = whole.length ? whole : pool;
+    const first = pickPool.slice().sort((a, b) => b.utterance_count - a.utterance_count)[0];
+    revealSpeakerCard((looseCards) => looseCards
+      .find((x) => x === first
+        || (String(x.speaker_raw) === String(first.speaker_raw)
+          && (x.kind === "unnamed") === (first.kind === "unnamed")))
+      || looseCards[0], true);
+    ev.preventDefault();
+  };
+  const parts = [];
+  if (pend) parts.push("待确认 " + pend + " 段");
+  if (hole) parts.push(loose.length + " 个说话人有 " + hole + " 句还没认名");
+  const btn = el("button", { class: "spk-summary", type: "button",
+    text: "⚠ " + parts.join(" · ") + " —— 点这里跳到还没认名的说话人" });
+  btn.addEventListener("click", jump(loose));
+  host.replaceChildren(btn);
 }
 
 function speakerCard(c) {
@@ -871,16 +894,23 @@ function speakerCard(c) {
       .find((x) => x.kind !== "unnamed" && x.speaker_raw === c.speaker_raw);
     const ownerName = (owner && owner.name) || "说话人 " + c.speaker_raw;
     node.appendChild(el("div", { class: "small muted", style: { marginTop: "6px" },
-      text: "这一组里 " + c.utterance_count + " 句还没认给任何人（含你撤销过认名的）。"
-        + "同一编号下已认给「" + ownerName + "」的句子不受影响 —— 这里的认名/建档只作用"
-        + "于这 " + c.utterance_count + " 句。" }));
+      // v0.16.10：这段说明原来占 4 行 80px，把「说话人 N」卡本身的高度顶到 234px。
+      // 关键信息一条不能少（这批是哪些句子、同组已认名的句子不受影响），但收成 2 行 ——
+      // 卡矮了，它才更容易完整落在栏里（栏只有一屏高）。
+      text: "这 " + c.utterance_count + " 句还没认给任何人（含你撤销过认名的）；"
+        + "同编号下已认给「" + ownerName + "」的句子不受影响，这里的认名/建档只作用于这 "
+        + c.utterance_count + " 句。" }));
   }
   const unnamedCount = Number(c.unnamed_count || 0);
   if (unnamedCount > 0 && !unnamed) {
-    const unnamedRow = el("div", { class: "row", style: { gap: "6px", marginTop: "6px", alignItems: "center" } }, [
-      el("span", { class: "tag", style: { color: "var(--warn)" },
-        title: "这些句子归在这一组，但没有认给任何人（多是短句，认错风险高，所以有意留空）",
-        text: "⚠ 组内 " + unnamedCount + " 句未认名" }),
+    // v0.16.10：徽标 + 三个按钮以前要占 2 行（按钮换行），代表卡因此高到 241px。
+    // 收成一行：徽标只留数字（详情进 title），按钮文案收短（全称进 title），
+    // 整行 flex-wrap: nowrap —— 这一行是整个「找不到说话人 2」链条里最贵的一行。
+    const unnamedRow = el("div", { class: "spk-mini", style: { marginTop: "6px" } }, [
+      el("span", { class: "tag", style: { color: "var(--warn)", flex: "0 0 auto" },
+        title: "这一组里有 " + unnamedCount + " 句归在本组、但没认给任何人（多是短句，"
+          + "认错风险高，所以有意留空）",
+        text: "⚠ 未认名 " + unnamedCount }),
       el("button", { class: "btn xs ghost", type: "button", text: "逐句处理",
         title: "只看这一组里没认名的句子：双击行内改文字，点 ✎ 改判或就地建档",
         onclick: () => setFilter({ kind: "unlabeled", value: c.speaker_raw }) }),
@@ -892,6 +922,7 @@ function speakerCard(c) {
     if (c.speaker_id && unnamedCount < c.utterance_count) {
       const btnDetach = el("button", { class: "btn xs ghost", type: "button",
         text: "⧉ 独立成新说话人",
+        style: { flex: "0 0 auto" },
         title: "把组内这 " + unnamedCount + " 句还没认名的句子挪到一个新编号（已认名的句子不动）；"
           + "之后即可单独给它认名或建档。可 Cmd+Z 撤销" });
       btnDetach.addEventListener("click", async () => {
@@ -2290,6 +2321,13 @@ async function main() {
     pid: PID,
     getUtterances: () => (S.transcript && S.transcript.utterances) || [],
     onApplied: reload,
+    // v0.16.10：Cmd+Z 撤销「撤销认名」之后，同样把恢复出来的「说话人 N」卡送到眼前
+    // （点弹窗按钮那条路已经会定位，这条是 Cmd+Z 那条路 —— 少它等于「撤销后又找不到了」）。
+    onStepApplied: (entry) => {
+      if (entry && entry.action === "unassign" && entry.raws && entry.raws.length) {
+        revealUnnamedCard(entry.raws);
+      }
+    },
   });
   wireHeader();
   wireBulk();

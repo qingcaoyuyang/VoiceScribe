@@ -474,9 +474,15 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
   background: var(--line); border-radius: 4px;
 }
 /* 栏内一旦滚动，标题（含「收起 ⨯」出口和待办计数）会跟着滚走；钉在栏顶。 */
-.detail-rail > .card > h2 { position: sticky; top: 0; z-index: 6; margin: 0 0 8px; padding: 6px 0;
+.detail-rail > .card > h2 { position: sticky; top: 0; z-index: 6; margin: 0 0 8px; padding: 4px 0;
   background: var(--panel); }
 .rail-collapse { margin-left: auto; }
+/* 栏顶一行摘要：待确认段数 + 有未认名句子的组数，点一下即跳。省下的是栏内最宝贵的一屏高度。 */
+.spk-summary { display: block; width: 100%; text-align: left; cursor: pointer; font: inherit;
+  font-size: 12.5px; color: var(--warn-fg); background: rgba(245, 158, 11, 0.08);
+  border: 1px dashed rgba(245, 158, 11, 0.45); border-radius: var(--radius);
+  padding: 5px 10px; margin: 0 0 8px; }
+.spk-summary:hover { background: rgba(245, 158, 11, 0.16); }
 
 /* 逐字稿下方的折叠面板（分离质检 / 工程信息）—— 默认收起，点开才占版面 */
 .sub-card { margin-top: 14px; padding: 0; overflow: hidden; }
@@ -672,23 +678,24 @@ button.chip { font-family: inherit; }
    绿/紫徽标区分开，并带上句数徽标 —— 一眼看出该点哪张卡。 */
 .tag.unnamed { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.12); }
 .spk-card.spk-unnamed .who { font-weight: 600; }
-/* 栏顶「还有没认名的句子」定位条：用户找不到那张卡时，这至少是「它存在」的显式证据。 */
-.rail-todo {
-  border: 1px dashed rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08);
-  border-radius: var(--radius); padding: 9px 11px; margin-bottom: 10px; color: var(--warn-fg);
-}
-.rail-todo-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-.rail-todo .btn { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.45); }
 .spk-card .head { display: flex; align-items: center; gap: 8px; }
 .spk-card .who { font-weight: 650; }
 .spk-card .head .spacer { flex: 1; }
-.spk-card .stats { color: var(--muted); font-size: 12.5px; margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
+.spk-card .stats { color: var(--muted); font-size: 12.5px; margin-top: 4px; display: flex; gap: 10px;
+  flex-wrap: nowrap; overflow-x: auto; }
+.spk-card .stats > * { flex: 0 0 auto; }
 .spk-card .cands { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
 .cand-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .cand-row .spacer { flex: 1; }
 .pctbar { height: 5px; border-radius: 3px; background: var(--bg-soft); overflow: hidden; width: 74px; flex: none; }
 .pctbar > i { display: block; height: 100%; background: var(--accent); }
-.spk-card .acts { margin-top: 9px; display: flex; gap: 6px; flex-wrap: wrap; }
+/* v0.16.10：卡里的按钮行一律**不换行**（这一栏只有 320px，换行 = 卡片变高 = 卡片被挤出栏外）。
+   容器窄到真放不下时，由 .spk-mini 自己横向滚，卡片高度保持稳定。 */
+.spk-card .acts { margin-top: 9px; display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
+.spk-card .acts .btn { flex: 0 0 auto; }
+/* 「⚠ 未认名 N + 逐句处理 + ⧉ 独立」原来折成两行，现在挤在一行里（放不下就本行横滚）。 */
+.spk-mini { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
+.spk-mini > * { flex: 0 0 auto; }
 
 /* ---------- 声纹匹配排行（T-199：「这一组到底像库里谁」）---------- */
 /* 建议条（绿）与「不下结论」提示条（黄）：阈值口径来自后端 thresholds，前端不硬编码 */

@@ -588,6 +588,59 @@ def test_mixed_group_has_a_way_out_in_ui() -> None:
         "弹窗里要给出混组警示与正确路径"
 
 
+def test_unnamed_card_is_not_squeezed_out_of_the_rail() -> None:
+    """bug2 的最后一环：「说话人 N」卡一直都在，却**看不见**。
+
+    用户原话（第 5 轮）：「之前的问题并没有完全解决。执行撤销认名之后，改成了说话人2，
+    但在右侧的说话人窗口之中没有找到说话 2」。这轮用 Chrome 实测把病根钉死了 ——
+    卡片/接口/排序全是好的，坏的是**版面**：
+
+        .detail-rail > .card  clientH=621  scrollH=2815
+        h2 栏标题              h=60
+        .rail-todo 待办条       h=248   ← 说明 2 行 + 7 个按钮折成 5 行（flex-wrap:wrap）
+        张丽锋 (raw2 代表卡)    top=510  visPx=241
+        说话人 2 (raw2 未认名)  top=760  visPx=**17**   ← 只露出 17px
+
+    那条 248px 的定位条就长在卡片列表里、排在第一张卡之前，把紧随其后的「说话人 2」
+    挤到栏底之外。这里钉死修复后的形状：
+      * 定位条从列表里**移出**（.rail-todo 整套删除），改成 h2 下、列表外的一行摘要；
+      * 卡片里的按钮行一律 flex-wrap: nowrap（这一栏只有 320px，换行 = 卡变高 = 被挤出栏）；
+      * 摘要条必须 display: block —— 第一版误写成 none，等于把「它存在」的唯一证据藏了。
+    """
+
+    proj = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    html = (WEB / "project.html").read_text(encoding="utf-8")
+
+    # ① 定位条必须搬出列表：旧的 .rail-todo 整套消失，列表里只剩卡片
+    assert ".rail-todo" not in css, "旧的 .rail-todo 样式会让卡片被挤出栏外，必须删掉"
+    assert "railTodoBar" not in proj, "旧实现把定位条塞进卡片列表里，必须换成列表外的摘要"
+    assert "renderRailSummary" in proj, "摘要要走列表外的新实现"
+    assert "host.replaceChildren(...[...hot, ...cold].map((c) => speakerCard(c)))" in proj, \
+        "卡片列表里只该有卡片，不该再夹一条待办条"
+
+    # ② 摘要要有落点，且在列表之外（否则又会顶掉卡片的位置）
+    assert '<div id="spk-summary"></div>' in html, "project.html 要给摘要留一个列表外的落点"
+    assert html.index('id="spk-summary"') < html.index('id="spk-list"'), \
+        "摘要必须在卡片列表之前、且在列表之外"
+
+    # ③ 摘要条必须真的显示 —— 第一版误写成 display: none，卡片反而只露 45px
+    summary_rule = css.split(".spk-summary {", 1)[1].split("}", 1)[0]
+    assert "display: block" in summary_rule, "摘要条写成 display:none 就等于把定位入口藏了"
+
+    # ④ 卡片里的按钮行/徽标行不许换行 —— 这一栏窄，换行就把卡片顶出栏外
+    for sel in (".spk-card .acts {", ".spk-card .stats {", ".spk-mini {"):
+        rule = css.split(sel, 1)[1].split("}", 1)[0]
+        assert "nowrap" in rule, f"{sel} 必须 flex-wrap: nowrap，否则卡片变高被挤出栏"
+
+    # ⑤ Cmd+Z 撤销认名那条路也要定位（点弹窗按钮那条路早就有了，缺的是这条）
+    undo = (WEB / "js" / "undo.js").read_text(encoding="utf-8")
+    assert "onStepApplied" in undo, "撤销栈要支持「撤销后把恢复出来的卡送到眼前」的回调"
+    assert "raws" in undo, "撤销条目要记住这批句子涉及哪些编号，否则定位不到"
+    # SIM300 口吻：常量在左、函数调用在右（本仓库门禁口径）
+    assert 'entry.action === "unassign"' in proj, "Cmd+Z 撤销认名后要主动定位到那张卡"
+
+
 def test_project_list_toolbar_is_one_row_with_tag_view() -> None:
     """T-233 工程清单页契约：标签/状态/视图**同一行** + 标签方角配色 + 按标签分组可折叠。
 
