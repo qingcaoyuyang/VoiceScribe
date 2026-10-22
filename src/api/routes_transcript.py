@@ -32,6 +32,7 @@ from src.storage import (
     repo_translations,
     repo_utterances,
 )
+from src.translation.fillers import is_filler
 from src.util.timefmt import ms_to_clock
 from src.voice import matcher
 
@@ -64,6 +65,8 @@ def _utt_view(
         "quality": u.quality,
         "enrollable": u.enrollable,
         "corrected": u.corrected,
+        # 整句只有语气词：前端弱化展示，但不删除、不影响时间轴和导出。
+        "is_filler": is_filler(u.text),
         # S2 T-111：复核作业的疑似错分标记（flag=建议改派的组号，delta=证据强度）
         "recheck_flag": u.recheck_flag,
         "recheck_delta": u.recheck_delta,

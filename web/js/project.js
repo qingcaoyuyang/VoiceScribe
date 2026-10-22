@@ -1820,6 +1820,7 @@ function translationStatsText(summary) {
     "已完成 " + Number(s.ok || 0) + " 句",
     "待补 " + Number(s.missing || 0) + " 句",
   ];
+  if (Number(s.skipped || 0)) parts.push("语气词免译 " + Number(s.skipped) + " 句");
   if (Number(s.stale || 0)) parts.push("原文已改 " + Number(s.stale) + " 句");
   if (Number(s.failed || 0)) parts.push("失败 " + Number(s.failed) + " 句");
   if (Number(s.pending || 0)) parts.push("处理中 " + Number(s.pending) + " 句");
@@ -1877,14 +1878,18 @@ async function openTranslationDialog() {
         ? "预计 ¥" + Number(c.min_yuan || 0).toFixed(3) + "–" +
           Number(c.max_yuan || 0).toFixed(3) + "（约 " + Number(c.call_count || 0) + " 批调用）"
         : "Provider 未配置单价，无法估算金额";
-      status.replaceChildren(
+      status.replaceChildren(...[
         el("div", { text: translationStatsText(estimate.summary) }),
         el("div", { class: "small muted", style: { marginTop: "4px" }, text: cost }),
         el("div", { class: "xs muted", style: { marginTop: "4px" },
           text: n
             ? "本次需要翻译或补译 " + n + " 句，约 " + Number(estimate.chars || 0) + " 字。"
             : "当前语言没有缺口，保存后即可按设置中的展示方式查看。" }),
-      );
+        Number(estimate.filler_items || 0)
+          ? el("div", { class: "xs muted", style: { marginTop: "4px" },
+            text: "另有 " + Number(estimate.filler_items) + " 句纯语气词，将弱化显示并跳过模型翻译。" })
+          : null,
+      ].filter(Boolean));
       btnRun.textContent = n
         ? (info.enabled ? "补译 " + n + " 句" : "开启并翻译 " + n + " 句")
         : (info.enabled ? "保存当前语言" : "开启双语");

@@ -42,10 +42,10 @@ def _estimate(
     pid: str,
     lang: str,
     provider_id: str | None,
-) -> tuple[dict[str, Any], list[Any]]:
+) -> tuple[dict[str, Any], list[Any], list[Any]]:
     proj = _project(pid)
     provider = llm_registry.resolve(st.settings, provider_id)
-    all_rows, pending = runner.translation_candidates(pid, lang)
+    all_rows, pending, fillers = runner.translation_candidates(pid, lang)
     cost = runner.estimate_cost(
         pending, price_in=provider.price_in, price_out=provider.price_out
     )
@@ -57,7 +57,8 @@ def _estimate(
         "language_name": LANGUAGES[lang],
         "total": len(all_rows),
         "items": len(pending),
-        "skipped": len(all_rows) - len(pending),
+        "filler_items": len(fillers),
+        "skipped": len(all_rows) - len(pending) - len(fillers),
         "chars": sum(len(r.text) for r in pending),
         "summary": summary,
         "provider": {
@@ -68,7 +69,7 @@ def _estimate(
             "price_out": provider.price_out,
         },
         "cost_estimate": cost,
-    }, pending
+    }, pending, fillers
 
 
 @router.get("/api/projects/{pid}/translation/estimate")
@@ -81,7 +82,7 @@ async def estimate_translation(
     """免费、只读：展示将补多少句、大约几次调用与金额区间。"""
 
     code = _lang_or_400(lang)
-    data, _ = _estimate(vs(request), pid, code, provider_id)
+    data, _pending, _fillers = _estimate(vs(request), pid, code, provider_id)
     return ok(data)
 
 
@@ -93,11 +94,13 @@ async def start_translation(
 
     st = vs(request)
     lang = _lang_or_400(body.lang)
-    data, pending = _estimate(st, pid, lang, body.provider_id)
+    data, pending, fillers = _estimate(st, pid, lang, body.provider_id)
     if not pending:
+        runner.mark_fillers_skipped(pid, lang, fillers)
         repo_projects.update_project(
             pid, translation_enabled=True, translation_lang=lang
         )
+        data["summary"] = repo_translations.summary(pid, lang)
         return ok({
             "task_id": None,
             "lang": lang,

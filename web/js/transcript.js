@@ -260,10 +260,11 @@ export function createTranscript(o) {
     }
 
     const node = el("div", {
-      class: "utt",
+      class: "utt" + (u.is_filler ? " is-filler" : ""),
       "data-id": u.id,
       style: { borderLeftColor: u.color || "transparent" },
     });
+    if (u.is_filler) node.title = "纯语气词：已弱化显示，原句与时间轴仍完整保留";
     node.appendChild(head);
     node.appendChild(textNode);
     if (translationNode) node.appendChild(translationNode);

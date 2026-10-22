@@ -212,6 +212,7 @@ def test_a2_summary_counts_missing_and_stale(tmp_db: Path) -> None:
     assert summary == {
         "total": 3,
         "ok": 1,
+        "skipped": 0,
         "stale": 1,
         "failed": 0,
         "pending": 0,
@@ -272,18 +273,85 @@ def test_a2_translation_project_map_keeps_status_and_fallback_text(tmp_db: Path)
 
 
 def test_a2_translation_prompt_is_json_only_and_contains_language() -> None:
-    """批量翻译必须用可校验 JSON 契约，且明确目标语言，避免模型自由发挥。"""
+    """批量翻译用紧凑数字编号，并允许注入命中术语。"""
 
     from src.translation import prompts
 
     msgs = prompts.build_messages(
-        [("p-a2-u0", "你好"), ("p-a2-u1", "再见")], target_lang="en"
+        [("p-a2-u0", "你好"), ("p-a2-u1", "再见")],
+        target_lang="en",
+        glossary=["四定表"],
     )
     blob = json.dumps(msgs, ensure_ascii=False)
     assert len(msgs) == 2
     assert "JSON" in blob
     assert "English" in blob
-    assert "p-a2-u0" in blob and "你好" in blob
+    payload = json.loads(msgs[1]["content"])
+    assert payload["sentences"] == [{"i": 1, "text": "你好"}, {"i": 2, "text": "再见"}]
+    assert payload["glossary"] == ["四定表"]
+    assert "p-a2-u0" not in msgs[1]["content"]
+    assert "\n" not in msgs[1]["content"], "请求体应使用紧凑 JSON，不携带缩进空白"
+
+
+def test_a2_parse_response_rejects_duplicate_and_out_of_range_indexes() -> None:
+    """数字编号协议不能靠猜：重复/越界必须整批拒绝。"""
+
+    from src.pipeline.errors import LlmBadJson
+    from src.translation import runner
+
+    with pytest.raises(LlmBadJson, match="重复编号"):
+        runner.parse_response(
+            '{"translations":[{"i":1,"text":"A"},{"i":1,"text":"B"}]}', 2
+        )
+    with pytest.raises(LlmBadJson, match="越界编号"):
+        runner.parse_response('{"translations":[{"i":3,"text":"C"}]}', 2)
+    assert runner.parse_response(
+        '{"translations":[{"i":"2","text":"B"}]}', 2
+    ) == {2: "B"}
+    assert runner.parse_response(
+        '{"translations":[{"i":1.5,"text":"A"},{"i":true,"text":"A"},'
+        '{"i":2,"text":"B"}]}',
+        2,
+    ) == {2: "B"}
+
+
+def test_a2_filler_detection_protects_meaningful_short_answers() -> None:
+    """只弱化纯语气词，不误伤「对/好/明白/OK」等有语义的短答。"""
+
+    from src.translation.fillers import is_filler
+
+    for text in ["嗯。", "嗯嗯嗯。", "啊？", "哈哈哈！", "呃……", "嗯，嗯。"]:
+        assert is_filler(text), text
+    for text in ["对。", "对吧？", "好。", "是的。", "明白。", "OK。", "就是。"]:
+        assert not is_filler(text), text
+
+
+def test_a2_runner_skips_fillers_without_model_call(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """纯语气词本地标记 skipped；模型只收到有语义的句子。"""
+
+    from src.storage import repo_projects, repo_translations
+    from src.translation import runner
+
+    _seed_project(texts=("嗯。", "今天讨论排期。"))
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    provider = _provider()
+    seen: list[list[str]] = []
+
+    async def fake_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        payload = json.loads(messages[1]["content"])
+        seen.append([item["text"] for item in payload["sentences"]])
+        return _chat_result('{"translations":[{"i":1,"text":"We will discuss the schedule today."}]}')
+
+    monkeypatch.setattr(runner, "chat", fake_chat)
+    out = _run_translation(test_settings, provider.id)
+
+    assert seen == [["今天讨论排期。"]]
+    assert out["translated"] == 1 and out["filler_skipped"] == 1
+    assert repo_translations.get("p-a2-u0", "en").status == "skipped"  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u1", "en").status == "ok"  # type: ignore[union-attr]
+    assert repo_translations.summary("p-a2", "en")["needs_work"] == 0
 
 
 def _provider() -> Any:
@@ -374,9 +442,9 @@ def test_a2_runner_only_translates_missing_stale_and_failed(
         calls.append({"messages": messages, **kwargs})
         text = json.dumps({
             "translations": [
-                {"id": "p-a2-u1", "text": "B-new"},
-                {"id": "p-a2-u2", "text": "C"},
-                {"id": "p-a2-u3", "text": "D"},
+                {"i": 1, "text": "B-new"},
+                {"i": 2, "text": "C"},
+                {"i": 3, "text": "D"},
             ]
         }, ensure_ascii=False)
         return _chat_result(text)
@@ -388,9 +456,12 @@ def test_a2_runner_only_translates_missing_stale_and_failed(
     assert out["failed"] == 0
     assert len(calls) == 1
     assert calls[0]["purpose"] == "translation"
+    assert calls[0]["temperature"] == 0.1
+    assert calls[0]["reasoning"] is False
     payload = calls[0]["messages"][1]["content"]
-    assert "p-a2-u0" not in payload, "成功项不得再次付费"
-    assert "p-a2-u1" in payload and "p-a2-u2" in payload and "p-a2-u3" in payload
+    sentences = json.loads(payload)["sentences"]
+    assert [item["text"] for item in sentences] == ["乙", "丙", "丁"]
+    assert "甲" not in payload, "成功项不得再次付费"
     assert repo_translations.get("p-a2-u0", "en").text == "A"  # type: ignore[union-attr]
     assert repo_translations.get("p-a2-u1", "en").text == "B-new"  # type: ignore[union-attr]
     assert repo_translations.summary("p-a2", "en")["needs_work"] == 0
@@ -417,9 +488,9 @@ def test_a2_runner_partial_failure_is_retryable_without_repeating_success(
 
     async def first_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
         payload = json.loads(messages[1]["content"])
-        seen.append([x["id"] for x in payload["sentences"]])
+        seen.append([x["text"] for x in payload["sentences"]])
         return _chat_result(json.dumps({
-            "translations": [{"id": "p-a2-u0", "text": "A"}]
+            "translations": [{"i": 1, "text": "A"}]
         }))
 
     monkeypatch.setattr(runner, "chat", first_chat)
@@ -431,15 +502,15 @@ def test_a2_runner_partial_failure_is_retryable_without_repeating_success(
 
     async def retry_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
         payload = json.loads(messages[1]["content"])
-        seen.append([x["id"] for x in payload["sentences"]])
+        seen.append([x["text"] for x in payload["sentences"]])
         return _chat_result(json.dumps({
-            "translations": [{"id": "p-a2-u1", "text": "B"}]
+            "translations": [{"i": 1, "text": "B"}]
         }), n=2)
 
     monkeypatch.setattr(runner, "chat", retry_chat)
     out = _run_translation(test_settings, provider.id, task_id="task-a2-retry")
     assert out["translated"] == 1 and out["failed"] == 0
-    assert seen == [["p-a2-u0", "p-a2-u1"], ["p-a2-u1"]]
+    assert seen == [["甲", "乙"], ["乙"]]
     assert repo_translations.get("p-a2-u0", "en").text == "A"  # type: ignore[union-attr]
     assert repo_translations.get("p-a2-u1", "en").text == "B"  # type: ignore[union-attr]
 
@@ -520,6 +591,40 @@ def test_a2_estimate_is_read_only_and_post_requires_confirmation(
     disabled = _data(a2_client.delete("/api/projects/p-a2/translation"))
     assert disabled["enabled"] is False
     assert repo_projects.get_project("p-a2").translation_enabled is False  # type: ignore[union-attr]
+
+
+def test_a2_filler_only_project_skips_model_and_enables_bilingual(
+    a2_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """整篇只有语气词时也要能开启双语，但不能白跑一次模型任务。"""
+
+    from src.storage import repo_projects, repo_translations
+
+    _seed_project(texts=("嗯。", "啊？"))
+    provider = _provider()
+    estimate = _data(a2_client.get(
+        "/api/projects/p-a2/translation/estimate",
+        params={"lang": "en", "provider_id": provider.id},
+    ))
+    assert estimate["items"] == 0
+    assert estimate["filler_items"] == 2
+
+    st = a2_client.app.state.vs
+    enqueue = AsyncMock(return_value="must-not-run")
+    monkeypatch.setattr(st.orchestrator, "enqueue", enqueue)
+    result = _data(a2_client.post(
+        "/api/projects/p-a2/translation",
+        json={"lang": "en", "provider_id": provider.id, "confirm": True},
+    ))
+    assert result["task_id"] is None and result["already_complete"] is True
+    enqueue.assert_not_awaited()
+    assert repo_projects.get_project("p-a2").translation_enabled is True  # type: ignore[union-attr]
+    summary = repo_translations.summary("p-a2", "en")
+    assert summary["skipped"] == 2 and summary["missing"] == 0
+    assert summary["needs_work"] == 0
+
+    transcript = _data(a2_client.get("/api/projects/p-a2/transcript"))
+    assert all(item["is_filler"] for item in transcript["utterances"])
 
 
 def _seed_display_project() -> None:

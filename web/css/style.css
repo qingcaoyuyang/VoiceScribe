@@ -669,6 +669,9 @@ button.chip { font-family: inherit; }
   color: var(--muted); font-size: 13px; line-height: 1.45;
   word-break: break-word;
 }
+/* 纯语气词独自成句时降低正文权重；原句、时间轴、播放与导出均不删除。 */
+.utt.is-filler .utt-text { opacity: 0.5; font-size: 0.94em; }
+.utt.is-filler .utt-translation { opacity: 0.38; }
 .utt.hidden-by-filter { display: none; }
 /* ✎ 单句校准入口（优化点1）：悬停整行时才浮现，避免 1760 行满屏铅笔 */
 .utt-edit {

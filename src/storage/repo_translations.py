@@ -14,7 +14,9 @@ from typing import Any
 
 from src.util.ids import now_sec
 
-VALID_STATUSES = frozenset({"pending", "running", "ok", "failed", "stale"})
+# skipped 表示“无需翻译的纯语气词”。它仍保留逐句行，使时间轴与补齐统计稳定，
+# 但不伪装成成功译文，也不会在每次补译时反复产生模型调用。
+VALID_STATUSES = frozenset({"pending", "running", "ok", "failed", "stale", "skipped"})
 
 
 def source_hash(text: str) -> str:
@@ -247,6 +249,7 @@ def summary(project_id: str, lang: str) -> dict[str, int]:
     return {
         "total": total,
         "ok": counts["ok"],
+        "skipped": counts["skipped"],
         "stale": counts["stale"],
         "failed": counts["failed"],
         "pending": counts["pending"],

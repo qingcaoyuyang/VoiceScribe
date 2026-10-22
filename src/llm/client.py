@@ -320,8 +320,13 @@ async def chat(
     temperature: float | None = None,
     max_tokens: int | None = None,
     timeout_sec: int | None = None,
+    reasoning: bool = True,
 ) -> ChatResult:
-    """发一次对话请求并**必定**留下记录。消息里不得含凭据（Authorization 由这里加）。"""
+    """发一次对话请求并**必定**留下记录。消息里不得含凭据（Authorization 由这里加）。
+
+    `reasoning=False` 用于翻译等确定性任务：不继承 Provider 的思考档位，
+    避免把输出预算和时间耗在推理过程上。Ollama 原生协议本来就没有这组参数。
+    """
 
     p = provider or registry.resolve(settings)
     temp = p.temperature if temperature is None else float(temperature)
@@ -334,7 +339,7 @@ async def chat(
         headers["Authorization"] = f"Bearer {key}"
     headers.update(registry.extra_headers(p))
 
-    use_reasoning = p.protocol != "ollama" and p.id not in _NO_REASONING
+    use_reasoning = bool(reasoning) and p.protocol != "ollama" and p.id not in _NO_REASONING
     url, body = _url_and_body(p, messages, temp, mt, reasoning=use_reasoning)
 
     def audit_json(b: dict[str, Any]) -> str:

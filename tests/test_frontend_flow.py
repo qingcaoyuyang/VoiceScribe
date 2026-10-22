@@ -736,6 +736,9 @@ def test_a2_translation_ui_and_keyboard_audit_contract() -> None:
     assert "e.code !== \"Space\"" in player
     assert "utt-translation" in transcript and "utt-translation" in css
     assert "translationMode === \"second_only\"" in transcript
+    assert "u.is_filler ? \" is-filler\"" in transcript
+    assert ".utt.is-filler .utt-text" in css
+    assert "纯语气词" in project and "跳过模型翻译" in project
 
 
 def test_raw_group_color_is_single_source_of_truth() -> None:

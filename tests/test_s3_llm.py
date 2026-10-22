@@ -970,6 +970,39 @@ def test_chat_asks_for_high_reasoning_and_audits_it(
     assert API_KEY_PLAINTEXT not in call.request_json
 
 
+def test_chat_can_disable_reasoning_for_deterministic_tasks(
+    api: TestClient, llm_transport: Callable[[Any], httpx.Response]
+) -> None:
+    """翻译等确定性任务可显式关闭思考，不能继承 Provider 的 high 档。"""
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json=_chat_body("translated"))
+
+    llm_transport(handler)
+    s = api_settings(api)
+    p = _provider(s, name="翻译不思考")
+    res = asyncio.run(llm_client.chat(
+        [{"role": "user", "content": "translate"}],
+        settings=s,
+        provider=p,
+        purpose="translation",
+        temperature=0.1,
+        reasoning=False,
+    ))
+
+    assert bodies[0]["temperature"] == 0.1
+    assert "reasoning_effort" not in bodies[0]
+    assert "thinking" not in bodies[0]
+    call = repo_llm.get_call(res.call_id)
+    assert call is not None
+    params = json.loads(call.request_json)["params"]
+    assert params["temperature"] == 0.1
+    assert "reasoning_effort" not in params and "thinking" not in params
+
+
 def test_chat_downgrades_when_reasoning_params_are_rejected(
     api: TestClient, llm_transport: Callable[[Any], httpx.Response]
 ) -> None:

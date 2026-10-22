@@ -20,8 +20,9 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, TranslationFailed
 from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
-from src.storage import repo_projects, repo_translations, repo_utterances
+from src.storage import repo_glossary, repo_projects, repo_translations, repo_utterances
 from src.translation import prompts
+from src.translation.fillers import is_filler
 
 log = get_logger(__name__)
 
@@ -33,23 +34,37 @@ OUTPUT_CHARS_RATIO = 1.25
 
 def translation_candidates(
     project_id: str, lang: str
-) -> tuple[list[repo_utterances.UttRow], list[repo_utterances.UttRow]]:
-    """返回 (全部句子, 需要翻译的句子)。成功且指纹匹配的句子被排除。"""
+) -> tuple[
+    list[repo_utterances.UttRow],
+    list[repo_utterances.UttRow],
+    list[repo_utterances.UttRow],
+]:
+    """返回 (全部句子, 需要模型翻译的句子, 需要标记为无需翻译的语气词)。
+
+    成功译文按 source_hash 排除；纯语气词由本地规则直接标记为 skipped，
+    不进入模型批次，也不会因 missing 状态在每次补译时重复出现。
+    """
 
     rows = repo_utterances.all_by_project(project_id)
     current = repo_translations.project_rows(project_id, lang)
     pending: list[repo_utterances.UttRow] = []
+    fillers: list[repo_utterances.UttRow] = []
     for row in rows:
         tr = current.get(row.id)
+        current_hash = repo_translations.source_hash(row.text)
+        if is_filler(row.text):
+            if tr is None or tr.status != "skipped" or tr.source_hash != current_hash:
+                fillers.append(row)
+            continue
         usable = (
             tr is not None
             and tr.status == "ok"
             and bool(tr.text.strip())
-            and tr.source_hash == repo_translations.source_hash(row.text)
+            and tr.source_hash == current_hash
         )
         if not usable:
             pending.append(row)
-    return rows, pending
+    return rows, pending, fillers
 
 
 def build_batches(rows: list[repo_utterances.UttRow]) -> list[list[repo_utterances.UttRow]]:
@@ -106,8 +121,29 @@ def estimate_cost(
     }
 
 
-def parse_response(text: str, valid_ids: set[str]) -> dict[str, str]:
-    """解析严格 JSON；只接受已知 id 的非空译文。"""
+def mark_fillers_skipped(
+    project_id: str, lang: str, rows: list[repo_utterances.UttRow]
+) -> int:
+    """把纯语气词标记为 skipped；不调用模型，也不改变原句时间轴。"""
+
+    for row in rows:
+        repo_translations.mark_status(
+            row.id,
+            project_id,
+            lang,
+            source_text=row.text,
+            status="skipped",
+            error="纯语气词，无需翻译",
+        )
+    return len(rows)
+
+
+def parse_response(text: str, expected_count: int) -> dict[int, str]:
+    """解析严格 JSON，把批内数字编号映射到非空译文。
+
+    重复或越界编号说明模型没有遵守契约，整批拒绝；个别漏项由调用方只标记
+    对应句子失败，成功项仍会保存并可在下一轮只补漏项。
+    """
 
     body = llm_prompts.strip_fences(text)
     try:
@@ -117,16 +153,26 @@ def parse_response(text: str, valid_ids: set[str]) -> dict[str, str]:
     items = data.get("translations") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise LlmBadJson("翻译结果的 translations 不是数组")
-    out: dict[str, str] = {}
+    out: dict[int, str] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
-        uid = str(item.get("id") or "")
+        raw_index = item.get("i")
+        if isinstance(raw_index, bool) or not isinstance(raw_index, (int, str)):
+            continue
+        try:
+            index = int(raw_index)
+        except ValueError:
+            continue
+        if index < 1 or index > expected_count:
+            raise LlmBadJson(f"翻译结果出现越界编号：{index}")
+        if index in out:
+            raise LlmBadJson(f"翻译结果出现重复编号：{index}")
         translated = item.get("text")
-        if uid in valid_ids and isinstance(translated, str) and translated.strip():
-            out[uid] = translated.strip()
+        if isinstance(translated, str) and translated.strip():
+            out[index] = translated.strip()
     if not out:
-        raise LlmBadJson("翻译结果里没有任何可用的 id + 译文")
+        raise LlmBadJson("翻译结果里没有任何可用的编号 + 译文")
     return out
 
 
@@ -135,17 +181,22 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     if project is None:
         raise TranslationFailed(f"工程不存在：{ctx.project_id}")
     lang = project.translation_lang or "en"
-    rows, pending = translation_candidates(ctx.project_id, lang)
-    skipped = len(rows) - len(pending)
+    rows, pending, fillers = translation_candidates(ctx.project_id, lang)
+    skipped = len(rows) - len(pending) - len(fillers)
     if not project.translation_enabled:
         return {"lang": lang, "translated": 0, "failed": 0, "skipped": skipped,
                 "disabled": True}
+    skipped += mark_fillers_skipped(ctx.project_id, lang, fillers)
     if not pending:
-        return {"lang": lang, "translated": 0, "failed": 0, "skipped": skipped}
+        return {
+            "lang": lang, "translated": 0, "failed": 0, "skipped": skipped,
+            "filler_skipped": len(fillers),
+        }
 
     task = repo_projects.get_task(ctx.task_id)
     provider = resolve(ctx.settings, str(task.ref_id) if task and task.ref_id else None)
     batches = build_batches(pending)
+    glossary_terms = repo_glossary.list_terms()
     translated = failed = 0
 
     def emit(done: int, total: int, detail: dict[str, Any]) -> None:
@@ -173,16 +224,23 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
             "stage": "translate", "batch": no, "total": len(batches),
             "sentences": len(batch),
         })
-        valid_ids = {r.id for r in batch}
+        batch_text = "\n".join(row.text for row in batch)
+        matched_terms = [term for term in glossary_terms if term in batch_text]
         try:
             result: ChatResult = await chat(
-                prompts.build_messages([(r.id, r.text) for r in batch], target_lang=lang),
+                prompts.build_messages(
+                    [(r.id, r.text) for r in batch],
+                    target_lang=lang,
+                    glossary=matched_terms,
+                ),
                 settings=ctx.settings,
                 provider=provider,
                 project_id=ctx.project_id,
                 purpose="translation",
+                temperature=0.1,
+                reasoning=False,
             )
-            got = parse_response(result.text, valid_ids)
+            got = parse_response(result.text, len(batch))
         except LlmBadJson as exc:
             message = str(exc)
             for row in batch:
@@ -206,8 +264,8 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                         ctx.project_id, no, message)
             break
 
-        for row in batch:
-            translated_text = got.get(row.id, "")
+        for index, row in enumerate(batch, 1):
+            translated_text = got.get(index, "")
             if not translated_text:
                 repo_translations.mark_status(
                     row.id, ctx.project_id, lang,
@@ -230,7 +288,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
 
     emit(len(batches), len(batches), {
         "stage": "done", "translated": translated, "failed": failed,
-        "skipped": skipped, "lang": lang,
+        "skipped": skipped, "filler_skipped": len(fillers), "lang": lang,
     })
     if failed:
         raise TranslationFailed(
@@ -245,5 +303,6 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         "translated": translated,
         "failed": 0,
         "skipped": skipped,
+        "filler_skipped": len(fillers),
         "batches": len(batches),
     }
