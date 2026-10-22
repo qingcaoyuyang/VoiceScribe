@@ -1864,6 +1864,56 @@ function wireSearch() {
 const NOTE_STATUS = { queued: "排队中", running: "生成中", ok: "成稿",
   partial: "部分成功（缺简洁版）", failed: "失败" };
 
+/**
+ * 生成纪要前的付费确认。金额是后端按字符量、分段阈值与 Provider 单价给出的
+ * 保守区间，不是报价；用户必须在创建 note / 入队之前明确点“确认生成”。
+ */
+async function confirmNoteGeneration(estimate) {
+  return new Promise((resolve) => {
+    const est = estimate.cost_estimate || {};
+    const provider = estimate.provider || {};
+    const range = est.priced
+      ? "¥" + Number(est.min_yuan || 0).toFixed(3) + "–" + Number(est.max_yuan || 0).toFixed(3)
+      : "Provider 未配置单价，无法估算金额";
+    const calls = Number(est.min_calls || 0) + "–" + Number(est.max_calls || 0) + " 次";
+    let settled = false;
+    const finish = (yn) => {
+      if (settled) return;
+      settled = true;
+      resolve(yn);
+      d.close();
+    };
+    const btnCancel = el("button", {
+      class: "btn ghost", type: "button", text: "取消", onclick: () => finish(false),
+    });
+    const btnGo = el("button", {
+      class: "btn primary", type: "button", text: "确认生成", onclick: () => finish(true),
+    });
+    const dl = el("dl", { class: "kv" }, [
+      el("dt", { text: "模型" }),
+      el("dd", { text: (provider.name || "-") + " · " + (provider.model || "-") }),
+      el("dt", { text: "逐字稿" }),
+      el("dd", { text: Number(estimate.chars || 0).toLocaleString() + " 字符" }),
+      el("dt", { text: "预计调用" }),
+      el("dd", { text: calls }),
+      el("dt", { text: "预计费用" }),
+      el("dd", { class: "strong", text: range }),
+    ]);
+    const body = el("div", {}, [
+      dl,
+      el("p", { class: "small muted", style: { marginBottom: "0" },
+        text: est.basis || "按当前逐字稿与 Provider 单价估算。" }),
+      el("p", { class: "xs muted", style: { marginBottom: "0" },
+        text: "估算不是最终账单，实际以「设置 → AI 交互记录」中的 usage 与费用为准。" }),
+    ]);
+    const d = dialog("确认生成纪要并产生费用", body, {
+      footer: [btnCancel, btnGo],
+      onClose: () => { if (!settled) { settled = true; resolve(false); } },
+    });
+    requestAnimationFrame(() => btnCancel.focus());
+  });
+}
+
 /** 引用角标 → 点一下跳回原句并播放（纪要必须能溯源，否则没法核对）。 */
 function citeChip(seq) {
   const u = ((S.transcript && S.transcript.utterances) || []).find((x) => x.seq === seq);
@@ -2304,16 +2354,20 @@ async function openNotesDialog() {
   };
 
   btnNew.addEventListener("click", async () => {
-    const estimateHint = "生成前无法精确报价；长稿按分段 map-reduce 计费，" +
-      "完成后可在「AI 交互记录」查看实际调用与费用。";
-    if (!window.confirm("生成纪要会调用大模型并产生费用。\n\n" + estimateHint + "\n\n继续生成？")) return;
     btnNew.disabled = true;
-    const pick = modelSel.hidden || !modelSel.options.length
-      ? "默认模型"
-      : (modelSel.options[modelSel.selectedIndex] || modelSel.options[0]).text;
-    status.replaceChildren(el("span", { class: "small muted pulse",
-      text: "已提交（" + pick + "），正在生成…（长会议要分段跑，可能要一两分钟）" }));
     try {
+      const providerId = modelSel.hidden || !modelSel.value ? "" : modelSel.value;
+      status.replaceChildren(el("span", { class: "small muted pulse", text: "正在估算费用…" }));
+      const estimate = await VS.estimateNote(PID, providerId);
+      if (!await confirmNoteGeneration(estimate)) {
+        status.replaceChildren(el("span", { class: "small muted", text: "已取消，未生成、未产生费用。" }));
+        return;
+      }
+      const pick = modelSel.hidden || !modelSel.options.length
+        ? "默认模型"
+        : (modelSel.options[modelSel.selectedIndex] || modelSel.options[0]).text;
+      status.replaceChildren(el("span", { class: "small muted pulse",
+        text: "已提交（" + pick + "），正在生成…（长会议要分段跑，可能要一两分钟）" }));
       const r = await VS.createNote(PID,
         modelSel.hidden || !modelSel.value ? {} : { provider_id: modelSel.value });
       const est = r.cost_estimate || {};

@@ -485,6 +485,143 @@ def test_settings_explain_current_default_provider() -> None:
     assert "当前没有可用的默认模型" in settings
 
 
+def test_notes_have_preflight_cost_confirmation() -> None:
+    """BUG-14 / FEAT-04：纪要必须先预检、展示结构化区间，再由用户确认。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    assert "estimateNote:" in api
+    assert "/notes/estimate" in api
+    assert "async function confirmNoteGeneration(" in project
+    assert "VS.estimateNote(PID" in project
+    assert "估算不是最终账单" in project
+    assert "生成前无法精确报价" not in project
+    assert "生成纪要会调用大模型并产生费用" not in project
+
+
+def test_upload_failure_has_inline_retry_action() -> None:
+    """BUG-24 / FEAT-01/10：上传要可观测、可取消、可超时，并在失败后直接重试。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    list_js = (WEB / "js" / "list.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    assert "export function uploadWithProgress(" in api
+    assert "xhr.upload.onprogress" in api
+    assert "signal.addEventListener(\"abort\"" in api
+    assert "xhr.timeout = timeoutMs" in api
+    assert 'error_code: "UPLOAD_TIMEOUT"' in api
+    assert "取消剩余上传" in list_js
+    assert "VS.createProjectUpload(buildForm(f), {" in list_js
+    assert "export function toastAction(" in api
+    assert "actionLabel" in api and "onAction" in api
+    assert "重试失败项" in list_js
+    assert "failedFiles" in list_js
+    assert "retryFailed" in list_js
+    assert ".toast-action" in css
+    assert "已保存的工程不会重复创建" not in api, "没有幂等键时不能宣称重试不会重复建工程"
+
+
+def test_settings_show_effective_scope_and_header_warning() -> None:
+    """FEAT-09 / BUG-42：设置要说明何时生效，高级请求头入口要有风险边界。"""
+
+    settings = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    assert "const EFFECT_LABEL" in settings
+    assert "立即生效" in settings
+    assert "仅新任务生效" in settings
+    assert "重启后生效" in settings
+    assert 'key: "extra_headers"' in settings
+    assert "Authorization" in settings and "Cookie" in settings
+    assert ".field-effect" in css
+    # 凭据摘要只应有 TOS AK 一行（重复 append 会让用户怀疑两个 AK）
+    assert settings.count('add("TOS AK"') == 1
+
+
+def test_dialog_stack_keeps_only_top_modal_keyboard_active() -> None:
+    """FEAT-06：页面级弹窗统一有 dialog 语义，嵌套时只让最上层响应 Esc/Tab。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert "const dialogStack = [];" in api
+    assert "dialogStack[dialogStack.length - 1] === entry" in api
+    assert 'role: "dialog", "aria-modal": "true", "aria-labelledby": titleId' in api
+    assert "previousFocus.focus()" in api
+    for name in ["list.js", "project.js", "settings.js", "speakers.js", "annotate.js",
+                 "glossary.js", "promptedit.js", "match_ui.js"]:
+        src = (WEB / "js" / name).read_text(encoding="utf-8")
+        assert "dialog(" in src, f"{name} 的页面级弹窗必须走 dialog()"
+        assert 'class: "modal-mask"' not in src, f"{name} 不应另造一套弹窗遮罩"
+
+
+def test_record_target_chunk_recovery_and_save_retry_contract() -> None:
+    """BUG-06/12/13：目标空工程、IndexedDB 分块恢复、保存失败复用工程。"""
+
+    record = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    assert 'pid: qs("id") || ""' in record
+
+    load_target = record.split("async function loadTarget()", 1)[1].split(
+        "/** 页面刷新/崩溃后恢复", 1
+    )[0]
+    assert 'proj.source_kind === "empty"' in load_target
+    assert 'S.pid = ""' in load_target
+
+    assert 'indexedDB.open(REC_DB, 2)' in record
+    assert 'const CHUNK_STORE = "chunks"' in record
+    assert "async function appendChunks(chunks)" in record
+    assert "const rows = (req.result || []).sort((a, b) => Number(a.seq) - Number(b.seq))" in record
+    assert "async function restorePendingSession()" in record
+    assert "S.savePid = pending.savePid || \"\"" in record
+
+    save_body = record.split("async function save()", 1)[1].split(
+        "async function reset()", 1
+    )[0]
+    assert "let pid = S.savePid || S.pid;" in save_body
+    assert "S.savePid = pid;" in save_body
+    assert "await saveSession({ savePid: pid, pid })" in save_body
+
+    panel_body = record.split("async function showSavePanel()", 1)[1].split(
+        "function defaultName()", 1
+    )[0]
+    assert panel_body.count("resumeSession();") == 1, (
+        "保存面板只能归档一次实时文本；连续调用会把同一段字重复拼进 baseText"
+    )
+
+
+def test_project_list_paginates_and_poll_preserves_loaded_rows() -> None:
+    """BUG-08 / FEAT-02：长列表必须能加载更多，轮询不得缩回第一页。"""
+
+    src = (WEB / "js" / "list.js").read_text(encoding="utf-8")
+    assert "const PAGE_SIZE = 100;" in src
+    assert "keepLoaded ? Math.max(PAGE_SIZE, S.items.length)" in src
+    assert "offset: append ? S.items.length : 0" in src
+    assert "refresh({ silent: true, keepLoaded: true })" in src
+    assert 'text: "加载更多（还有 " + (S.total - S.items.length) + " 个）"' in src
+
+
+def test_narrow_394_layout_has_overflow_guards() -> None:
+    """BUG-23 / FEAT-07：394px 级窄屏必须有单列页头、可滚动筛选与收缩边界。"""
+
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    marker = "@media (max-width: 520px) {"
+    start = css.index(marker)
+    depth = 0
+    end = start
+    for idx in range(start, len(css)):
+        if css[idx] == "{":
+            depth += 1
+        elif css[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                break
+    narrow = css[start:end]
+    assert ".page-head.ph-head { grid-template-columns: auto minmax(0, 1fr); }" in narrow
+    assert ".ph-actions { flex-wrap: wrap;" in narrow
+    assert ".filter-row { flex-wrap: nowrap; gap: 6px; }" in narrow
+    assert ".filter-row .filters" in narrow and "min-width: 0" in narrow
+    assert ".wave-toolbar { gap: 6px; }" in narrow
+    assert ".wrap { padding-left: 12px; padding-right: 12px; }" in narrow
+
+
 def test_project_header_is_exactly_two_lines() -> None:
     """v0.16.0 工程页头契约：严格两行、导出收进下拉、改名靠双击、删除不在本页。
 

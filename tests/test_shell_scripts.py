@@ -322,7 +322,7 @@ def test_backup_sh_excludes_env_and_states_key_position(tmp_path: Path) -> None:
     assert "restore.sh" in r.stdout
 
     r2 = subprocess.run(
-        [_bash(), str(script), "--with-projects", "--with-key"],
+        [_bash(), str(script), "--with-projects", "--with-key", "--yes"],
         cwd=tmp_path, capture_output=True, text=True, timeout=180, errors="replace",
     )
     assert r2.returncode == 0, f"显式 --with-key 备份失败：{r2.stdout}{r2.stderr}"
@@ -333,6 +333,50 @@ def test_backup_sh_excludes_env_and_states_key_position(tmp_path: Path) -> None:
     names2 = _tar_names(packs2[-1])
     assert ".env" not in names2
     assert "data/.keyfile" in names2, f"--with-key 应包含主密钥：{names2}"
+
+
+@needs_bash
+def test_backup_with_key_requires_confirmation_in_noninteractive_mode(tmp_path: Path) -> None:
+    """BUG-43 A：非交互环境不能靠一条 --with-key 就把主密钥打进包。
+
+    真实误用路径是自动化脚本/网盘任务复制了旧命令。此时没有终端可以确认，
+    正确行为是 exit 2 并提示显式 --yes，而不是静默生成一个可解密声纹库的高危包。
+    """
+
+    script = _place_script(tmp_path, "backup.sh")
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    (tmp_path / "data" / ".keyfile").write_text("ZmFrZWtleQ==\n", encoding="utf-8")
+
+    r = subprocess.run(
+        [_bash(), str(script), "--with-key"],
+        cwd=tmp_path, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        timeout=60, errors="replace",
+    )
+    combined = r.stdout + r.stderr
+    assert r.returncode == 2, f"非交互无 --yes 应拒绝：{combined}"
+    assert "--yes" in combined, f"拒绝理由要给出可执行参数：{combined}"
+    assert not (tmp_path / "backups").exists(), "拒绝后不得留下任何备份包"
+
+
+@needs_bash
+def test_backup_with_key_accepts_explicit_interactive_confirmation(tmp_path: Path) -> None:
+    """交互式输入 yes 后才允许带密钥；模型判断不能代替用户明确同意。"""
+
+    script = _place_script(tmp_path, "backup.sh")
+    _empty_db(tmp_path / "data" / "voicescribe.db")
+    (tmp_path / "data" / ".keyfile").write_text("ZmFrZWtleQ==\n", encoding="utf-8")
+
+    # stdin 是管道而非 tty，因此脚本必须先接受 --yes；这里验证最终产物与 manifest 口径。
+    r = subprocess.run(
+        [_bash(), str(script), "--with-key", "--yes"],
+        cwd=tmp_path, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        timeout=180, errors="replace",
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    pack = sorted((tmp_path / "backups").glob("voicescribe-*.tar.gz"))[-1]
+    names = _tar_names(pack)
+    assert "data/.keyfile" in names
+    assert "已包含 data/.keyfile" in _tar_extract(pack, "./MANIFEST.txt")
 
 
 @needs_bash

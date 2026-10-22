@@ -2,7 +2,7 @@
 # backup.sh —— 一键备份（S5 T-153）
 # 内容：数据库（含声纹库）+ 可选主密钥 + 可选工程目录；**绝不含 .env**。
 # 默认不把主密钥放进同一个包：否则拿到备份即可解密声纹，违背本地隐私定位。
-# 用法：./backup.sh [--with-projects] [--with-key]
+# 用法：./backup.sh [--with-projects] [--with-key [--yes]]
 #       产物：backups/voicescribe-<时间戳>.tar.gz
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,18 +14,37 @@ PROJECTS_DIR="${DATA_DIR}/projects"
 BACKUP_DIR="backups"
 WITH_PROJECTS=0
 WITH_KEY=0
+ASSUME_YES=0
 
 for arg in "$@"; do
   case "${arg}" in
     --with-projects) WITH_PROJECTS=1 ;;
     --with-key) WITH_KEY=1 ;;
-    -h|--help) echo "用法：./backup.sh [--with-projects] [--with-key]"; exit 0 ;;
-    *) echo "✗ 未知参数：${arg}（只支持 --with-projects / --with-key）" >&2; exit 2 ;;
+    --yes) ASSUME_YES=1 ;;
+    -h|--help) echo "用法：./backup.sh [--with-projects] [--with-key [--yes]]"; exit 0 ;;
+    *) echo "✗ 未知参数：${arg}（只支持 --with-projects / --with-key / --yes）" >&2; exit 2 ;;
   esac
 done
 
 command -v tar >/dev/null 2>&1 || { echo "✗ 缺少 tar" >&2; exit 1; }
 [[ -f "${DB_FILE}" ]] || { echo "✗ 找不到数据库 ${DB_FILE}（服务还没启动过？）" >&2; exit 1; }
+
+# BUG-43 A：密钥和数据库放在同一个包里，等于拿到包就能解密声纹库。
+# 因此 --with-key 不是普通开关，而是一次高风险动作：
+#   · 有人在终端前 → 必须亲手输入 yes；
+#   · 自动化/非交互 → 必须显式 --yes，防止旧脚本静默复制密钥。
+if [[ "${WITH_KEY}" == "1" && "${ASSUME_YES}" != "1" ]]; then
+  if [[ ! -t 0 ]]; then
+    echo "✗ --with-key 需要风险确认；非交互执行请显式加 --yes" >&2
+    exit 2
+  fi
+  echo "⚠ 本操作会把主密钥打包；拿到该备份的人可解密声纹库。"
+  read -r -p "确认请完整输入 yes（其他任何输入都会取消）：" answer
+  if [[ "${answer}" != "yes" ]]; then
+    echo "✗ 未确认，未生成备份" >&2
+    exit 2
+  fi
+fi
 
 PYTHON=""
 if [[ -x ".venv/bin/python" ]]; then

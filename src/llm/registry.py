@@ -11,7 +11,7 @@ from typing import Any
 
 from src.config import Settings
 from src.logging_setup import get_logger
-from src.pipeline.errors import LlmError, ProviderNotFound
+from src.pipeline.errors import InvalidRequest, LlmError, ProviderNotFound
 from src.storage import repo_llm
 from src.util.crypto import CryptoError, get_box
 from src.util.secret import mask
@@ -93,12 +93,12 @@ def validate_extra_headers(raw: str) -> None:
     try:
         data = json.loads(raw or "{}")
     except json.JSONDecodeError as exc:
-        raise LlmError(f"额外请求头必须是合法 JSON：{exc.msg}") from None
+        raise InvalidRequest(f"额外请求头必须是合法 JSON：{exc.msg}") from None
     if not isinstance(data, dict):
-        raise LlmError("额外请求头必须是 JSON 对象")
+        raise InvalidRequest("额外请求头必须是 JSON 对象")
     bad = [str(k) for k in data if str(k).strip().lower() in BLOCKED_HEADERS]
     if bad:
-        raise LlmError(
+        raise InvalidRequest(
             "以下请求头由系统管理，不能通过 extra_headers 覆盖："
             + "、".join(sorted(bad))
         )

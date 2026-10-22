@@ -842,6 +842,11 @@ function buildForm(file) {
   return fd;
 }
 
+async function retryFailed(files) {
+  if (!files.length) return;
+  await uploadFiles(files);
+}
+
 async function uploadFiles(files) {
   const list = Array.from(files || []);
   if (!list.length) return;
@@ -859,6 +864,7 @@ async function uploadFiles(files) {
   });
   let okN = 0;
   let failN = 0;
+  const failedFiles = [];
   for (let i = 0; i < list.length; i++) {
     if (controller.signal.aborted) break;
     const f = list[i];
@@ -888,18 +894,34 @@ async function uploadFiles(files) {
     } catch (err) {
       if (controller.signal.aborted) break;
       failN += 1;
-      toastError(new Error(f.name + "：" + ((err && err.message) || err)));
+      failedFiles.push(f);
+      toastError(err, {
+        actionLabel: "立即重试",
+        onAction: () => retryFailed([f]),
+      });
     } finally {
       S.uploading -= 1;
     }
   }
   const cancelled = controller.signal.aborted;
-  note.textContent = cancelled
-    ? "上传已取消：已完成 " + okN + " 个；未开始的文件没有创建工程。"
-    : failN
-      ? "上传完成：" + okN + " 个成功、" + failN + " 个失败（失败原因见右下角提示；" +
-        "可在已创建的工程上重新导入音频，不会重复建工程）"
-      : "已创建 " + okN + " 个工程，正在排队处理 —— 点卡片可看 8 阶段实时进度。";
+  if (cancelled) {
+    note.textContent = "上传已取消：已完成 " + okN + " 个；未开始的文件没有创建工程。";
+  } else if (failedFiles.length) {
+    const retry = el("button", {
+      class: "btn xs", type: "button", id: "btn-retry-failed-upload",
+      text: "重试失败项（" + failedFiles.length + "）",
+      onclick: () => { void retryFailed(failedFiles); },
+    });
+    note.replaceChildren(
+      el("span", {
+        text: "上传完成：" + okN + " 个成功、" + failN + " 个失败。" +
+          "可立即重试失败文件；若失败前服务端其实已建好工程，请先刷新列表确认，避免重复。",
+      }),
+      retry,
+    );
+  } else {
+    note.textContent = "已创建 " + okN + " 个工程，正在排队处理 —— 点卡片可看 8 阶段实时进度。";
+  }
   toast(
     cancelled
       ? "已取消剩余上传（已完成 " + okN + " 个）"
@@ -907,7 +929,7 @@ async function uploadFiles(files) {
     cancelled || failN ? "error" : "ok",
   );
   await refresh({ silent: true, keepLoaded: true });
-  setTimeout(() => note.classList.add("hidden"), 9000);
+  if (!failedFiles.length) setTimeout(() => note.classList.add("hidden"), 9000);
 }
 
 async function importFile(file) {

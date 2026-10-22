@@ -762,6 +762,36 @@ def test_provider_api_never_returns_plaintext_key(api: TestClient) -> None:
     assert api.get(f"/api/llm/providers/{pid}").status_code >= 400
 
 
+def test_provider_api_rejects_protected_extra_headers(api: TestClient) -> None:
+    """BUG-42：额外请求头可以配置，但系统认证头与 Cookie 永远不能覆盖。"""
+
+    base = {
+        "name": "额外头校验", "protocol": "openai_compatible",
+        "base_url": "http://127.0.0.1:9/v1", "model": "fake",
+    }
+    for key in ("Authorization", "Cookie"):
+        r = api.post("/api/llm/providers", json={
+            **base,
+            "extra_headers": json.dumps({key: "must-not-override"}),
+        })
+        assert r.status_code == 400, r.text
+        body = r.json()
+        assert body["ok"] is False
+        assert "系统管理" in body["message"]
+        assert key in body["message"]
+
+    r = api.post("/api/llm/providers", json={
+        **base,
+        "extra_headers": json.dumps({"X-Request-Source": "voicescribe"}),
+    })
+    assert r.status_code == 200, r.text
+    pid = r.json()["data"]["id"]
+    row = repo_llm.get_provider(pid)
+    assert row is not None
+    assert registry.extra_headers(row) == {"X-Request-Source": "voicescribe"}
+    assert api.delete(f"/api/llm/providers/{pid}").status_code == 200
+
+
 def test_provider_delete_requires_force_when_notes_or_profiles_reference_it(
     api: TestClient, s3_env: dict[str, Any]
 ) -> None:

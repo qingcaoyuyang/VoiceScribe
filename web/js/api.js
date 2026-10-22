@@ -115,7 +115,7 @@ export function uploadWithProgress(path, form, { onProgress, signal, timeoutMs =
       });
     };
     xhr.onerror = () => finish(reject, new ApiError({
-      message: "上传连接中断（可重试；已保存的工程不会重复创建）",
+      message: "上传连接中断，可重试；若上次其实已提交成功，请先刷新列表确认",
       error_code: "UPLOAD_NETWORK", retryable: true,
     }, 0));
     xhr.ontimeout = () => finish(reject, new ApiError({
@@ -384,6 +384,11 @@ export const VS = {
 
   // ---- S3：纪要（T-127/T-129）----
   notes: (pid) => api.get(`/api/projects/${pid}/notes`),
+  /** 生成前免费预检：只读项目/ Provider/字符量，不创建纪要、不入队。 */
+  estimateNote: (pid, providerId = "") => {
+    const q = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : "";
+    return api.get(`/api/projects/${pid}/notes/estimate${q}`);
+  },
   note: (nid) => api.get(`/api/notes/${nid}`),
   createNote: (pid, body = {}) => api.post(`/api/projects/${pid}/notes`, body),
   patchNote: (nid, body) => api.patch(`/api/notes/${nid}`, body),
@@ -454,27 +459,60 @@ export function subscribeEvents(pid, { onEvent, onError, onEnd } = {}) {
 
 let toastHost = null;
 export function toast(message, kind = "info", ms = 3200) {
+  return toastAction(message, { kind, ms });
+}
+
+/**
+ * 带恢复动作的 toast。错误不该只告诉用户“失败了”，还要给出下一步；
+ * 动作按钮是真实的 button，键盘可 Tab、可 Enter/Space 触发。
+ */
+export function toastAction(message, {
+  kind = "info", ms = 3200, actionLabel = "", onAction = null,
+} = {}) {
   if (!toastHost) {
     toastHost = document.createElement("div");
     toastHost.className = "toast-host";
     document.body.appendChild(toastHost);
   }
-  const el = document.createElement("div");
-  el.className = `toast toast-${kind}`;
-  el.textContent = message;
-  toastHost.appendChild(el);
-  requestAnimationFrame(() => el.classList.add("show"));
-  setTimeout(() => {
-    el.classList.remove("show");
-    setTimeout(() => el.remove(), 260);
-  }, ms);
+  const node = document.createElement("div");
+  node.className = `toast toast-${kind}`;
+  const text = document.createElement("span");
+  text.className = "toast-message";
+  text.textContent = message;
+  node.appendChild(text);
+  let timer = 0;
+  const remove = () => {
+    if (!node.isConnected) return;
+    node.classList.remove("show");
+    setTimeout(() => node.remove(), 260);
+  };
+  if (actionLabel && typeof onAction === "function") {
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "toast-action";
+    action.textContent = actionLabel;
+    action.addEventListener("click", async () => {
+      if (timer) clearTimeout(timer);
+      action.disabled = true;
+      try {
+        await onAction();
+      } finally {
+        remove();
+      }
+    });
+    node.appendChild(action);
+  }
+  toastHost.appendChild(node);
+  requestAnimationFrame(() => node.classList.add("show"));
+  timer = setTimeout(remove, ms);
+  return node;
 }
 
-export function toastError(err) {
+export function toastError(err, options = {}) {
   const msg = err instanceof ApiError
     ? `${err.message}${err.code ? ` [${err.code}]` : ""}`
     : String((err && err.message) || err);
-  toast(msg, "error", 5200);
+  return toastAction(msg, { kind: "error", ms: 5200, ...options });
 }
 
 /** ms → mm:ss / h:mm:ss（与后端 util/timefmt 同口径） */
@@ -729,6 +767,7 @@ export function pidFromUrl() {
 
 const FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]), " +
   "select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+const dialogStack = [];
 
 /** 弹窗骨架：返回 {root, close}；点击遮罩或 Esc 关闭，并管理焦点与对话框语义。 */
 export function dialog(titleText, bodyNode, opts = {}) {
@@ -749,7 +788,13 @@ export function dialog(titleText, bodyNode, opts = {}) {
   root.appendChild(box);
   document.body.appendChild(root);
   requestAnimationFrame(() => root.classList.add("show"));
+  const entry = { root, box, close: () => close() };
+  dialogStack.push(entry);
+  const isTop = () => dialogStack[dialogStack.length - 1] === entry;
   const onKey = (e) => {
+    // 只让最上层弹窗响应键盘：嵌套弹窗（如纪要详情里再开交互记录）
+    // 不能同时吞 Esc/Tab，否则一次按键会连关两层或把焦点跳回底层。
+    if (!isTop()) return;
     if (e.key === "Escape") {
       e.preventDefault();
       close();
@@ -775,12 +820,14 @@ export function dialog(titleText, bodyNode, opts = {}) {
   };
   document.addEventListener("keydown", onKey);
   root.addEventListener("mousedown", (e) => {
-    if (e.target === root && opts.dismissable !== false) close();
+    if (e.target === root && opts.dismissable !== false && isTop()) close();
   });
   let closed = false;
   function close() {
     if (closed) return;   // Esc + 点遮罩可能连着触发，收尾钩子只该跑一次
     closed = true;
+    const idx = dialogStack.indexOf(entry);
+    if (idx >= 0) dialogStack.splice(idx, 1);
     document.removeEventListener("keydown", onKey);
     root.classList.remove("show");
     setTimeout(() => root.remove(), 200);

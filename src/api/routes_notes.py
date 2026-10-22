@@ -126,6 +126,45 @@ def _require_project(pid: str) -> repo_projects.ProjectRow:
     return proj
 
 
+def _template_or_400(template: str) -> str:
+    """纪要模板只有两种；预检和创建共用同一校验，避免报价与执行口径分叉。"""
+
+    value = (template or "minutes").strip().lower()
+    if value not in {"minutes", "summary"}:
+        raise InvalidRequest(f"不支持的纪要模板：{template}（只能是 minutes 或 summary）")
+    return value
+
+
+def _estimate_for_project(
+    st: AppState, pid: str, provider_id: str | None, template: str
+) -> dict[str, Any]:
+    """免费的纪要约估。只读 project/utterance/provider，不创建作业。"""
+
+    proj = _require_project(pid)
+    if repo_utterances.count_by_project(pid) == 0:
+        raise InvalidRequest("该工程还没有逐字稿，无法估算纪要费用")
+    provider = llm_registry.resolve(st.settings, provider_id)
+    rows = repo_utterances.all_by_project(pid)
+    chars = sum(len(r.text) for r in rows)
+    estimate = estimate_note_cost(
+        chars=chars,
+        chunk_chars=st.settings.notes_chunk_chars,
+        price_in=provider.price_in,
+        price_out=provider.price_out,
+    )
+    return {
+        "project_id": pid,
+        "project": proj.name,
+        "template": template,
+        "chars": chars,
+        "provider": {
+            "id": provider.id, "name": provider.name, "model": provider.model,
+            "price_in": provider.price_in, "price_out": provider.price_out,
+        },
+        "cost_estimate": estimate,
+    }
+
+
 def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None,
                   kind: str = "detail") -> None:
     """把（可能是手工改过的）正文同步进工程目录的 notes_v<N>.md。
@@ -144,25 +183,35 @@ def _sync_md_file(st: AppState, n: repo_llm.NoteRow, markdown: str | None,
         log.warning("纪要 md 资产同步失败 note=%s：%s", n.id, exc)
 
 
+@router.get("/api/projects/{pid}/notes/estimate")
+async def estimate_project_note(
+    request: Request,
+    pid: str,
+    provider_id: str | None = None,
+    template: str = "minutes",
+) -> dict[str, Any]:
+    """生成前预检：让用户在付费前看到 Provider、字符量、调用次数和金额区间。
+
+    这不是报价。响应刻意不创建 note、不入队、不写 llm_calls；真正生成后仍以
+    `llm_calls` 中的 usage/cost 为最终账单。
+    """
+
+    return ok(_estimate_for_project(vs(request), pid, provider_id, _template_or_400(template)))
+
+
 @router.post("/api/projects/{pid}/notes")
 async def create_note(request: Request, pid: str, body: NoteBody | None = None) -> dict[str, Any]:
     """建一条纪要并**立即入队**生成作业（TC-142）。没配 Provider 在这里就明确报错。"""
 
     st = vs(request)
-    proj = _require_project(pid)
-    if repo_utterances.count_by_project(pid) == 0:
-        raise InvalidRequest("该工程还没有逐字稿，无法生成纪要")
     b = body or NoteBody()
+    template = _template_or_400(b.template)
+    estimate_data = _estimate_for_project(st, pid, b.provider_id, template)
+    estimate = estimate_data["cost_estimate"]
     provider = llm_registry.resolve(st.settings, b.provider_id)
-    rows = repo_utterances.all_by_project(pid)
-    chars = sum(len(r.text) for r in rows)
-    estimate = estimate_note_cost(
-        chars=chars, chunk_chars=st.settings.notes_chunk_chars,
-        price_in=provider.price_in, price_out=provider.price_out,
-    )
     note = repo_llm.create_note(
         project_id=pid,
-        template=b.template,
+        template=template,
         version=repo_llm.next_note_version(pid),
         provider_id=provider.id,
         provider_name=provider.name,
@@ -174,7 +223,7 @@ async def create_note(request: Request, pid: str, body: NoteBody | None = None) 
         "note_id": note.id,
         "task_id": tid,
         "version": note.version,
-        "project": proj.name,
+        "project": estimate_data["project"],
         # 这是「可预期的保守区间」，不是最终账单；完成后以 llm_calls 的实际费用为准。
         "est_cost_yuan": estimate["min_yuan"],
         "est_cost_max_yuan": estimate["max_yuan"],

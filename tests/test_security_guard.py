@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import zipfile
 from pathlib import Path
@@ -311,4 +312,44 @@ def test_unsafe_pid_maps_to_404_envelope() -> None:
         assert r.status_code == 404, r.text
         body = r.json()
         assert body["ok"] is False and body["error_code"] == "PROJECT_NOT_FOUND"
+
+
+def test_unsafe_pid_handler_is_registered_exactly_once() -> None:
+    """BUG-47：UnsafeProjectId 只注册一个 handler，避免顺序变化导致行为漂移。"""
+
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / "src/api/app.py").read_text(encoding="utf-8"))
+    registrations = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "exception_handler" or not node.args:
+            continue
+        arg = node.args[0]
+        if isinstance(arg, ast.Name) and arg.id == "UnsafeProjectId":
+            registrations += 1
+    assert registrations == 1
+
+
+def test_do_no_need_return_dict_has_no_duplicate_keys() -> None:
+    """BUG-52：运行行为没坏，但重复字面量键会掩盖后续维护失误。"""
+
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / "src/api/routes_speakers.py").read_text(encoding="utf-8"))
+    target = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_do_no_need"
+    )
+    returns = [node for node in ast.walk(target) if isinstance(node, ast.Return)]
+    assert returns, "_do_no_need 必须有返回值"
+    keys: list[str] = []
+    for ret in returns:
+        if isinstance(ret.value, ast.Dict):
+            keys.extend(
+                str(k.value) for k in ret.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            )
+    assert keys, "返回值必须是带字符串键的 dict 字面量"
+    assert len(keys) == len(set(keys)), f"_do_no_need 返回 dict 有重复键：{keys}"
 

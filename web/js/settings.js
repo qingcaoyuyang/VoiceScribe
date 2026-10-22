@@ -86,6 +86,27 @@ const FIELDS = [
     hint: "开启后，定稿的工程里如果有人还没做过画像，也会自动生成一份 —— 花更多钱，但画像库会自动长大。默认关：不确定要不要给每个人做人格分析时，先在声纹库点「一键补跑历史」。语料不足（<180 秒或 <20 句）的人一律不调用模型。" },
 ];
 
+const EFFECT_LABEL = {
+  immediate: "立即生效",
+  next_task: "仅新任务生效",
+  next_start: "重启后生效",
+};
+
+// 这里只列例外；未列出的阈值/开关写入 settings 后会被 AppState 立即重载，
+// 已经在跑的作业不受影响，但下一次判断或调用立即使用新值。
+const FIELD_EFFECTS = {
+  ssd_version: "next_task",
+  max_concurrent_tasks: "next_start",
+  notes_chunk_chars: "next_task",
+  llm_calls_keep: "next_task",
+  notes_prompt_template: "next_task",
+  notes_brief_prompt_template: "next_task",
+  auto_notes: "next_task",
+  profile_auto_update: "next_task",
+  profile_auto_create: "next_task",
+};
+for (const field of FIELDS) field.effect ||= FIELD_EFFECTS[field.key] || "immediate";
+
 const inputs = new Map();
 const fieldNodes = new Map();    // 键 → 该项的 .field-block 节点（搜索时要就地藏/显）
 let currentTunable = {};        // 当前生效值（GET/PUT /api/settings 的 tunable）
@@ -266,6 +287,11 @@ function makeField(f) {
   }
   const head = el("div", { class: "field-head" }, [
     el("span", { class: "field-name", text: f.label }),
+    el("span", {
+      class: "field-effect effect-" + f.effect,
+      text: EFFECT_LABEL[f.effect] || EFFECT_LABEL.immediate,
+      title: "这项设置什么时候开始影响实际任务",
+    }),
     el("span", { class: "field-default", text: "默认 " + defaultText(f) }),
     btnEdit,
     btnDft,
@@ -311,7 +337,7 @@ function buildForms() {
 /** 每个区块自己的「保存 / 还原 / 本区恢复默认」——只提交本区的键。 */
 function groupFooter(formId) {
   const keys = GROUP_KEYS.get(formId) || [];
-  const btnSave = el("button", { class: "btn primary", type: "button", text: "保存本区并生效" });
+  const btnSave = el("button", { class: "btn primary", type: "button", text: "保存本区" });
   const btnUndo = el("button", { class: "btn ghost", type: "button", text: "还原为当前值" });
   const btnDft = el("button", { class: "btn ghost", type: "button", text: "本区恢复默认" });
   const status = el("span", { class: "small muted" });
@@ -375,7 +401,7 @@ async function saveKeys(keys, btn, status) {
     currentTunable = r.tunable || currentTunable;
     if (r.defaults) factoryDefaults = r.defaults;
     fillForm(currentTunable);
-    if (status) status.textContent = "已生效（写库，重启不丢）";
+    if (status) status.textContent = savedEffectSummary(Object.keys(values));
     toast("已保存 " + Object.keys(values).length + " 项", "ok");
     return true;
   } catch (err) {
@@ -385,6 +411,20 @@ async function saveKeys(keys, btn, status) {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+/** 不把「写库成功」误说成「当前所有作业立即用上新值」。 */
+function savedEffectSummary(keys) {
+  const counts = { immediate: 0, next_task: 0, next_start: 0 };
+  for (const key of keys) {
+    const effect = FIELDS_BY_KEY.get(key)?.effect || "immediate";
+    counts[effect] = (counts[effect] || 0) + 1;
+  }
+  const parts = [];
+  for (const effect of ["immediate", "next_task", "next_start"]) {
+    if (counts[effect]) parts.push(counts[effect] + " 项" + EFFECT_LABEL[effect]);
+  }
+  return parts.length ? "已保存：" + parts.join("，") : "已保存";
 }
 
 /** 恢复出厂默认：先写进控件，再直接提交 —— 「恢复默认」点完就该是生效状态。 */
@@ -767,7 +807,16 @@ const PROVIDER_FIELDS = [
       "（方舟填接入点 ID 或模型名，Ollama 填 ollama list 里的名字）。" },
   { key: "api_key", label: "API Key（编辑时留空 = 不改）", type: "password",
     hint: "加密存库（AES-GCM），只在请求头里出现，交互记录里不存这个头。Ollama 可留空。" },
+  { key: "extra_headers", label: "额外请求头（JSON）", type: "textarea", advanced: true,
+    hint: "一般不用填。只接受 JSON 对象，例如 {\"X-Request-Source\":\"voicescribe\"}。" +
+      "不要把 API Key 写进来；Authorization、Proxy-Authorization、Cookie、Host 等系统头禁止覆盖。" +
+      "值会明文保存在本地 Provider 配置里，请勿填写敏感凭据。" },
 ];
+
+const BLOCKED_EXTRA_HEADERS = new Set([
+  "authorization", "proxy-authorization", "cookie", "set-cookie", "host",
+  "content-length", "content-type",
+]);
 
 // S9：表单只留「必须你来决定」的 5 项。temperature / max_tokens / timeout_sec /
 // reasoning_effort 全部走后端默认值（思考档固定 high、max_tokens 32768）——
@@ -884,6 +933,13 @@ function openProviderDialog(existing, preset) {
     } else if (f.type === "bool") {
       input = el("input", { type: "checkbox" });
       input.checked = !!seed.is_default;
+    } else if (f.type === "textarea") {
+      input = el("textarea", {
+        rows: "4", spellcheck: "false",
+        placeholder: '{"X-Request-Source":"voicescribe"}',
+        style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+      });
+      input.value = String(seed[f.key] || "{}");
     } else {
       input = el("input", {
         type: f.type === "model" ? "text" : (f.type || "text"), step: f.step || null,
@@ -913,7 +969,21 @@ function openProviderDialog(existing, preset) {
       field.appendChild(input);
     }
     if (f.hint) field.appendChild(el("div", { class: "xs muted", text: f.hint }));
-    body.appendChild(field);
+    if (f.advanced) {
+      const details = el("details", { class: "subsection" }, [
+        el("summary", { class: "small muted", text: "高级：额外请求头（一般不用）" }),
+        el("div", {
+          class: "xs",
+          style: { color: "var(--bad)", margin: "8px 0" },
+          text: "Authorization / Cookie 等受保护头由系统管理，填写会被拒绝。" +
+            "敏感值不要放这里：额外请求头不是加密字段。",
+        }),
+        field,
+      ]);
+      body.appendChild(details);
+    } else {
+      body.appendChild(field);
+    }
   }
   const result = el("div", { class: "small", style: { marginTop: "10px", minHeight: "18px" } });
   body.appendChild(result);
@@ -933,6 +1003,29 @@ function openProviderDialog(existing, preset) {
       if (f.type === "bool") { out[f.key] = input.checked; continue; }
       const v = String(input.value).trim();
       if (f.key === "api_key") { if (v) out.api_key = v; continue; }
+      if (f.key === "extra_headers") {
+        let parsed;
+        try {
+          parsed = JSON.parse(v || "{}");
+        } catch (err) {
+          const e = new Error("额外请求头必须是合法 JSON：" + (err && err.message ? err.message : String(err)));
+          e.fieldKey = "extra_headers";
+          throw e;
+        }
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+          const e = new Error("额外请求头必须是 JSON 对象");
+          e.fieldKey = "extra_headers";
+          throw e;
+        }
+        const blocked = Object.keys(parsed).filter((k) => BLOCKED_EXTRA_HEADERS.has(k.trim().toLowerCase()));
+        if (blocked.length) {
+          const e = new Error("以下请求头由系统管理，不能覆盖：" + blocked.join("、"));
+          e.fieldKey = "extra_headers";
+          throw e;
+        }
+        out.extra_headers = JSON.stringify(parsed);
+        continue;
+      }
       if (v === "") {
         if (f.required) throw new Error("请填写：" + f.label);
         continue;
@@ -940,6 +1033,19 @@ function openProviderDialog(existing, preset) {
       out[f.key] = f.type === "number" ? Number(v) : v;
     }
     return out;
+  };
+
+  const reportProviderError = (err) => {
+    const focusTarget = err && err.fieldKey ? pinputs.get(err.fieldKey) : null;
+    if (focusTarget) {
+      const details = focusTarget.closest("details");
+      if (details) details.open = true;
+      setTimeout(() => focusTarget.focus(), 0);
+    }
+    toastError(err, focusTarget ? {
+      actionLabel: "定位字段",
+      onAction: () => focusTarget.focus(),
+    } : {});
   };
 
   const save = async () => {
@@ -1020,7 +1126,7 @@ function openProviderDialog(existing, preset) {
     } catch (err) {
       result.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
         text: "✗ " + (err && err.message ? err.message : String(err)) }));
-      toastError(err);
+      reportProviderError(err);
     } finally {
       btnPing.disabled = btnJson.disabled = btnSave.disabled = false;
     }
@@ -1035,7 +1141,7 @@ function openProviderDialog(existing, preset) {
     } catch (err) {
       result.replaceChildren(el("div", { class: "small", style: { color: "var(--bad)" },
         text: "✗ " + (err && err.message ? err.message : String(err)) }));
-      toastError(err);
+      reportProviderError(err);
     } finally { btnSave.disabled = false; }
   });
   btnPing.addEventListener("click", () => runTest("ping"));

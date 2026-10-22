@@ -1,7 +1,7 @@
 # VoiceScribe 全面审计与产品优化建议
 
 > 审计版本：`0.16.11`（提交 `80dfe52`）  
-> 修复验证版本：`0.16.12`  
+> 修复验证版本：`0.16.13`（A1；以 `release.sh` 输出与 `/api/health.version` 为准）
 > 审计日期：2026-10-22  
 > 审计范围：`src/`、`web/`、脚本、数据库 schema 与真实库只读抽样、浏览器桌面/窄屏体验、同类产品公开资料  
 > 文档性质：产品与工程质量审计 + 本轮修复验证记录。审计发现与修复状态分开记录，不能把“已定位”当成“已修复”。
@@ -43,7 +43,7 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 
 | 指标 | 结果 | 说明 |
 |---|---:|---|
-| 测试收集数 | 577 | 修复前 548；本轮全量 `pytest -q` 为 577 passed，见 §13 |
+| 测试收集数 | 597 | 修复前 548；A1 收口后全量 `pytest -q` 为 597 passed，见 §13 |
 | Python 源文件 | 84 | `src/**/*.py` |
 | 测试文件 | 40 | `tests/test_*.py` |
 | Web 文件 | 24 | `web/**` |
@@ -126,7 +126,7 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 4. 以 `sqlite3 -readonly` 查询真实库，只记录聚合数量，不读取或披露真实姓名、工程名、逐字稿；
 5. 浏览器检查桌面工程列表、工程详情、设置页与 394px 窄屏；
 6. 阅读同类产品官方页面，区分“官方功能说明”与“分析判断”；
-7. 运行 `pytest --collect-only` 确认测试基线；修复前 548 条，补回归后 577 条。
+7. 运行 `pytest --collect-only` 确认测试基线；修复前 548 条，A1 补回归后 597 条。
 
 ### 3.2 证据边界
 
@@ -208,9 +208,8 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 
 ### 4.3 本轮修复状态（52 条）
 
-> 下表是 `0.16.12` 的真实状态。`已修复且有测试` 只表示已有回归测试覆盖关键契约；
-> `代码已修复，测试待补` 表示实现已改，但缺少专门测试或只有间接覆盖；
-> `部分修复` 与 `需要用户决策` 不得被理解为“已经全部完成”。
+> 下表是 A1（`0.16.13`）的真实状态。`已修复且有测试` 表示已有回归测试覆盖关键契约；
+> BUG-24 与 BUG-43 另标“本轮范围”，表示用户已确认的边界内完成，但保留跨迭代残余能力。
 
 | ID | 级别 | 状态 | 修复摘要 | 证据或测试 | 剩余风险 |
 |---|---|---|---|---|---|
@@ -219,15 +218,15 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 | BUG-03 | P1 | 已修复且有测试 | 鉴权/配额/永久错误不重试；续查失败按 `retryable` 决策 | `test_s5_reliability` 重试分类；`CloudError` 分支断言 | 真实云端状态码仍需观察 |
 | BUG-04 | P0 | 已修复且有测试 | 生产模式主密钥失败即禁止写声纹，健康检查降级 | `test_t161_production_mode_refuses_plaintext_embedding` | 只读老明文库的迁移仍需真实演练 |
 | BUG-05 | P1 | 已修复且有测试 | 恢复校验优先包内 `.keyfile` | `test_restore_prefers_bundled_keyfile_over_current_keychain` | 无 |
-| BUG-06 | P1 | 代码已修复，测试待补 | 录制目标空工程正确解析 `project` 并写回 | `web/js/record.js` 契约检查；`loadTarget()` 修正 | 需真实麦克风 + `?id=` 浏览器冒烟 |
+| BUG-06 | P1 | 已修复且有测试 | 录制目标空工程正确解析 `project` 并写回 | `test_record_target_chunk_recovery_and_save_retry_contract` | 仍需真实麦克风 + `?id=` 人工冒烟 |
 | BUG-07 | P1 | 已修复且有测试 | 超长逐字稿降级为前 6,000 句并标 `degraded` | `test_transcript_degrades_instead_of_failing_when_over_full_limit` | 其余句子只能搜索/筛选/导出查看 |
-| BUG-08 | P1 | 代码已修复，测试待补 | 工程列表分页 + 加载更多 + 保持已加载页 | `web/js/list.js`；后端 `limit/offset/total` | 需超过 200 个工程的浏览器验收 |
-| BUG-09 | P1 | 代码已修复，测试待补 | 导入后按 candidate/new 重算状态 | `routes_projects.import_project` 状态重算 | 需专门导入含待确认句的包 |
+| BUG-08 | P1 | 已修复且有测试 | 工程列表分页 + 加载更多 + 轮询保持已加载行 | `test_project_list_paginates_and_poll_preserves_loaded_rows`；`test_project_list_paginates_without_duplicates` | 超大数据量仍需浏览器性能验收 |
+| BUG-09 | P1 | 已修复且有测试 | 导入后按 candidate/new 重算状态 | `test_import_recomputes_status_from_match_states` | 无 |
 | BUG-10 | P1 | 已修复且有测试 | 启动迁移清工程/句子孤儿，硬删显式清样本 | `test_sample_orphans_are_cleaned_and_uniqueness_is_enforced` | 真实库上线前仍建议备份并对账 |
 | BUG-11 | P1 | 已修复且有测试 | 唯一索引 + `INSERT OR IGNORE` 做并发幂等 | `test_add_sample_idempotent_per_utterance` | 多进程并发仍建议真实压测 |
-| BUG-12 | P1 | 代码已修复，测试待补 | 录音分块写 IndexedDB，内存只留未落盘片段 | `web/js/record.js` 分块/恢复实现 | 需真实浏览器长时间录音与崩溃恢复冒烟 |
-| BUG-13 | P1 | 代码已修复，测试待补 | 首次创建后记住 `savePid`，失败重试复用工程 | `web/js/record.js` `savePid` 路径 | 需上传失败后重试的浏览器验收 |
-| BUG-14 | P1 | 部分修复 | 画像有 dry-run 预估；纪要创建后返回费用区间 | `test_estimate_batch_prices_before_enqueue`；`routes_notes` 区间 | 纪要仍是先确认通用提示、创建后才显示精确区间 |
+| BUG-12 | P1 | 已修复且有测试 | 录音分块写 IndexedDB，按 seq 恢复，内存只留未落盘片段 | `test_record_target_chunk_recovery_and_save_retry_contract` | 仍需真实长录音与浏览器崩溃恢复冒烟 |
+| BUG-13 | P1 | 已修复且有测试 | 首次创建后记住 `savePid`，失败重试复用工程且只归档一次实时文本 | `test_record_target_chunk_recovery_and_save_retry_contract` | 仍需上传失败后的人工浏览器验收 |
+| BUG-14 | P1 | 已修复且有测试 | 画像保留 dry-run；纪要新增只读费用预检与生成前结构化确认 | `test_note_cost_estimate_is_read_only_and_uses_selected_provider`；`test_notes_have_preflight_cost_confirmation` | 估算仍是保守区间，真实账单以 `llm_calls` 为准 |
 | BUG-15 | P1 | 已修复且有测试 | 画像/全局 LLM 调用也按保留条数裁剪 | `test_trim_calls_bounds_global_records_too`；`client._record` | 裁剪是数量上限，不按磁盘预算 |
 | BUG-16 | P1 | 已修复且有测试 | 撤销快照记录 `speaker_raw`，Cmd+Z 后定位卡片 | `test_unnamed_card_is_not_squeezed_out_of_the_rail`；`undo.js` | 需真实键盘操作走查 |
 | BUG-17 | P2 | 已修复且有测试 | 待听判文案读取当前 `auto_confirm_pct` | `project.js` 使用 `confirmPct` | 无 |
@@ -236,15 +235,15 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 | BUG-20 | P2 | 已修复且有测试 | chip/tag/色板改 button 语义并补焦点样式 | `test_clickable_chips_and_tags_use_button_semantics` | 需全页面 Tab 顺序走查 |
 | BUG-21 | P2 | 已修复且有测试 | 深色强调色与前景色调整为可读组合 | `test_theme_light` 与 CSS 变量检查 | 尚无自动全量对比度扫描 |
 | BUG-22 | P2 | 已修复且有测试 | 实测顶栏高度写 `--topbar-h`，监听 `ResizeObserver` | `test_topbar_height_is_measured_not_hardcoded` | 需 Safari/Firefox 实测 |
-| BUG-23 | P2 | 代码已修复，测试待补 | 520px 以下单列页头、工具区与 grid 子项 `min-width:0` | `style.css` 窄屏规则 | 需 394px 真实浏览器截图/溢出断言 |
-| BUG-24 | P2 | 部分修复 | 字节进度、取消、超时、单文件失败提示 | `uploadWithProgress`；`test_frontend_flow` | 无真正断点续传/分片上传 |
+| BUG-23 | P2 | 已修复且有测试 | 520px 以下单列页头、工具区与 grid 子项 `min-width:0` | `test_narrow_394_layout_has_overflow_guards`；394px Chrome 实测无页面级横向溢出 | Safari/Firefox 仍需实机验收 |
+| BUG-24 | P2 | 已修复且有测试（本轮范围） | 字节进度、取消、超时、失败清单与当前页重试；不宣称幂等 | `test_upload_failure_has_inline_retry_action` | 未实现真正分片/断点续传；网络中断后“服务端是否已提交”仍需刷新确认 |
 | BUG-25 | P2 | 已修复且有测试 | 上传建工程 DB/入队失败时删库行与目录 | `test_upload_rolls_back_db_and_directory_when_enqueue_fails` | 无 |
 | BUG-26 | P2 | 已修复且有测试 | 音频 zip 成员流式写盘，失败删除半截文件 | `test_copy_zip_member_limited_charges_actual_bytes_and_cleans_partial_file` | 仍需超大真实包压测 |
 | BUG-27 | P2 | 已修复且有测试 | 按实际解压字节跨成员累计，防伪造 header | 同 BUG-26 测试 + zip bomb 测试 | 无 |
-| BUG-28 | P2 | 代码已修复，测试待补 | `speakers.jsonl` / `utterances.jsonl` 报错带行号 | `_restore_speakers` / `_restore_utterances` | 需坏行导入回归测试 |
-| BUG-29 | P1 | 代码已修复，测试待补 | 同名档案校验 `model_version`，不兼容时拒绝 | `_restore_speakers` 版本校验 | 需跨模型包回归测试 |
-| BUG-30 | P2 | 代码已修复，测试待补 | `probe()` 与状态重算移入导入回滚范围 | `import_project` try 块 | 需 probe 失败注入测试 |
-| BUG-31 | P2 | 代码已修复，测试待补 | 空工程导入失败删文件并恢复 `empty` | `test_empty_project_import_audio_keeps_project_on_failure` | DB 更新中途失败仍非严格原子 |
+| BUG-28 | P2 | 已修复且有测试 | `speakers.jsonl` / `utterances.jsonl` 报错带准确行号并全量回滚 | `test_import_bad_jsonl_reports_exact_line_and_rolls_back`（两种成员各一例） | 无 |
+| BUG-29 | P1 | 已修复且有测试 | 同名档案校验 `model_version`，不兼容时拒绝且全量回滚 | `test_import_rejects_same_name_speaker_with_other_model_version` | 无 |
+| BUG-30 | P2 | 已修复且有测试 | `probe()` 与状态重算移入导入回滚范围 | `test_import_probe_failure_rolls_back_everything` | 无 |
+| BUG-31 | P2 | 已修复且有测试 | 空工程导入入队失败后删文件并恢复 `empty` | `test_empty_project_import_audio_enqueue_failure_restores_empty` | DB 更新中途崩溃仍非严格跨资源原子 |
 | BUG-32 | P2 | 已修复且有测试 | 拒答识别 + 无引用列表结论告警 | `test_markdown_refusal_and_uncited_conclusions_are_flagged` | 本地只能提示，不能证明语义 |
 | BUG-33 | P2 | 已修复且有测试 | `looks_like_markdown()` 拦截标题式拒答 | 同上 | 复杂拒答文案仍可能漏判 |
 | BUG-34 | P2 | 已修复且有测试 | map 分段成功即落盘，重试只补失败段 | `test_long_notes_resume_from_saved_map_partials` | 缓存文件损坏时需重跑该段 |
@@ -255,19 +254,22 @@ VoiceScribe 已经不是一个“转写 demo”，而是一个有明确差异化
 | BUG-39 | P2 | 已修复且有测试 | 画像总览一次聚合，消除逐人 N+1 | `test_speaker_coverage_map_aggregates_in_one_query` | 人数极多时仍需索引/分页评估 |
 | BUG-40 | P2 | 已修复且有测试 | Provider 被纪要/画像引用时删除返回 409 | `test_provider_delete_requires_force_when_notes_or_profiles_reference_it` | 仅统计显式引用，历史调用不阻止 |
 | BUG-41 | P2 | 已修复且有测试 | 设置页显示当前默认 Provider 与无默认提示 | `test_settings_explain_current_default_provider` | 仍需真实页面走查 |
-| BUG-42 | P2 | 部分修复 | 后端保存/调用时拦截危险 `extra_headers` | `registry.validate_extra_headers`、`BLOCKED_HEADERS` | 前端无高级 header 编辑入口与风险提示 |
-| BUG-43 | P1 | 需要用户决策 | 默认备份不含 `.keyfile`，`--with-key` 才包含；包本身仍未加密 | `test_backup_sh_excludes_env_and_states_key_position` | 备份包是否加密需产品决策 |
+| BUG-42 | P2 | 已修复且有测试 | 前端高级 JSON 头编辑器 + 风险提示；前后端共同拒绝受保护头；非法配置返回 400 | `test_settings_show_effective_scope_and_header_warning`；`test_provider_api_rejects_protected_extra_headers` | `extra_headers` 明文存本地，仍不得填写敏感凭据 |
+| BUG-43 | P1 | 已按 A 方案修复且有测试 | 默认不含 `.keyfile`；`--with-key` 交互式必须输入 `yes`，非交互必须显式 `--yes`；确认前不建包 | `test_backup_with_key_requires_confirmation_in_noninteractive_mode`；`test_backup_sh_excludes_env_and_states_key_position` | 备份包本身仍不加密；带密钥包必须与包分开保管 |
 | BUG-44 | P2 | 已修复且有测试 | 诊断改用 SQLite `mode=ro`，不跑迁移 | `test_diagnose_is_read_only_and_does_not_create_backup` | 无 |
 | BUG-45 | P2 | 已修复且有测试 | 脚本统一读取 `${VS_PORT:-8787}` | `test_all_scripts_share_one_port_constant` | 无 |
 | BUG-46 | P2 | 已修复且有测试 | 仅在有活动事务时 ROLLBACK | `test_connect_does_not_mask_original_error_with_rollback` | 无 |
-| BUG-47 | P2 | 代码已修复，测试待补 | `UnsafeProjectId` handler 只注册一次 | `app.attach_pid_guard` | 需 handler 数量契约测试 |
+| BUG-47 | P2 | 已修复且有测试 | `UnsafeProjectId` handler 只注册一次 | `test_unsafe_pid_handler_is_registered_exactly_once` | 无 |
 | BUG-48 | P2 | 已修复且有测试 | `health()` 只调用一次 `check_tables()` | `test_health_checks_tables_once` | 无 |
 | BUG-49 | P2 | 已修复且有测试 | TOS 清理按 500 条分页遍历全部工程 | `test_tos_cleanup_walks_all_project_pages` | 真实云端删除仍需小批量演练 |
 | BUG-50 | P2 | 已修复且有测试 | `get_segment` 显式拒绝负 `start` | `test_segment_slice_fast_and_validated` | 无 |
 | BUG-51 | P1 | 已修复且有测试 | 单句建档按时间窗解码，不再整段 PCM | `test_enroll_single_utterance_new_then_confirm` 断言窗口参数 | 尚未做长音频峰值内存基准 |
-| BUG-52 | P2 | 代码已修复，测试待补 | `_do_no_need()` 返回 dict 去重 | `routes_speakers.py` | 无 |
+| BUG-52 | P2 | 已修复且有测试 | `_do_no_need()` 返回 dict 去重 | `test_do_no_need_return_dict_has_no_duplicate_keys` | 无 |
 
-状态统计：`已修复且有测试` 36 条；`代码已修复，测试待补` 12 条；`部分修复` 3 条（BUG-14/24/42）；`需要用户决策` 1 条（BUG-43）。
+状态统计：**52/52 已完成 A1 收口**。其中 50 条按原始缺陷范围修复并有测试；
+BUG-24 已修复本轮确认的进度/取消/超时/失败重试范围，但明确不含分片续传；
+BUG-43 已按用户确认的 A 方案修复，但明确不把备份包本身加密。两条残余范围都作为后续独立能力，
+不再以“部分修复/待决策”挂账。
 
 ### 4.4 总表之外的“设计判断”
 
@@ -600,11 +602,11 @@ repo_utterances.bulk_update_match(
 - 导入完成后按 `candidate/new` 重算状态，不再写死完成态；
 - 含待确认句时落到待复核状态，全部认名才视为完成。
 
-**待补测试**
+**本轮测试**
 
-- 含 `new` 句的包导入后为待复核；
-- 全部已认名的包导入后为已完成；
-- 空逐字稿包有明确状态，不误报完成。
+- `test_import_recomputes_status_from_match_states`：含 `candidate` + `new` 的包
+  导入后为 `completed_need_review`，详情中的待确认统计同时正确；
+- 既有导出/导入 roundtrip 覆盖正常导入链路，防止状态重算引入回归。
 
 ### BUG-10 声纹样本孤儿与状态不一致
 
@@ -741,11 +743,12 @@ repo_utterances.bulk_update_match(
 - 失败提示明确指向已创建工程，不再重复建空壳；
 - 后端一次性创建+导入接口仍可作为后续简化方案。
 
-**待补测试**
+**本轮测试**
 
-- 导入失败只留下一个空工程；
-- 重试复用同一工程；
-- 成功路径不产生额外空壳。
+- `test_record_target_chunk_recovery_and_save_retry_contract`：保存失败后复用 `savePid`，
+  且保存面板只归档一次实时文本；
+- `test_record_target_chunk_recovery_and_save_retry_contract`：IndexedDB chunk store
+  使用 `seq` 排序恢复，目标工程 `?id=` 仍被正确识别。
 
 ### BUG-14 纪要/画像费用不透明
 
@@ -777,13 +780,20 @@ repo_utterances.bulk_update_match(
 **本轮修复**
 
 - 画像批量补跑支持 `dry_run`，先显示人数与费用区间；
-- 纪要创建接口返回按字符数/分段数/单价估算的调用次数与费用区间；
+- 新增只读 `GET /api/projects/{pid}/notes/estimate`，创建纪要与预检共用同一估价 helper；
+- 前端在创建 note / 入队前显示 Provider、字符量、调用次数区间、金额区间和“估算不是账单”；
 - 任务完成后以 `llm_calls` 实际费用为准。
 
-**剩余缺口**
+**本轮测试**
 
-- 纪要仍是创建后才显示区间，尚无“付费前 dry-run 预览”；
-- 自动开关与最近一次费用尚未在设置页合并展示。
+- `test_note_cost_estimate_is_read_only_and_uses_selected_provider`：预检不建 note、
+  不入队、不写 `llm_calls`，并匹配当前库内逐字稿字符口径；
+- `test_notes_have_preflight_cost_confirmation`：付费前确认界面与取消路径契约。
+
+**明确边界**
+
+- 金额是保守估算，不是报价；Provider 单价未配置时明确显示无法估算；
+- 自动开关与最近一次费用尚未在设置页合并展示，属于后续 UX 优化。
 
 ### BUG-15 画像 LLM 调用记录无限增长
 
@@ -1031,19 +1041,21 @@ repo_utterances.bulk_update_match(
 - 网络中断只能重来；
 - 多文件上传体验差。
 
-**修复建议**
+**本轮修复**
 
-- 使用 XHR 或 fetch + ReadableStream 提供字节进度；
-- 支持取消与超时；
-- 对大文件实现分片/断点续传（可作为中期能力）；
-- UI 显示每个文件的状态与失败原因。
+- 使用 XHR 提供字节进度、取消与超时；
+- 多文件逐个保留失败清单，当前页可直接“重试失败项”；
+- 错误 toast 支持可访问的动作按钮，不再只报错不给出下一步；
+- 文案明确：若上次其实已提交成功，需先刷新列表确认，禁止无依据宣称重试不会重复建工程。
 
-**回归测试**
+**本轮测试**
 
-- 上传进度单调递增；
-- 取消后服务端无残留半成品；
-- 超时后给出可重试提示；
-- 多文件失败互不影响。
+- `test_upload_failure_has_inline_retry_action`：进度、取消、超时、动作 toast 与失败重试契约。
+
+**明确残余**
+
+- 未实现分片上传、幂等键或断点续传；
+- 该能力需要新的上传协议与清理/对账规则，必须单独立项，不能由前端按钮伪装完成。
 
 ### BUG-25 上传建工程非原子
 
@@ -1335,18 +1347,22 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 - 自动纪要可能悄悄换模型；
 - 用户可能误配敏感头或覆盖认证头。
 
-**修复建议**
+**本轮修复**
 
-- 删除前检查引用并给出影响范围；
-- 设置页顶部常驻“当前默认 Provider”；
-- 停用默认 Provider 时要求选择新默认或明确警告；
-- 对 `extra_headers` 做白名单/危险头提示，禁止覆盖 `Authorization` 等关键头。
+- 删除前检查纪要/画像引用并返回 409，要求显式 `force`；
+- 设置页常驻当前默认 Provider，并提示“没有默认模型”；
+- 设置页新增默认折叠的高级 JSON `extra_headers` 编辑器与明文存储风险说明；
+- 前后端共同拒绝 `Authorization`、`Proxy-Authorization`、`Cookie`、`Host`、
+  `Content-Length`、`Content-Type` 等受保护头；
+- 后端校验错误改为 `InvalidRequest`，非法配置返回 `400 INVALID_REQUEST`，不再误报 `502 LLM_ERROR`；
+- Provider 报错会自动展开高级区并把焦点定位到对应字段。
 
-**回归测试**
+**本轮测试**
 
-- 删除被引用 Provider 时被阻止或要求确认；
-- 停用默认后有明确状态；
-- 危险头被拒绝或强提示。
+- `test_provider_delete_requires_force_when_notes_or_profiles_reference_it`；
+- `test_settings_explain_current_default_provider`；
+- `test_settings_show_effective_scope_and_header_warning`；
+- `test_provider_api_rejects_protected_extra_headers`。
 
 ### BUG-43 备份包含主密钥且不加密
 
@@ -1360,18 +1376,24 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 - 用户可能把备份放到网盘/共享目录；
 - 与“本地优先、隐私优先”的定位存在张力。
 
-**修复建议**
+**用户决策与本轮修复（A 方案）**
 
-- 默认不把 `.keyfile` 放进同一备份包，或提供“加密备份”选项；
-- 若必须包含，明确提示“此包等同于声纹库钥匙”；
-- 支持密码派生密钥加密备份；
-- 备份完成后显示安全等级与存放建议。
+- 默认备份不含 `data/.keyfile`，避免“拿到包即可解密声纹库”；
+- `--with-key` 不再是静默开关：交互式必须完整输入 `yes`；
+- 非交互环境没有 `--yes` 时 exit 2，且在确认前不创建任何备份包；
+- 自动化确需整机灾备时，必须显式执行 `./backup.sh --with-key --yes`；
+- MANIFEST 与命令文档明确标注密钥是否在包内。
 
-**回归测试**
+**本轮测试**
 
-- 默认备份无法单独解密声纹；
-- 加密备份需要正确密码；
-- 恢复流程对两种模式都明确。
+- `test_backup_with_key_requires_confirmation_in_noninteractive_mode`；
+- `test_backup_with_key_accepts_explicit_interactive_confirmation`；
+- `test_backup_sh_excludes_env_and_states_key_position`。
+
+**明确残余**
+
+- A 方案不加密备份包；带 `.keyfile` 的包仍等同于声纹库钥匙，必须与包分开保管；
+- 密码派生密钥加密（B 方案）未实施，如未来需要应单独立项并处理口令遗失不可恢复的风险。
 
 ### BUG-44 `diagnose.sh` 声称只读但会初始化数据库
 
@@ -1693,32 +1715,32 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 
 ### 8.3 20 条扩展建议与取舍
 
-> **20 条作为独立产品扩展尚未立项，等待用户逐项确认。** 与缺陷重叠的基础能力
-> （如上传进度、列表分页、弹窗可访问性、录制分块）已随本轮修复部分落地；这不等于
-> 20 条扩展已完整实施，剩余扩展范围仍由用户决定。
+> **20 条作为独立产品扩展尚未整体立项，等待用户逐项确认。** A1 只落地了与缺陷
+> 重叠的基础能力（上传进度、列表分页、弹窗可访问性、录制分块等）；A2/B 仍是设计
+> 计划，FEAT-03/13/15/17 暂不实施。不能把 A1 的基础修复等同于 20 条完整交付。
 
 | ID | 建议 | 是否建议扩展 | 建议阶段 | 理由与边界 |
 |---|---|---|---|---|
-| FEAT-01 | 上传字节进度、取消、超时、失败重试 | 建议做，与 BUG-24 合并 | 下一版 | 基础可用性；先补断点续传/分片再称完整 |
-| FEAT-02 | 工程列表分页/无限滚动 | 建议做，与 BUG-08 合并 | 下一版 | 数据增长后必须不“消失” |
-| FEAT-03 | 全局任务中心 | 下一阶段做 | 第二阶段 | 转写/纪要/画像/导出需要统一可观测 |
-| FEAT-04 | 费用预估与确认 | 建议做，与 BUG-14 合并 | 下一版 | 付费前可见是信任基础；纪要先做预览接口 |
-| FEAT-05 | 键盘快捷键与命令面板 | 先做快捷键，命令面板后续 | 下一版 | J/K、空格、U、E 成本低；Cmd+K 需搜索底座 |
-| FEAT-06 | 弹窗焦点管理与 ARIA | 建议做，与 BUG-19 合并 | 下一版 | 已修基础弹窗，后续补全页面级验收 |
-| FEAT-07 | 窄屏布局修复 | 建议做，与 BUG-22/23 合并 | 下一版 | 已有 CSS 修复，补浏览器回归即可 |
-| FEAT-08 | 录制分块落盘 | 建议做，与 BUG-12 合并 | 下一版 | 已有 IndexedDB 分块，补真实恢复测试 |
-| FEAT-09 | 设置项生效提示 | 建议做，低成本 | 下一版 | 减少“设置了没用”的支持成本 |
-| FEAT-10 | 错误恢复动作化 | 建议做，低成本 | 下一版 | toast 带重试/清理/详情，直接降低挫败感 |
-| FEAT-11 | 跨工程全文/语义检索 | 先做 SQLite FTS5，语义检索暂缓 | 第二阶段 | FTS5 足够验证需求；向量库不应先引入 |
-| FEAT-12 | 带引用的会议问答 | 检索稳定后做 | 第三阶段 | 必须带句子引用，无依据则拒答 |
-| FEAT-13 | 行动项/负责人/截止日期 | 建议做，但必须人工确认 | 第二阶段 | 自动提取不能直接写任务；先做候选+确认 |
-| FEAT-14 | 章节分段与章节摘要 | 中期做 | 第二阶段 | 长会议导航价值高，但需稳定分段与编辑 |
-| FEAT-15 | 人物会前简报 | 中期做，依赖画像质量 | 第三阶段 | 先保证画像准确与证据链 |
-| FEAT-16 | 双语逐字稿/翻译 | 暂缓，先验证需求 | 观察 | 时间轴与引用会变复杂，成本不低 |
-| FEAT-17 | 本地 ASR fallback | 暂缓，成本高 | 观察 | 模型、性能、包体与维护成本都高 |
-| FEAT-18 | 多样本声纹治理 | 建议做，与 BUG-10/11 一起规划 | 第二阶段 | 直接提升识别质量，是核心差异化 |
-| FEAT-19 | 标签/实体/轻量知识图谱 | 先做标签与实体，图数据库暂缓 | 第二阶段 | 轻量关系足够；复杂图谱投入产出低 |
-| FEAT-20 | 飞书/Notion/Obsidian 导出 | 优先 Obsidian/Markdown，连接器后续 | 下一版 | Markdown 零依赖；第三方连接器需授权与维护 |
+| FEAT-01 | 上传字节进度、取消、超时、失败重试 | 建议做；A1 已落地基础能力 | A1 已完成 | 分片/断点续传仍需单独立项 |
+| FEAT-02 | 工程列表分页/加载更多 | 建议做；A1 已落地 | A1 已完成 | 数据增长后不再静默隐藏 |
+| FEAT-03 | 全局任务中心 | 暂不实施，等待用户考虑 | 未排期 | 价值与 4–6 人日成本见专项设计 |
+| FEAT-04 | 费用预估与确认 | 建议做；A1 已落地纪要预检 | A1 已完成 | 付费前可见是信任基础 |
+| FEAT-05 | 键盘快捷键与命令面板 | 建议先做快捷键 | A2 设计完成 | J/K、空格、U、E 成本低；命令面板后置 |
+| FEAT-06 | 弹窗焦点管理与 ARIA | 建议做；A1 已落地基础能力 | A1 已完成 | 嵌套弹窗只让最上层响应键盘 |
+| FEAT-07 | 窄屏布局修复 | 建议做；A1 已完成静态/浏览器验收 | A1 已完成 | Safari/Firefox 仍需实机走查 |
+| FEAT-08 | 录制分块落盘 | 建议做；A1 已落地 IndexedDB 分块/恢复契约 | A1 已完成基础 | 真实长录音/崩溃恢复仍需人工冒烟 |
+| FEAT-09 | 设置项生效提示 | 建议做；A1 已落地 | A1 已完成 | 减少“设置了没用”的支持成本 |
+| FEAT-10 | 错误恢复动作化 | 建议做；A1 已落地 | A1 已完成 | 上传失败可当前页重试 |
+| FEAT-11 | 跨工程全文/语义检索 | 建议先做 SQLite FTS5，语义检索暂缓 | B1 | FTS5 足够验证需求；不先引入向量库 |
+| FEAT-12 | 带引用的会议问答 | 检索稳定后做 | B3 | 必须带句子引用，无依据则拒答 |
+| FEAT-13 | 行动项/负责人/截止日期 | 暂不实施，等待用户考虑 | 未排期 | 价值与 5–8 人日成本见专项设计 |
+| FEAT-14 | 章节分段与章节摘要 | 建议中期做 | B2 | 长会议导航价值高，但需稳定分段与编辑 |
+| FEAT-15 | 人物会前简报 | 暂不实施，等待用户考虑 | 未排期 | 依赖检索、行动项与画像质量，7–10 人日 |
+| FEAT-16 | 双语逐字稿/翻译 | 建议做，A2 已按用户要求设计 | A2 设计完成，未实施 | 默认英语；双语对照/仅第二语言；导出跟随显示模式 |
+| FEAT-17 | 本地 ASR fallback | 暂不实施，成本高 | 未排期 | 2–4 周，模型/性能/包体/许可证风险高 |
+| FEAT-18 | 多样本声纹治理 | 建议做 | B5 | 直接提升识别质量，是核心差异化 |
+| FEAT-19 | 标签/实体/轻量知识图谱 | 先做标签与实体，图数据库暂缓 | B4 | 轻量关系足够；复杂图谱投入产出低 |
+| FEAT-20 | Markdown/Obsidian 导出 | 建议先做 Markdown | A2 设计完成 | 第三方连接器后置，需授权与维护 |
 
 不建议优先扩展的方向：
 
@@ -1785,63 +1807,56 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 
 ### 10.1 缺陷处理结果
 
-本轮已处理的 48 条不再逐项要求用户二次确认；完整证据见 §4.3。剩余 4 条如下，
-其中只有 BUG-43 需要产品决策：
+本轮 52 条已在 A1 范围内收口，不再保留“待用户决策”的缺陷项。完整证据见 §4.3。
+B/carry-over 范围如下：
 
-| ID | 当前状态 | 是否还需用户决定 | 下一步 |
+| ID | 当前状态 | 是否还需用户决定 | 后续 |
 |---|---|---|---|
-| BUG-14 | 部分修复：画像已可 dry-run 预估，纪要仍为创建后报价 | 否（若接受当前范围） | 后续补纪要付费前预览 |
-| BUG-24 | 部分修复：已有字节进度/取消/超时，无断点续传 | 否（若接受当前范围） | 续传单独立项 |
-| BUG-42 | 部分修复：后端已拦截危险 header，前端无高级编辑入口 | 否（若接受当前范围） | 开放入口前先做风险提示 |
-| BUG-43 | 备份默认不含 `.keyfile`，但备份包本身未加密 | **是** | 见下方三选一 |
-
-**BUG-43 请选择一项：**
-
-| 方案 | 行为 | 优点 | 代价 |
-|---|---|---|---|
-| A（建议） | 默认明文备份不含密钥；提供 `--with-key` 并二次确认 | 恢复便利与安全边界清楚 | 用户需自行保管 `.keyfile` |
-| B | 备份包默认加密，恢复时输入口令 | 拷贝包本身不泄露声纹 | 忘记口令不可恢复；脚本交互变复杂 |
-| C | 维持现状，仅强化文档警告 | 零开发 | 拿到备份包即可解密声纹，风险最高 |
+| BUG-14 | 已修复：纪要付费前只读预检 + 结构化确认 | 否 | 自动开关与最近账单合并展示可作 UX 优化 |
+| BUG-24 | A1 范围已修复：进度/取消/超时/失败重试 | 否 | 真正分片/断点续传单独立项 |
+| BUG-42 | 已修复：高级头入口、风险提示、前后端拦截 | 否 | 后续可做命名白名单，但不必须先做 |
+| BUG-43 | 已按 A 方案修复：默认无密钥，`--with-key` 二次确认 | 否 | 若未来要求“包本身加密”，再单独立项 B 方案 |
 
 ### 10.2 功能扩展决策
 
-> **20 条作为独立产品扩展尚未立项，由用户决定是否进入后续迭代。** 其中与缺陷重叠的
-> 基础能力已部分落地，但不应据此视为完整交付。请在“选择”列填写
-> `立即做` / `下一版` / `观察` / `不做`；同一行可补备注。
+> **20 条作为独立产品扩展尚未整体立项。** A1 已落地与缺陷重叠的 01/02/04/06/07/08/09/10
+> 基础能力；05/16/20 已安排到 A2 设计；11/12/14/18/19 安排到 B；
+> 03/13/15/17 按用户要求暂不实施；团队协作不做。请在“选择”列据此确认
+> `立即做` / `下一版` / `观察` / `不做`。
 
 | ID | 建议 | 是否建议扩展 | 建议阶段 | 选择 | 备注 |
 |---|---|---|---|---|---|
-| FEAT-01 | 上传进度/取消/超时/重试 | 建议做，与 BUG-24 合并 | 下一版 |  | 真正续传需另立子项 |
-| FEAT-02 | 工程列表分页/加载更多 | 建议做，与 BUG-08 合并 | 下一版 |  |  |
-| FEAT-03 | 全局任务中心 | 下一阶段做 | 第二阶段 |  |  |
-| FEAT-04 | 费用预估与确认 | 建议做，与 BUG-14 合并 | 下一版 |  | 纪要先做付费前预览 |
-| FEAT-05 | 快捷键与命令面板 | 先快捷键，命令面板后续 | 下一版 |  |  |
-| FEAT-06 | 弹窗焦点管理与 ARIA | 建议做，与 BUG-19 合并 | 下一版 |  | 已修基础能力，待验收 |
-| FEAT-07 | 窄屏布局修复 | 建议做，与 BUG-22/23 合并 | 下一版 |  | 已修 CSS，待浏览器验收 |
-| FEAT-08 | 录制分块落盘 | 建议做，与 BUG-12 合并 | 下一版 |  | 已修 IndexedDB，待冒烟 |
-| FEAT-09 | 设置项生效提示 | 建议做，低成本 | 下一版 |  |  |
-| FEAT-10 | 错误恢复动作化 | 建议做，低成本 | 下一版 |  |  |
-| FEAT-11 | 跨工程全文/语义检索 | 先 FTS5，语义暂缓 | 第二阶段 |  |  |
-| FEAT-12 | 带引用的会议问答 | 检索稳定后做 | 第三阶段 |  | 无引用必须拒答 |
-| FEAT-13 | 行动项/负责人/截止日期 | 建议做，但人工确认 | 第二阶段 |  | 不得自动写任务 |
-| FEAT-14 | 章节分段与章节摘要 | 中期做 | 第二阶段 |  |  |
-| FEAT-15 | 人物会前简报 | 中期做，依赖画像质量 | 第三阶段 |  |  |
-| FEAT-16 | 双语逐字稿/翻译 | 暂缓，先验证需求 | 观察 |  |  |
-| FEAT-17 | 本地 ASR fallback | 暂缓，成本高 | 观察 |  |  |
-| FEAT-18 | 多样本声纹治理 | 建议做 | 第二阶段 |  | 与 BUG-10/11 一起规划 |
-| FEAT-19 | 标签/实体/轻量知识图谱 | 先标签与实体，图数据库暂缓 | 第二阶段 |  |  |
-| FEAT-20 | 飞书/Notion/Obsidian 导出 | 优先 Obsidian/Markdown | 下一版 |  | 连接器后续 |
+| FEAT-01 | 上传进度/取消/超时/重试 | 建议扩展；基础已做 | A1 已完成 |  | 真正续传需另立子项 |
+| FEAT-02 | 工程列表分页/加载更多 | 建议扩展；已完成 | A1 已完成 |  |  |
+| FEAT-03 | 全局任务中心 | 暂不实施，等待考虑 | 未排期 |  | 价值/成本见专项设计 |
+| FEAT-04 | 费用预估与确认 | 建议扩展；纪要已完成 | A1 已完成 |  |  |
+| FEAT-05 | 快捷键与命令面板 | 建议先做快捷键 | A2 |  | 命令面板后置 |
+| FEAT-06 | 弹窗焦点管理与 ARIA | 建议扩展；基础已完成 | A1 已完成 |  |  |
+| FEAT-07 | 窄屏布局修复 | 建议扩展；已完成 | A1 已完成 |  | Safari/Firefox 待验收 |
+| FEAT-08 | 录制分块落盘 | 建议扩展；基础已完成 | A1 已完成 |  | 真实长录音待冒烟 |
+| FEAT-09 | 设置项生效提示 | 建议扩展；已完成 | A1 已完成 |  |  |
+| FEAT-10 | 错误恢复动作化 | 建议扩展；已完成 | A1 已完成 |  |  |
+| FEAT-11 | 跨工程全文/语义检索 | 建议先做 FTS5 | B1 |  |  |
+| FEAT-12 | 带引用的会议问答 | 检索稳定后做 | B3 |  | 无引用必须拒答 |
+| FEAT-13 | 行动项/负责人/截止日期 | 暂不实施，等待考虑 | 未排期 |  | 价值/成本见专项设计 |
+| FEAT-14 | 章节分段与章节摘要 | 建议后续做 | B2 |  |  |
+| FEAT-15 | 人物会前简报 | 暂不实施，等待考虑 | 未排期 |  | 价值/成本见专项设计 |
+| FEAT-16 | 双语逐字稿/翻译 | 按用户要求扩展 | A2，未开始 |  | 默认英语；双语对照；导出跟随模式 |
+| FEAT-17 | 本地 ASR fallback | 暂不实施，成本高 | 未排期 |  | 价值/成本见专项设计 |
+| FEAT-18 | 多样本声纹治理 | 建议后续做 | B5 |  | 与 BUG-10/11 一起规划 |
+| FEAT-19 | 标签/实体/轻量知识图谱 | 先标签与实体 | B4 |  | 图数据库暂缓 |
+| FEAT-20 | Markdown/Obsidian 导出 | 优先 Markdown | A2 |  | 第三方连接器后续 |
 
 ### 10.3 需要用户明确的三个产品问题
 
-1. **VoiceScribe 的第一优先是“个人知识资产”还是“团队会议协作”？**  
-   前者应继续强化本地声纹、检索、导出；后者会要求账号、权限、共享与协作模型。
+1. **是否按 A1 → A2 → B 继续？**
+   A1 已完成并停下；A2 包含快捷键、FEAT-16 双语与 Markdown 导出，B 包含检索、章节、问答、标签和声纹治理。
 
-2. **自动纪要/自动画像是否可以默认产生费用？**  
-   建议默认关闭自动画像更新，自动纪要保留但必须显示费用与一键关闭。
+2. **团队协作是否保持不做？**
+   当前已确认不做账号、权限、共享和多人实时协作，避免重写本地单人安全模型。
 
-3. **备份包是否允许包含主密钥？**  
-   建议默认不包含，或提供加密备份；这是隐私与恢复便利的取舍。
+3. **FEAT-03/13/15/17 是否继续观察？**
+   四项已保留完整价值、成本、风险和启用条件；未获确认前不得开工。
 
 ## 11. 测试缺口与残余风险
 
@@ -1853,21 +1868,21 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 | 单句 resolve | 已补：`raw` 与 `utterance_id` 不匹配返回 400 |
 | 云端错误 | 已补：鉴权失败只调用一次；永久错误不重试 |
 | 恢复 | 已补：使用包内 keyfile 而不是当前钥匙串 |
-| 录制 | 待补：`?id=` 正确保存到目标空工程的浏览器冒烟 |
-| 导入状态 | 待补：按 utterance 统计重算状态的专门用例 |
-| 列表 | 待补：第 201 个工程可见的浏览器/接口用例 |
+| 录制 | 已补：`?id=` 目标工程、IndexedDB 分块恢复、保存失败复用工程契约 |
+| 导入状态 | 已补：candidate/new 导入后重算为 `completed_need_review` |
+| 列表 | 已补：分页、无重复、加载更多与轮询保持已加载行 |
 | 逐字稿 | 已补：6,001 句工程降级可打开 |
 | 样本 | 已补：并发幂等、迁移清理工程/句子孤儿、唯一约束均有测试 |
 | 设置 | 已补：`karaoke_enabled` 实际生效的静态契约 |
 | 撤销定位 | 已补：Cmd+Z 后能恢复定位所需 `speaker_raw` |
 | 诊断 | 已补：只读连接不改库，且断言不产生 `.bak` |
 | 迁移备份 | 已补：已有 `.bak` 时另存时间戳文件，不覆盖用户原备份 |
-| 费用 | 部分补：画像 dry-run 有测试；纪要付费前预览待补 |
-| 窄屏 | 待补：394px 真实浏览器无横向溢出断言 |
+| 费用 | 已补：画像 dry-run；纪要预检只读、Provider 选择、确认与取消路径 |
+| 窄屏 | 已补：394px CSS 契约与 Chrome 实测无页面级横向溢出 |
 | 压缩包 | 已补：实际解压字节累计与半截文件清理 |
 | 健康检查/TOS 分页 | 已补：表检查只跑一次；清理遍历全部工程分页 |
 | 全局 LLM 裁剪 | 已补：`project_id=None` 的画像/连通性记录同样受限 |
-| 导入坏行/模型版本 | 待补：行号错误与跨模型包专门用例 |
+| 导入坏行/模型版本 | 已补：两类 JSONL 行号回滚、跨模型版本拒绝、probe 失败全回滚 |
 
 ### 11.2 残余风险
 
@@ -1880,9 +1895,10 @@ Markdown 路径只删除越界引用，没有检查每条结论是否带引用�
 | 竞品信息时效 | 官方页面可能变化 | 采购/对标前复核 |
 | 浏览器检查覆盖有限 | 未覆盖 Safari/Firefox | 至少补 Chromium + Safari 冒烟 |
 | IndexedDB 录音恢复 | 分块逻辑已有静态契约，未做真实浏览器崩溃恢复 | 补“录制中断 → 刷新 → 保存”冒烟 |
-| 纪要先付费后报价 | 当前创建接口才返回费用区间 | 增加生成前 dry-run 预估接口 |
-| 上传续传 | 有进度/取消/超时，无断点续传 | 需要时单独立项，不与本轮修复混写 |
-| Provider 高级头 | 后端已拦截危险头，前端无编辑入口 | 若开放，必须同时展示风险说明 |
+| 纪要费用 | 已有付费前只读预估与确认，但金额仍是保守区间 | 以 `llm_calls` 实际 usage/费用为准，不把估算写成报价 |
+| 上传续传 | 有进度/取消/超时/失败重试，无分片与断点续传 | 需要时单独立项，先设计幂等键、分片协议与清理规则 |
+| Provider 高级头 | 已开放并做前后端拦截，但值是本地明文 | 不填敏感凭据；若后续要加强，可做命名白名单与加密存储 |
+| 备份包加密 | 已采用 A 方案，默认无密钥且带密钥需确认 | 包本身不加密；带 `.keyfile` 的包必须与包分开保管 |
 
 ## 12. 附录
 
@@ -1923,25 +1939,30 @@ WHERE s.utterance_id IS NOT NULL AND u.id IS NULL;
 
 ### 12.3 本轮已完成、剩余决策与后续验收
 
-**本轮已完成**
+**A1 已完成**
 
 1. 52 条缺陷已逐条定位并记录真实修复状态，不把“代码已改”写成“全部验证完成”；
-2. 36 条已有回归测试，12 条实现已改但测试待补，3 条为部分修复；
+2. 52 条全部完成 A1 收口：50 条按原范围修复并有测试；BUG-24 的分片续传与
+   BUG-43 的包加密作为明确残余边界，不再以“部分修复/待决策”挂账；
 3. 修复迁移前备份覆盖风险，保留用户已有 `data/voicescribe.db.bak`；
-4. 完成 UI/UX、可访问性、窄屏与同类产品调研，并给出 20 条扩展建议。
+4. 完成 A1 的备份保护、纪要费用预检、上传失败恢复、分页、设置生效提示、
+   弹窗可访问性、394px 窄屏与 Provider 高级请求头入口；
+5. 完成 UI/UX、可访问性、窄屏与同类产品调研，并给出 20 条扩展建议；
+6. 已按用户要求给出 A1/A2/B 分组；FEAT-03/13/15/17 暂不实施，团队协作不做。
 
-**剩余决策**
+**等待用户确认**
 
-1. BUG-43：选择 A（默认不含密钥）/ B（加密备份）/ C（仅文档警告）；
-2. 从 §10.2 的 20 条 FEAT 中选择要做、下一版、观察或不做的项目；
-3. 确认产品第一优先是“个人知识资产”还是“团队协作”，以及自动纪要/画像的费用策略。
+1. 是否按设计进入 A2（FEAT-05、FEAT-16、FEAT-20）；
+2. A2 完成并确认后，是否进入 B（FEAT-11、14、12、19、18）；
+3. FEAT-03/13/15/17 是否继续保持观察；
+4. 20 条 FEAT 的最终取舍与优先级。
 
 **后续验收**
 
-1. 对 12 条待补测试逐条补回归，不以静态契约替代浏览器或故障注入测试；
-2. 完成真实麦克风 `?id=`、长录音恢复、394px 浏览器、Safari/Firefox 冒烟；
-3. 重启前只读确认迁移状态，重启后对账工程、句子、样本数量；
-4. 每次发版仍用 `./release.sh`，发版后重启服务并提示前端硬刷新。
+1. 完成真实麦克风 `?id=`、长录音崩溃恢复、Safari/Firefox 与读屏软件人工冒烟；
+2. 用真实 Provider 小样本验证费用预检与实际 `llm_calls` 的偏差；
+3. 每次发版仍用 `./release.sh`，发版后重启服务并提示前端 `Cmd + Shift + R`；
+4. A2/B 涉及数据迁移时，另写迁移前备份、幂等与回滚验收，不沿用本轮只读检查。
 
 ## 13. 最终门禁与验证记录
 
@@ -1968,8 +1989,8 @@ done
 | mypy | 通过 | `src` 无类型错误 |
 | 前端语法 | 通过 | `web/js/*.js` 全部通过 `node --check` |
 | 凭据扫描 | 通过 | 未发现提交凭据 |
-| 测试收集 | 577 条 | 修复前 548 条 |
-| 全量测试 | 577 passed | 离线执行，不调用云端或 LLM |
+| 测试收集 | 597 条 | 修复前 548 条 |
+| 全量测试 | 597 passed | 离线执行，不调用云端或 LLM |
 
 已知非阻塞告警：FastAPI `TestClient` 使用 `httpx` 时出现
 `StarletteDeprecationWarning`，不影响本轮功能与测试结果，后续升级依赖时处理。
@@ -1977,6 +1998,6 @@ done
 ### 13.3 残余风险
 
 自动化测试不能替代真实麦克风、真实长录音、真实云端限流/鉴权失败、Safari/Firefox
-布局与读屏软件验收。迁移虽然已有备份保护，真实库首次应用 M-23 系列迁移前仍应保留
-原备份并记录迁移前后聚合数量。
+布局与读屏软件验收。A1 发版前已只读确认真实库 M-23a～M-23e 均已应用，因此重启不会再次
+执行该组迁移；未来新增迁移仍必须保留原备份并记录迁移前后聚合数量。
 

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import shutil
@@ -76,6 +77,63 @@ def _silent_wav(seconds: float = 0.2) -> bytes:
         w.setframerate(16000)
         w.writeframes(struct.pack("<" + "h" * int(16000 * seconds), *([0] * int(16000 * seconds))))
     return buf.getvalue()
+
+
+def _vsproj_bytes(
+    *,
+    name: str,
+    speakers: list[dict[str, Any] | str] | None = None,
+    utterances: list[dict[str, Any] | str] | None = None,
+    audio: bytes | None = None,
+) -> bytes:
+    """构造最小 .vsproj；坏行用例可把字符串和 JSON 对象混在列表里。"""
+
+    def _jsonl(items: list[dict[str, Any] | str]) -> str:
+        return "\n".join(
+            item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            for item in items
+        )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps({
+            "schema_version": 1,
+            "kind": "voicescribe-project",
+            "name": name,
+            "files": [],
+        }, ensure_ascii=False))
+        if speakers is not None:
+            zf.writestr("speakers.jsonl", _jsonl(speakers))
+        if utterances is not None:
+            zf.writestr("utterances.jsonl", _jsonl(utterances))
+        if audio is not None:
+            zf.writestr("audio.wav", audio)
+    return buf.getvalue()
+
+
+def _speaker_line(name: str, *, model_version: str = "campplus-v1") -> dict[str, Any]:
+    center = np.zeros(192, dtype=np.float32)
+    center[0] = 1.0
+    return {
+        "id": "pkg-speaker-" + name,
+        "name": name,
+        "center_b64": base64.b64encode(repo_speakers.emb_to_blob(center)).decode(),
+        "model_version": model_version,
+        "total_dur_ms": 3000,
+    }
+
+
+def _utterance_line(seq: int, state: str) -> dict[str, Any]:
+    return {
+        "seq": seq,
+        "start_ms": seq * 1000,
+        "end_ms": seq * 1000 + 800,
+        "text": "测试句 " + str(seq),
+        "speaker_raw": 1,
+        "match_state": state,
+        "enrollable": False,
+        "embedding_b64": None,
+    }
 
 
 # ---------------- 模块级隔离副本 ----------------
@@ -1412,6 +1470,55 @@ def test_settings_get_masks_credentials(client: TestClient) -> None:
     assert FAKE_KEY not in body_text and FAKE_AK not in body_text and FAKE_SK not in body_text
 
 
+def test_note_cost_estimate_is_read_only_and_uses_selected_provider(
+    client: TestClient, pid: str
+) -> None:
+    """BUG-14：纪要必须先能免费预检，再决定是否创建并产生 LLM 费用。
+
+    预检是纯读操作：不能创建 note、不能入队、不能写 llm_calls。金额只是
+    可预期的保守区间，真正账单仍以调用记录为准。
+    """
+
+    from src.storage import repo_llm
+
+    provider = repo_llm.create_provider(
+        name="纪要估价测试", protocol="openai_compatible",
+        base_url="https://example.invalid/v1", model="estimate-only",
+        price_in=2.0, price_out=8.0,
+    )
+    notes_before = repo_llm.list_notes(pid)
+    calls_before = repo_llm.list_calls(limit=500)
+
+    r = client.get(
+        f"/api/projects/{pid}/notes/estimate",
+        params={"provider_id": provider.id},
+    )
+    d = _data(r)
+    assert d["project_id"] == pid
+    assert d["provider"]["id"] == provider.id
+    assert d["provider"]["name"] == provider.name
+    assert d["provider"]["model"] == provider.model
+    # 本模块前面的编辑用例会改一句正文，因此这里以当前库内文本为准；
+    # 预检必须与真正生成纪要保持完全相同的字符口径，而不是永远等于初始黄金值。
+    expected_chars = sum(len(row.text) for row in repo_utterances.all_by_project(pid))
+    assert d["chars"] == expected_chars
+    est = d["cost_estimate"]
+    assert est["priced"] is True
+    assert 0 < est["min_yuan"] <= est["max_yuan"]
+    assert est["min_calls"] <= est["max_calls"]
+    assert "估算" in est["basis"]
+
+    assert repo_llm.list_notes(pid) == notes_before, "预检不得偷偷创建纪要"
+    assert repo_llm.list_calls(limit=500) == calls_before, "预检不得调用 LLM"
+
+    bad = client.get(
+        "/api/projects/nope/notes/estimate",
+        params={"provider_id": provider.id},
+    )
+    assert bad.status_code == 404
+    assert _err(bad)["error_code"] == "PROJECT_NOT_FOUND"
+
+
 def test_settings_put_validates_and_persists(client: TestClient) -> None:
     """H5/T-066：改阈值 → 校验+落 settings 表+立即生效；非法值拒绝且不落库。"""
 
@@ -1867,3 +1974,222 @@ def test_match_analysis_requires_transcript_and_project(client: TestClient) -> N
 
     r = client.get("/api/projects/nope/match-analysis")
     assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"
+
+
+# ================= A1：长列表与导入事务回归 =================
+
+def test_project_list_paginates_without_duplicates(client: TestClient) -> None:
+    """BUG-08：工程超过 100 个后必须能逐页取完，total 与各页 offset 可对账。"""
+
+    created: list[str] = []
+    try:
+        for i in range(105):
+            p = new_id()
+            repo_projects.create_project(
+                pid=p,
+                name=f"分页回归-{i:03d}",
+                source_path=f"{p}/pending",
+                source_kind="empty",
+                source_ext="",
+            )
+            repo_projects.set_status(p, "empty")
+            created.append(p)
+
+        expected_total = int(_data(client.get("/api/projects?limit=1"))["total"])
+        assert expected_total >= len(created)
+
+        seen: list[str] = []
+        offset = 0
+        while True:
+            page = _data(client.get(f"/api/projects?limit=100&offset={offset}"))
+            assert page["total"] == expected_total
+            assert page["limit"] == 100 and page["offset"] == offset
+            items = page["items"]
+            assert len(items) <= 100
+            seen.extend(item["id"] for item in items)
+            offset += len(items)
+            if not items or offset >= expected_total:
+                break
+
+        assert len(seen) == expected_total
+        assert len(set(seen)) == expected_total, "分页不得重复返回同一工程"
+        assert set(created) <= set(seen)
+    finally:
+        for p in created:
+            repo_projects.delete_project(p, hard=True)
+
+
+def test_import_recomputes_status_from_match_states(client: TestClient) -> None:
+    """BUG-09：包里有 candidate/new 时，导入后必须是 completed_need_review。"""
+
+    blob = _vsproj_bytes(
+        name="导入状态回归",
+        speakers=[],
+        utterances=[_utterance_line(1, "candidate"), _utterance_line(2, "new")],
+    )
+    d = _data(client.post(
+        "/api/projects/import",
+        files={"file": ("status.vsproj", blob, "application/zip")},
+    ))
+    imported = d["project"]
+    try:
+        assert imported["status"] == "completed_need_review"
+        full = _data(client.get(f"/api/projects/{imported['id']}"))
+        assert full["match_states"]["candidate"] == 1
+        assert full["match_states"]["new"] == 1
+    finally:
+        client.delete(f"/api/projects/{imported['id']}")
+
+
+@pytest.mark.parametrize("member", ["speakers.jsonl", "utterances.jsonl"])
+def test_import_bad_jsonl_reports_exact_line_and_rolls_back(
+    client: TestClient, member: str
+) -> None:
+    """BUG-28：坏行报「第 2 行」，且已经创建的行/目录/工程全部回滚。"""
+
+    before_ids = {
+        item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+    }
+    before_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+    unique_name = "坏行回滚-" + member
+    speakers = None
+    utterances = None
+    if member == "speakers.jsonl":
+        speakers = [_speaker_line(unique_name), "{坏掉的第二行"]
+    else:
+        utterances = [_utterance_line(1, "new"), "{坏掉的第二行"]
+
+    blob = _vsproj_bytes(name="坏行导入", speakers=speakers, utterances=utterances)
+    r = client.post(
+        "/api/projects/import",
+        files={"file": ("bad-line.vsproj", blob, "application/zip")},
+    )
+    assert r.status_code == 400, r.text
+    error = _err(r)
+    assert error["error_code"] == "AUDIO_UNSUPPORTED"
+    assert "第 2 行" in error["message"], error
+
+    after_ids = {
+        item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+    }
+    after_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+    assert after_ids == before_ids, "导入失败不得留下半成品工程"
+    assert after_speakers == before_speakers, "先建后失败的声纹也必须回滚"
+    assert repo_speakers.get_speaker_by_name(unique_name) is None
+
+
+def test_import_rejects_same_name_speaker_with_other_model_version(
+    client: TestClient,
+) -> None:
+    """BUG-29：同名档案不只看名字，还必须确认声纹模型版本兼容。"""
+
+    settings = client.app.state.vs.settings
+    existing_name = "跨模型版本回归档案"
+    center = np.zeros(192, dtype=np.float32)
+    center[0] = 1.0
+    existing = repo_speakers.create_speaker(
+        sid=new_id(),
+        name=existing_name,
+        center=center,
+        color="#3B82F6",
+        model_version=settings.model_version,
+    )
+    before_ids = {
+        item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+    }
+    before_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+    try:
+        blob = _vsproj_bytes(
+            name="跨模型声纹导入",
+            speakers=[_speaker_line(existing.name, model_version="a-different-model")],
+        )
+        r = client.post(
+            "/api/projects/import",
+            files={"file": ("cross-model.vsproj", blob, "application/zip")},
+        )
+        assert r.status_code == 400, r.text
+        error = _err(r)
+        assert error["error_code"] == "AUDIO_UNSUPPORTED"
+        assert "模型版本" in error["message"]
+
+        after_ids = {
+            item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+        }
+        after_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+        assert after_ids == before_ids
+        assert after_speakers == before_speakers
+    finally:
+        repo_speakers.delete_speaker(existing.id)
+
+
+def test_import_probe_failure_rolls_back_everything(
+    client: TestClient,
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-30：最后一步 probe 失败也必须删工程行、目录与本次新建声纹。"""
+
+    from src.api import routes_projects
+
+    projects_dir = Path(env["data_dir"]) / "projects"
+    before_ids = {
+        item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+    }
+    before_dirs = {p.name for p in projects_dir.iterdir() if p.is_dir()}
+    before_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+    unique_name = "probe 回滚声纹"
+
+    async def _boom(_: Path) -> Any:
+        raise RuntimeError("probe failed for rollback test")
+
+    monkeypatch.setattr(routes_projects.ffmpeg, "probe", _boom)
+    blob = _vsproj_bytes(
+        name="probe 失败导入",
+        speakers=[_speaker_line(unique_name)],
+        audio=_silent_wav(0.2),
+    )
+    with pytest.raises(RuntimeError, match="probe failed"):
+        client.post(
+            "/api/projects/import",
+            files={"file": ("probe-fail.vsproj", blob, "application/zip")},
+        )
+
+    after_ids = {
+        item["id"] for item in _data(client.get("/api/projects?limit=1000"))["items"]
+    }
+    after_dirs = {p.name for p in projects_dir.iterdir() if p.is_dir()}
+    after_speakers = {s.id for s in repo_speakers.list_speakers(include_archived=True)}
+    assert after_ids == before_ids
+    assert after_dirs == before_dirs
+    assert after_speakers == before_speakers
+    assert repo_speakers.get_speaker_by_name(unique_name) is None
+
+
+def test_empty_project_import_audio_enqueue_failure_restores_empty(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-31：写文件与改状态后若入队失败，工程必须回 empty 且不留 source.*。"""
+
+    created = _data(client.post("/api/projects/empty", json={"name": "入队失败回归"}))
+    pid2 = created["project"]["id"]
+    try:
+        async def _boom(*args: Any, **kwargs: Any) -> str:
+            raise RuntimeError("enqueue failed for rollback test")
+
+        monkeypatch.setattr(client.app.state.vs.orchestrator, "enqueue", _boom)
+        with pytest.raises(RuntimeError, match="enqueue failed"):
+            client.post(
+                f"/api/projects/{pid2}/import-audio",
+                files={"file": ("small.wav", _silent_wav(0.3), "audio/wav")},
+            )
+
+        after = _data(client.get(f"/api/projects/{pid2}"))
+        assert after["status"] == "empty"
+        assert after["source_kind"] == "empty"
+        row = repo_projects.get_project(pid2)
+        assert row is not None and row.source_path.endswith("/pending")
+        pdir = Path(client.app.state.vs.settings.projects_dir) / pid2
+        assert not list(pdir.glob("source.*")), "失败后半截音频必须删除"
+    finally:
+        client.delete(f"/api/projects/{pid2}")

@@ -830,7 +830,17 @@ button.chip { font-family: inherit; }
   background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent);
   color: var(--text); padding: 9px 14px; border-radius: 9px; box-shadow: var(--shadow);
   max-width: 420px; font-size: 13px; opacity: 0; transform: translateY(8px); transition: all 0.22s;
+  display: flex; align-items: center; gap: 12px;
 }
+.toast-message { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; }
+.toast-action {
+  appearance: none; flex: 0 0 auto; border: 1px solid currentColor; border-radius: 7px;
+  background: transparent; color: inherit; cursor: pointer;
+  padding: 4px 9px; font: inherit; font-weight: 650; white-space: nowrap;
+}
+.toast-action:hover { background: rgba(127, 127, 127, 0.12); }
+.toast-action:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.toast-action:disabled { opacity: 0.55; cursor: wait; }
 .toast.show { opacity: 1; transform: none; }
 .toast-error { border-left-color: var(--bad); }
 .toast-ok { border-left-color: var(--ok); }
@@ -968,6 +978,14 @@ th.sortable:hover { color: var(--text); }
 .field-block { display: block; margin-bottom: 12px; min-width: 0; }
 .field-block > .field-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }
 .field-block .field-name { color: var(--text); font-size: 12.5px; font-weight: 600; }
+.field-effect {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); background: var(--bg-soft);
+  font-size: 10.5px; line-height: 1.55; white-space: nowrap;
+}
+.field-effect.effect-immediate { color: var(--ok, #197a45); border-color: color-mix(in srgb, var(--ok, #197a45) 35%, var(--line)); }
+.field-effect.effect-next_task { color: var(--accent); border-color: var(--wash-accent-line); }
+.field-effect.effect-next_start { color: var(--warn, #9a6700); border-color: color-mix(in srgb, var(--warn, #9a6700) 35%, var(--line)); }
 .field-block .field-default { color: var(--muted); font-size: 11.5px; }
 .field-block > .field-head .btn { margin-left: auto; }
 .field-block input, .field-block select, .field-block textarea { width: 100%; }
