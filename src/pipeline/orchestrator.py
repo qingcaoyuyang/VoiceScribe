@@ -330,6 +330,7 @@ class TaskOrchestrator:
             "poll_count": task.poll_count,
             "started_at": task.started_at,
             "finished_at": task.finished_at,
+            "duration_ms": task.duration_ms,
         }
 
     def snapshot_all(self) -> dict[str, Any]:

@@ -14,7 +14,7 @@
 
 import {
   STATE_LABEL, STATUS_LABEL, VS, dialog, el, fmtClock, fmtDate, fmtDur, fmtSize,
-  costVisible, cssColor, initChrome, pidFromUrl, toast, toastError,
+  costVisible, cssColor, initChrome, pidFromUrl, qs, toast, toastError,
 } from "./api.js";
 import { createPlayer } from "./player.js";
 import { createJobStack, createProgressPanel } from "./progress.js";
@@ -70,6 +70,8 @@ const S = {
   list: null,
   progressPanel: null,
   jobStack: null,
+  chapters: [],
+  chaptersLoaded: false,
   notesOpen: false,
   undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
   costs: null,           // 成本看板（T-143）：本月 AI 花费与预算，用于顶部超预算提示
@@ -213,6 +215,111 @@ function renderRows() {
     "共 " + tr.stats.utterance_count + " 句 · " + tr.stats.word_count + " 词 · " +
     tr.stats.char_count + " 字 · 当前显示 " + st.visible + " 句" +
     (tr.degraded ? "（仅已加载部分）" : "");
+}
+
+// ---------------- B2：章节导航 ----------------
+
+function jumpToChapter(ch) {
+  setFilter({ kind: "all", value: null });
+  if (S.list && ch.start_utterance_id) S.list.scrollToUtt(ch.start_utterance_id);
+  if (S.player) S.player.seekMs(ch.start_ms, { play: true });
+}
+
+function editChapter(ch) {
+  const title = el("input", { type: "text", value: ch.title || "" });
+  const summary = el("textarea", { rows: "5", style: { width: "100%" },
+    value: ch.summary || "", placeholder: "章节摘要（可留空）" });
+  const body = el("div", {}, [
+    el("label", { class: "field-label", text: "章节标题" }),
+    title,
+    el("label", { class: "field-label", style: { marginTop: "12px" }, text: "章节摘要" }),
+    summary,
+    el("div", { class: "small muted", style: { marginTop: "8px" },
+      text: "只改章节标题与摘要，不改逐字稿、时间轴或说话人。" }),
+  ]);
+  const d = dialog("编辑章节", body, {
+    footer: [
+      el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
+      el("button", { class: "btn primary", text: "保存", onclick: async () => {
+        try {
+          await VS.patchChapter(PID, ch.id, {
+            title: title.value.trim(), summary: summary.value.trim(),
+          });
+          d.close();
+          await loadChapters({ auto: false });
+          toast("章节已更新", "ok");
+        } catch (err) { toastError(err); }
+      } }),
+    ],
+  });
+}
+
+function renderChapterStrip() {
+  const host = byId("chapter-strip");
+  if (!host) return;
+  const chapters = S.chapters || [];
+  host.classList.toggle("hidden", !chapters.length);
+  if (!chapters.length) {
+    host.replaceChildren();
+    return;
+  }
+  const list = el("div", { class: "chapter-list" });
+  for (const ch of chapters) {
+    const chip = el("div", { class: "chapter-chip", role: "button", tabindex: "0",
+      title: ch.summary || "点击从这一章开始播放" }, [
+      el("span", { class: "chapter-index", text: String(ch.idx + 1).padStart(2, "0") }),
+      el("span", { class: "chapter-main" }, [
+        el("strong", { text: ch.title }),
+        el("span", { class: "xs muted", text: fmtClock(ch.start_ms) + " · " + ch.summary }),
+      ]),
+      el("button", { class: "chapter-edit", type: "button", text: "✎",
+        title: "编辑标题与摘要", onclick: (e) => { e.stopPropagation(); editChapter(ch); } }),
+    ]);
+    chip.addEventListener("click", () => jumpToChapter(ch));
+    chip.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToChapter(ch); }
+    });
+    list.appendChild(chip);
+  }
+  const regen = el("button", { class: "btn xs ghost chapter-regen", type: "button",
+    text: "重新分段", title: "按停顿、说话人变化与最大时长重新切分（本地运行，不花钱）" });
+  regen.addEventListener("click", async () => {
+    regen.disabled = true;
+    try {
+      const r = await VS.generateChapters(PID);
+      S.chapters = r.items || [];
+      renderChapterStrip();
+      toast("已生成 " + S.chapters.length + " 个章节", "ok");
+    } catch (err) { toastError(err); } finally { regen.disabled = false; }
+  });
+  host.replaceChildren(
+    el("div", { class: "chapter-head" }, [
+      el("strong", { text: "章节" }),
+      el("span", { class: "small muted", text: chapters.length + " 段 · 点击定位播放" }),
+      el("span", { style: { flex: "1" } }),
+      regen,
+    ]),
+    list,
+  );
+}
+
+async function loadChapters({ auto = true } = {}) {
+  if (S.chaptersLoaded && !auto && S.chapters.length) return;
+  try {
+    let data = await VS.chapters(PID);
+    let items = data.items || [];
+    if (!items.length && auto && (S.transcript?.utterances || []).length) {
+      data = await VS.generateChapters(PID);
+      items = data.items || [];
+    }
+    S.chapters = items;
+    S.chaptersLoaded = true;
+    renderChapterStrip();
+  } catch {
+    // 章节是增强层：失败时保留逐字稿主流程，不弹错打断用户。
+    S.chapters = [];
+    renderChapterStrip();
+  }
 }
 
 function libSpeakers() {
@@ -1579,6 +1686,7 @@ function onRowClick(u, ev) {
 async function reload() {
   try {
     await loadAll({ keepScroll: true });
+    await loadChapters({ auto: false });
   } catch (err) { toastError(err); }
 }
 
@@ -2731,6 +2839,7 @@ async function main() {
   });
   try {
     await loadAll();
+    await loadChapters();
     S.jobStack = createJobStack(byId("project-jobs"), PID, {
       kinds: ["translation", "notes"],
       onComplete: onBackgroundJobComplete,
@@ -2741,6 +2850,17 @@ async function main() {
       toast("正在处理，完成后会自动加载逐字稿", "info");
     }
     await initPlayer();
+    // 知识库检索/引用跳转：?utt=<utterance_id> 直接定位并播放该句。
+    const targetUtt = qs("utt");
+    if (targetUtt && S.list) {
+      setTimeout(() => {
+        const found = (S.transcript?.utterances || []).find((u) => u.id === targetUtt);
+        if (!found) return;
+        setFilter({ kind: "all", value: null });
+        S.list.scrollToUtt(found.id);
+        S.player?.seekMs(found.start_ms, { play: true });
+      }, 80);
+    }
   } catch (err) {
     toastError(err);
     byId("p-name").textContent = "加载失败";

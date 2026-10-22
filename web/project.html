@@ -13,6 +13,7 @@
     <nav>
       <a href="/">工程</a>
       <a href="/speakers.html">声纹库</a>
+      <a href="/knowledge.html">知识库</a>
       <a href="/settings.html">设置</a>
     </nav>
     <span class="spacer"></span>
@@ -155,6 +156,8 @@
         </section>
 
         <section class="card" style="margin-top:14px;">
+          <!-- B2：章节导航。切章是纯本地确定性算法，不调用模型；点击直接定位播放。 -->
+          <div id="chapter-strip" class="chapter-strip hidden" aria-label="章节导航"></div>
           <!-- v0.14.2：搜索框与「按编码区间改派」并入筛选标签同一行，省掉一整行高度。
                标签多到换行时，工具区整块会自己落到下一行（flex-wrap）。 -->
           <div class="filter-row">

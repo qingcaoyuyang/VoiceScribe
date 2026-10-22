@@ -522,6 +522,19 @@ def revoke_sample(sample_id: str) -> None:
     db.execute("UPDATE speaker_samples SET revoked=1 WHERE id=?", (sample_id,))
 
 
+def set_sample_revoked(sample_id: str, revoked: bool) -> bool:
+    """样本治理：撤销/恢复参与重算，返回是否真的改了状态。"""
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute(
+            "UPDATE speaker_samples SET revoked=? WHERE id=? AND revoked<>?",
+            (1 if revoked else 0, sample_id, 1 if revoked else 0),
+        )
+        return bool(cur.rowcount)
+
+
 def revoke_by_utterance(utterance_id: str) -> int:
     from src.storage import db
 

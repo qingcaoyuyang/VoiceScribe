@@ -107,6 +107,16 @@ class TaskRow:
         )
 
 
+@dataclass
+class ActiveTaskRow:
+    """全局任务坞的联合视图：任务本体 + 工程名 + 画像/纪要的人类可读对象名。"""
+
+    task: TaskRow
+    project_name: str
+    ref_name: str | None = None
+    note_version: int | None = None
+
+
 _PROJ_COLS = (
     "id,name,source_path,source_kind,source_ext,duration_ms,size_bytes,sample_rate,channels,"
     "language_hint,ssd_version,hotwords_json,scene,status,last_stage,error,tos_cleaned,cost_yuan,"
@@ -337,6 +347,48 @@ def running_tasks(kind: str) -> list[TaskRow]:
         (str(kind), TaskStatus.RUNNING.value),
     )
     return [TaskRow.from_row(r) for r in rows]
+
+
+def active_tasks(
+    *, recent_failed_sec: int = 10 * 60, recent_success_sec: int = 12
+) -> list[ActiveTaskRow]:
+    """跨工程任务坞：运行中优先，另保留刚失败/刚成功的任务做终态反馈。"""
+
+    from src.storage import db
+
+    now = now_sec()
+    rows = db.query(
+        """SELECT t.*, p.name AS project_name,
+                  s.name AS ref_name, n.version AS note_version
+             FROM tasks t
+             JOIN projects p ON p.id=t.project_id
+             LEFT JOIN speakers s
+                    ON t.kind='profile' AND s.id=t.ref_id
+             LEFT JOIN notes n
+                    ON t.kind='notes' AND n.id=t.ref_id
+            WHERE t.status=?
+               OR (t.status=? AND COALESCE(t.finished_at,t.started_at)>=?)
+               OR (t.status=? AND COALESCE(t.finished_at,t.started_at)>=?)
+            ORDER BY CASE t.status WHEN 'running' THEN 0 ELSE 1 END,
+                     t.started_at ASC, t.rowid ASC
+            LIMIT 50""",
+        (
+            TaskStatus.RUNNING.value,
+            TaskStatus.FAILED.value,
+            now - max(0, recent_failed_sec),
+            TaskStatus.SUCCEEDED.value,
+            now - max(0, recent_success_sec),
+        ),
+    )
+    return [
+        ActiveTaskRow(
+            task=TaskRow.from_row(r),
+            project_name=str(r["project_name"] or ""),
+            ref_name=(str(r["ref_name"]) if r["ref_name"] else None),
+            note_version=(int(r["note_version"]) if r["note_version"] is not None else None),
+        )
+        for r in rows
+    ]
 
 
 def update_task(tid: str, **fields: Any) -> None:

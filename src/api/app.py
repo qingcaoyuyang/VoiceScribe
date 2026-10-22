@@ -27,6 +27,7 @@ from src import __version__ as VS_VERSION
 from src.api import (
     routes_audio,
     routes_glossary,
+    routes_knowledge,
     routes_llm,
     routes_notes,
     routes_profiles,
@@ -300,6 +301,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_projects.router,
         routes_glossary.router,
         routes_transcript.router,
+        routes_knowledge.router,
         routes_translation.router,
         routes_audio.router,
         routes_speakers.router,

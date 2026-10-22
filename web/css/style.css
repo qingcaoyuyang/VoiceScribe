@@ -1088,3 +1088,278 @@ textarea.prompt-editor {
   font-size: 13px;
 }
 .stale-bar .btn { flex: 0 0 auto; white-space: nowrap; }
+
+/* ---------- 全站后台任务坞（B 迭代） ---------- */
+.taskdock-toggle {
+  position: relative; white-space: nowrap; gap: 7px;
+  border-color: var(--line); background: var(--panel-2);
+}
+.taskdock-meter {
+  width: 58px; height: 5px; flex: none; overflow: hidden;
+  border-radius: 999px; background: color-mix(in srgb, var(--line) 78%, transparent);
+  opacity: 0; transition: opacity 0.18s ease;
+}
+.taskdock-toggle.meter-active .taskdock-meter { opacity: 1; }
+.taskdock-meter > i {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.65s cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+.taskdock-toggle:not(.idle) {
+  color: var(--text); border-color: var(--wash-accent-line);
+  background: var(--wash-accent-faint);
+}
+.taskdock-toggle.has-failed { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.taskdock-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.taskdock-toggle.running .taskdock-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  animation: taskdock-pulse 1.8s ease-in-out infinite;
+}
+.taskdock-toggle.has-failed .taskdock-dot { background: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 18%, transparent); }
+@keyframes taskdock-pulse {
+  0%, 100% { transform: scale(0.86); opacity: 0.72; }
+  50% { transform: scale(1.16); opacity: 1; }
+}
+.taskdock {
+  position: fixed; z-index: 980; right: 18px; top: calc(var(--topbar-h) + 10px);
+  width: min(430px, calc(100vw - 28px));
+  max-height: calc(100dvh - var(--topbar-h) - 24px);
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 15px; border: 1px solid var(--line); border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.34);
+  backdrop-filter: blur(16px);
+  opacity: 0; visibility: hidden; transform: translateY(-8px) scale(0.985);
+  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0.18s;
+}
+.taskdock.open { opacity: 1; visibility: visible; transform: translateY(0) scale(1); }
+.taskdock-head { display: flex; align-items: center; gap: 10px; }
+.taskdock-count {
+  padding: 2px 8px; border-radius: 999px; background: var(--bg-soft);
+  border: 1px solid var(--line); color: var(--muted); font: 11px/1.6 ui-monospace, monospace;
+}
+.taskdock-close { position: static; margin-left: 2px; }
+.taskdock-body { display: flex; flex-direction: column; gap: 9px; overflow: auto; min-height: 0; }
+.taskdock-card {
+  position: relative; display: flex; flex-direction: column; gap: 7px;
+  padding: 11px 12px; border-radius: 11px;
+  border: 1px solid var(--line); background: var(--bg-soft);
+  animation: taskdock-card-in 0.22s ease both;
+}
+@keyframes taskdock-card-in { from { opacity: 0; transform: translateY(5px); } }
+.taskdock-card.failed { border-color: color-mix(in srgb, var(--bad) 48%, var(--line)); }
+.taskdock-card.done { border-color: color-mix(in srgb, var(--ok) 42%, var(--line)); }
+.taskdock-card-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.taskdock-kind {
+  flex: none; width: 29px; height: 29px; display: grid; place-items: center;
+  border-radius: 8px; background: var(--wash-accent-faint); color: var(--accent);
+  border: 1px solid var(--wash-accent-line); font-size: 11px; font-weight: 700;
+}
+.taskdock-card-title { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.taskdock-card-title strong { font-size: 13px; }
+.taskdock-card-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.taskdock-pct { margin-left: auto; font-size: 13px; font-weight: 700; }
+.taskdock-progress > i { transition: width 0.65s cubic-bezier(0.22, 0.8, 0.3, 1); }
+.taskdock-detail { line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.taskdock-foot { display: flex; align-items: center; gap: 8px; }
+.taskdock-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.taskdock-empty {
+  min-height: 150px; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; text-align: center; gap: 6px; padding: 16px;
+  color: var(--muted);
+}
+.taskdock-empty-icon {
+  width: 38px; height: 38px; display: grid; place-items: center; border-radius: 50%;
+  background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok);
+  font-size: 18px; margin-bottom: 4px;
+}
+
+/* ---------- 工程章节导航（B2） ---------- */
+.chapter-strip {
+  margin: -2px 0 12px; padding: 10px 11px 11px;
+  border: 1px solid var(--line); border-radius: 11px;
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--warn) 7%, transparent), transparent 44%),
+    var(--bg-soft);
+}
+.chapter-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.chapter-list {
+  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px;
+  scrollbar-width: thin; scroll-snap-type: x proximity;
+}
+.chapter-chip {
+  flex: 0 0 min(300px, 83vw); display: flex; align-items: center; gap: 9px;
+  padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--panel); cursor: pointer; scroll-snap-align: start;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.chapter-chip:hover { border-color: var(--wash-accent-line); transform: translateY(-1px); }
+.chapter-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chapter-index {
+  flex: none; font: 700 11px/1 ui-monospace, monospace; color: var(--warn);
+  width: 24px; height: 24px; display: grid; place-items: center;
+  border-radius: 7px; background: color-mix(in srgb, var(--warn) 11%, transparent);
+}
+.chapter-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.chapter-main strong, .chapter-main span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chapter-edit {
+  flex: none; margin-left: auto; appearance: none; border: 0; background: transparent;
+  color: var(--muted); cursor: pointer; padding: 4px;
+}
+.chapter-edit:hover { color: var(--text); }
+
+/* ---------- 知识库 ---------- */
+.knowledge-page { display: flex; flex-direction: column; gap: 14px; }
+.knowledge-hero {
+  position: relative; overflow: hidden; min-height: 190px;
+  display: grid; grid-template-columns: minmax(0, 1fr) 220px; align-items: center;
+  padding: clamp(22px, 4vw, 44px); border: 1px solid var(--line); border-radius: 18px;
+  background:
+    radial-gradient(circle at 88% 18%, color-mix(in srgb, var(--warn) 20%, transparent), transparent 30%),
+    linear-gradient(120deg, color-mix(in srgb, var(--accent) 14%, var(--panel)), var(--panel) 54%, var(--bg-soft));
+}
+.knowledge-hero::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0.22;
+  background-image: linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 34px 34px;
+  mask-image: linear-gradient(90deg, transparent, black 54%, transparent);
+}
+.knowledge-hero-copy { position: relative; z-index: 1; max-width: 760px; }
+.eyebrow {
+  display: inline-block; font: 700 10.5px/1.4 ui-monospace, monospace;
+  letter-spacing: 0.12em; text-transform: uppercase; color: var(--warn);
+}
+.knowledge-hero h1 { margin: 8px 0 9px; font-size: clamp(24px, 4vw, 40px); line-height: 1.15; max-width: 19em; }
+.knowledge-hero p { margin: 0; color: var(--muted); max-width: 62ch; line-height: 1.7; }
+.knowledge-hero-mark {
+  position: relative; z-index: 1; justify-self: end; display: flex; gap: 8px;
+  transform: rotate(-5deg);
+}
+.knowledge-hero-mark span {
+  width: 54px; height: 72px; display: grid; place-items: center;
+  border: 1px solid var(--wash-accent-line); border-radius: 9px;
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  color: var(--text); font: 700 20px/1 ui-serif, Georgia, serif;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.14);
+}
+.knowledge-hero-mark span:nth-child(2) { transform: translateY(16px); color: var(--warn); }
+.knowledge-search-card { padding: 15px; }
+.knowledge-toolbar { display: flex; gap: 8px; align-items: center; }
+.knowledge-toolbar input { flex: 1; min-width: 0; }
+.knowledge-toolbar select { width: min(230px, 30vw); }
+.knowledge-hint { margin: 8px 2px 0; color: var(--muted); font-size: 12px; }
+.search-results { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.search-project-group { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
+.search-project-head {
+  display: flex; align-items: center; gap: 8px; padding: 9px 11px;
+  background: var(--bg-soft); border-bottom: 1px solid var(--line);
+}
+.search-hit {
+  display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 9px;
+  padding: 10px 11px; color: var(--text); text-decoration: none;
+  border-bottom: 1px solid var(--line);
+}
+.search-hit:last-child { border-bottom: 0; }
+.search-hit:hover { background: var(--hover); }
+.search-hit-text { line-height: 1.55; min-width: 0; overflow-wrap: anywhere; }
+.search-hit-meta { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.search-hit mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: var(--text); padding: 0 2px; border-radius: 3px; }
+.knowledge-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.88fr); gap: 14px; }
+.knowledge-ask, .knowledge-entity-panel, .knowledge-evidence { padding: 16px; min-width: 0; }
+.knowledge-section-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 8px; }
+.knowledge-section-head > div { min-width: 0; }
+.knowledge-section-head h2 { margin: 3px 0 0; font-size: 19px; }
+.knowledge-section-head .tag, .knowledge-section-head .btn { margin-left: auto; flex: none; }
+.knowledge-ask textarea { width: 100%; resize: vertical; min-height: 92px; }
+.knowledge-actions { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
+.knowledge-actions .btn { margin-left: auto; }
+.ask-result { margin-top: 12px; }
+.ask-answer {
+  padding: 13px; border: 1px solid var(--wash-accent-line); border-radius: 11px;
+  background: var(--wash-accent-faint); line-height: 1.75; white-space: pre-wrap;
+}
+.citation-marker { color: var(--accent); font-weight: 700; text-decoration: none; }
+.citation-marker:hover { text-decoration: underline; }
+.citation-list { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+.citation-card {
+  display: flex; align-items: flex-start; gap: 9px; padding: 9px 10px;
+  border: 1px solid var(--line); border-radius: 9px; color: var(--text); text-decoration: none;
+}
+.citation-card:hover { border-color: var(--wash-accent-line); background: var(--hover); }
+.ask-loading { display: flex; flex-direction: column; gap: 8px; }
+.ask-loading .progress > i { animation: ask-scan 1.4s ease-in-out infinite alternate; }
+@keyframes ask-scan { from { width: 22%; } to { width: 82%; } }
+.ask-refused { padding: 12px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--bad) 7%, transparent); }
+.ask-refused p { margin: 8px 0 0; line-height: 1.65; }
+.entity-filters { display: flex; gap: 5px; flex-wrap: wrap; margin: 10px 0; }
+.entity-filters .chip { cursor: pointer; }
+.entity-list { display: flex; flex-direction: column; gap: 5px; max-height: 310px; overflow: auto; }
+.entity-row {
+  display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 8px; align-items: center;
+  width: 100%; text-align: left; padding: 8px 9px; border: 1px solid transparent;
+  border-radius: 8px; background: transparent; color: var(--text); cursor: pointer; font: inherit;
+}
+.entity-row:hover { background: var(--hover); }
+.entity-row.active { border-color: var(--wash-accent-line); background: var(--wash-accent-faint); }
+.entity-kind { font-size: 10px; color: var(--muted); }
+.entity-kind.person { color: var(--tag-manual-fg); }
+.entity-kind.organization { color: var(--tag-ok-fg); }
+.entity-kind.date { color: var(--tag-warn-fg); }
+.entity-kind.number { color: var(--tag-proc-fg); }
+.entity-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.knowledge-evidence-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(260px, 0.75fr); gap: 14px; }
+.entity-detail, .cooccurrence-list { min-width: 0; }
+.entity-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 9px; }
+.entity-detail-head h3 { margin: 0; font-size: 20px; }
+.entity-mentions { display: flex; flex-direction: column; gap: 6px; }
+.entity-mention {
+  display: flex; flex-direction: column; gap: 3px; padding: 9px 10px;
+  color: var(--text); text-decoration: none; border: 1px solid var(--line); border-radius: 8px;
+}
+.entity-mention:hover { border-color: var(--wash-accent-line); background: var(--hover); }
+.entity-mention-text { line-height: 1.55; font-size: 13px; }
+.entity-mention-text mark { background: color-mix(in srgb, var(--warn) 25%, transparent); color: var(--text); }
+.cooccurrence-row { display: flex; align-items: center; gap: 7px; padding: 7px 2px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.cooccurrence-row:last-child { border-bottom: 0; }
+.knowledge-empty {
+  min-height: 120px; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; text-align: center; gap: 5px; color: var(--muted); padding: 16px;
+}
+.knowledge-empty.compact { min-height: 80px; padding: 10px; }
+.sample-toolbar {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  margin-bottom: 9px; padding-bottom: 9px; border-bottom: 1px solid var(--line);
+}
+.sample-toolbar select { width: auto; min-width: 110px; }
+.sample-governance-list { display: flex; flex-direction: column; gap: 5px; }
+.sample-governance-list .listen-row.revoked { opacity: 0.56; background: color-mix(in srgb, var(--bad) 5%, transparent); }
+.sample-governance-list .listen-row { align-items: center; }
+
+@media (max-width: 900px) {
+  .knowledge-grid, .knowledge-evidence-grid { grid-template-columns: 1fr; }
+  .knowledge-hero { grid-template-columns: 1fr; }
+  .knowledge-hero-mark { display: none; }
+}
+
+@media (max-width: 650px) {
+  .taskdock-toggle .taskdock-button-text { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+  .taskdock-meter { width: 40px; }
+  .taskdock { right: 10px; top: calc(var(--topbar-h) + 6px); width: calc(100vw - 20px); max-height: calc(100dvh - var(--topbar-h) - 14px); }
+  .knowledge-toolbar { flex-wrap: wrap; }
+  .knowledge-toolbar input { flex-basis: 100%; }
+  .knowledge-toolbar select { flex: 1; width: auto; }
+  .search-hit { grid-template-columns: 42px minmax(0, 1fr); }
+  .search-hit-meta { grid-column: 2; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .taskdock, .taskdock-card, .chapter-chip, .taskdock-progress > i,
+  .taskdock-meter > i { animation: none !important; transition: none !important; }
+}

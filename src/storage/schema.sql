@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   duration_ms    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, started_at DESC);
+-- 全局后台任务坞：跨工程按状态取运行中/刚结束的任务，避免每页各猜一套。
+CREATE INDEX IF NOT EXISTS idx_tasks_status_started ON tasks(status, started_at DESC);
 
 -- 声纹库：人员（F6 全局共用）—— 需先于 utterances 建，因其被外键引用
 CREATE TABLE IF NOT EXISTS speakers (
@@ -114,6 +116,25 @@ CREATE INDEX IF NOT EXISTS idx_utt_project_spk ON utterances(project_id, speaker
 CREATE INDEX IF NOT EXISTS idx_utt_speaker     ON utterances(speaker_id);
 CREATE INDEX IF NOT EXISTS idx_utt_state       ON utterances(project_id, match_state);
 
+-- B1：跨工程全文检索。trigram 对中文无需分词即可子串命中；触发器保证逐字稿
+-- 增删改与索引同步，查询端对 1–2 字短词仍回退 LIKE。
+CREATE VIRTUAL TABLE IF NOT EXISTS utterance_fts USING fts5(
+  text,
+  content='utterances',
+  content_rowid='rowid',
+  tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS utterances_fts_ai AFTER INSERT ON utterances BEGIN
+  INSERT INTO utterance_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS utterances_fts_ad AFTER DELETE ON utterances BEGIN
+  INSERT INTO utterance_fts(utterance_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS utterances_fts_au AFTER UPDATE OF text ON utterances BEGIN
+  INSERT INTO utterance_fts(utterance_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+  INSERT INTO utterance_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+
 -- A2：译文是独立派生层，原文、时间轴与词级高亮仍是唯一事实源。
 -- source_hash 判断译文是否对应当前原文；missing/pending/running/failed/stale
 -- 一律由展示层与导出层回退原文，绝不隐藏句子。
@@ -132,6 +153,27 @@ CREATE TABLE IF NOT EXISTS utterance_translations (
 );
 CREATE INDEX IF NOT EXISTS idx_translations_project
   ON utterance_translations(project_id, lang, status);
+
+-- B2：章节是逐字稿之上的可重建派生层。起止时间与句子 id 都保留，点击章节可
+-- 直接定位播放；标题/摘要可由本地确定性算法生成，也允许用户编辑。
+CREATE TABLE IF NOT EXISTS project_chapters (
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  idx                INTEGER NOT NULL,
+  title              TEXT NOT NULL,
+  summary            TEXT NOT NULL DEFAULT '',
+  start_seq          INTEGER NOT NULL,
+  end_seq            INTEGER NOT NULL,
+  start_ms           INTEGER NOT NULL,
+  end_ms             INTEGER NOT NULL,
+  start_utterance_id TEXT,
+  method             TEXT NOT NULL DEFAULT 'local',
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  UNIQUE(project_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_chapters_project
+  ON project_chapters(project_id, idx);
 
 -- 声纹库：样本（审计与重算用途，不参与实时比对 H4）
 CREATE TABLE IF NOT EXISTS speaker_samples (
@@ -364,3 +406,29 @@ CREATE TABLE IF NOT EXISTS glossary (
   updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_name_key ON glossary(name_key);
+
+-- B4：轻量实体与逐句证据关联。实体是全局词条，mention 表保留工程/句子定位；
+-- 不引入图数据库，共现关系直接由同一句中的实体对实时聚合。
+CREATE TABLE IF NOT EXISTS entities (
+  id         TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  name_key   TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(kind, name_key)
+);
+CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name_key);
+
+CREATE TABLE IF NOT EXISTS utterance_entities (
+  utterance_id TEXT NOT NULL REFERENCES utterances(id) ON DELETE CASCADE,
+  entity_id    TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  project_id   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  start_ms     INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY(utterance_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_utt_entities_entity
+  ON utterance_entities(entity_id, project_id);
+CREATE INDEX IF NOT EXISTS idx_utt_entities_project
+  ON utterance_entities(project_id, entity_id);

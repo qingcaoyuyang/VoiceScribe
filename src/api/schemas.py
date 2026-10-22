@@ -160,6 +160,38 @@ class MergeHintResolveBody(BaseModel):
     action: str = Field(pattern="^(merge|dismiss)$")
 
 
+class ChapterPatchBody(BaseModel):
+    """章节标题/摘要的人工修订。空字段表示不改。"""
+
+    title: str | None = None
+    summary: str | None = None
+
+
+class KnowledgeAskBody(BaseModel):
+    """带证据引用的会议问答。
+
+    `confirm=true` 是付费闸门：一次请求会调用一次用户配置的 LLM。没有证据时
+    服务端不会调用模型，仍返回可解释的拒答。
+    """
+
+    question: str = Field(min_length=2, max_length=500)
+    project_ids: list[str] = Field(default_factory=list, max_length=20)
+    provider_id: str | None = None
+    confirm: bool = False
+
+
+class EntityRebuildBody(BaseModel):
+    """重建实体索引；project_id 为空时重建所有未归档工程。"""
+
+    project_id: str | None = None
+
+
+class SamplePatchBody(BaseModel):
+    """多样本治理：撤销或恢复一条样本参与中心重算。"""
+
+    revoked: bool
+
+
 class SpeakerMergeBody(BaseModel):
     """POST /api/speakers/merge：source 并入 target，source 归档。"""
 

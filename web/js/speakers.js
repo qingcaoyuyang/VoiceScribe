@@ -1247,47 +1247,94 @@ function openProfileDialog(s) {
 let listenAudio = null;
 
 function openListenDialog(s) {
-  const body = el("div");
-  body.appendChild(el("div", { class: "small muted", style: { marginBottom: "8px" },
-    text: "样本来自历史工程的真实发言片段，点 ▶ 直接播（服务端即时切片，不落盘）。" }));
-  const host = el("div");
-  body.appendChild(host);
-  const d = dialog(s.name + " · 样本试听", body);
+  const state = { items: [], scene: "", source: "", showRevoked: true };
+  const sceneSel = el("select", { "aria-label": "按场景筛选样本" });
+  const sourceSel = el("select", { "aria-label": "按来源筛选样本" });
+  const revokedToggle = el("input", { type: "checkbox", checked: true });
+  const host = el("div", { class: "sample-governance-list" });
+  const stat = el("span", { class: "small muted" });
+  const toolbar = el("div", { class: "sample-toolbar" }, [
+    sceneSel, sourceSel,
+    el("label", { class: "chip" }, [revokedToggle, document.createTextNode("显示已排除")]),
+    el("span", { style: { flex: "1" } }),
+    stat,
+  ]);
+  const body = el("div", {}, [
+    el("div", { class: "small muted", style: { marginBottom: "8px" },
+      text: "样本只用于审计与中心重算，实时认名仍只读 speakers.center_embedding。" +
+            "排除后立即参与中心重算，下一句认名就会使用新中心。" }),
+    toolbar, host,
+  ]);
+  const d = dialog(s.name + " · 样本治理与试听", body, { wide: true });
 
   const stopAll = () => {
     if (listenAudio) { try { listenAudio.pause(); } catch { /* noop */ } listenAudio = null; }
     for (const n of host.querySelectorAll(".listen-row")) n.classList.remove("playing");
-    for (const b of host.querySelectorAll("button")) if (b.textContent === "⏸") b.textContent = "▶";
+    for (const b of host.querySelectorAll(".sample-play")) if (b.textContent === "⏸") b.textContent = "▶";
   };
   const mo = new MutationObserver(() => {
     if (!document.body.contains(d.root)) { mo.disconnect(); stopAll(); }
   });
   mo.observe(document.body, { childList: true });
 
-  host.replaceChildren(el("div", { class: "skel" }));
-  detail(s.id).then((det) => {
-    const samples = det.samples || [];
-    if (!samples.length) {
-      host.replaceChildren(el("div", { class: "small muted", text: "该人员暂无样本。" }));
+  function options(sel, values, labels) {
+    const prev = sel.value;
+    sel.replaceChildren(el("option", { value: "", text: "全部" }));
+    for (const value of values) sel.appendChild(el("option", { value, text: labels[value] || value }));
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  function render() {
+    const rows = state.items.filter((sm) =>
+      (state.showRevoked || !sm.revoked)
+      && (!state.scene || sm.scene === state.scene)
+      && (!state.source || sm.source === state.source));
+    const active = state.items.filter((sm) => !sm.revoked).length;
+    stat.textContent = `${active} 条有效 · ${state.items.length - active} 条已排除`;
+    if (!rows.length) {
+      host.replaceChildren(el("div", { class: "small muted", text: "当前筛选下没有样本。" }));
       return;
     }
-    host.replaceChildren();
-    samples.slice(0, 12).forEach((sm, i) => {
-      const btn = el("button", { class: "btn xs", type: "button", text: "▶" });
-      const srcLabel = sm.source === "user_created" ? "建档时" : sm.source === "user_confirmed" ? "确认时" : "自动";
-      const row = el("div", { class: "listen-row" }, [
+    host.replaceChildren(...rows.map((sm, i) => {
+      const btn = el("button", { class: "btn xs sample-play", type: "button", text: "▶" });
+      const srcLabel = sm.source === "user_created" ? "建档时"
+        : sm.source === "user_confirmed" ? "确认时" : "自动入库";
+      const labels = [];
+      if (sm.scene) labels.push("场景 " + sm.scene);
+      if (sm.quality != null) labels.push("音质 " + Number(sm.quality).toFixed(2));
+      if (sm.snr != null) labels.push("SNR " + Number(sm.snr).toFixed(1));
+      const row = el("div", { class: "listen-row" + (sm.revoked ? " revoked" : "") }, [
         btn,
         el("span", { class: "mono small muted", text: "#" + (i + 1) }),
-        el("div", { class: "grow" }, [el("div", { class: "txt",
-          text: srcLabel + " · " + fmtDur(sm.duration_ms) +
-                (sm.quality != null ? " · 音质 " + Number(sm.quality).toFixed(2) : "") })]),
-        sm.project_id ? el("span", { class: "small muted mono", text: String(sm.project_id).slice(0, 8) }) : null,
+        el("div", { class: "grow" }, [
+          el("div", { class: "txt", text: srcLabel + " · " + fmtDur(sm.duration_ms) + " · " + labels.join(" · ") }),
+          sm.anomaly ? el("div", { class: "xs", style: { color: "var(--warn)" },
+            text: "异常提示：时长、音质或信噪比偏低，建议试听后决定是否排除" }) : null,
+        ]),
+        sm.revoked ? el("span", { class: "tag failed", text: "已排除" }) : null,
+        el("button", {
+          class: "btn xs ghost", type: "button",
+          text: sm.revoked ? "恢复" : "排除",
+          title: sm.revoked ? "恢复后立即参与中心重算" : "排除后该样本不再参与中心重算",
+          onclick: async (ev) => {
+            const b = ev.currentTarget;
+            if (!sm.revoked && active <= 1) { toast("最后一条有效样本不能排除", "error"); return; }
+            b.disabled = true;
+            try {
+              const r = await VS.patchSample(s.id, sm.id, !sm.revoked);
+              sm.revoked = !sm.revoked;
+              toast(sm.revoked ? "样本已排除并重算中心" : "样本已恢复并重算中心", "ok");
+              if (r.center_version) s.center_version = r.center_version;
+              render();
+              refresh({ silent: true });
+            } catch (err) { toastError(err); } finally { b.disabled = false; }
+          },
+        }),
       ]);
       btn.addEventListener("click", () => {
         if (listenAudio && listenAudio.dataset.sampleId === sm.id && !listenAudio.paused) { stopAll(); return; }
         stopAll();
-        const url = VS.sampleAudioUrl(s.id, sm.id);
-        const audio = new Audio(url);
+        const audio = new Audio(VS.sampleAudioUrl(s.id, sm.id));
         audio.dataset.sampleId = sm.id;
         listenAudio = audio;
         audio.addEventListener("ended", stopAll);
@@ -1297,12 +1344,31 @@ function openListenDialog(s) {
           row.classList.add("playing");
         }).catch((err) => toastError(err));
       });
-      host.appendChild(row);
-    });
-  }).catch((err) => {
-    host.replaceChildren(el("div", { class: "small muted", text: "加载失败" }));
-    toastError(err);
-  });
+      return row;
+    }));
+  }
+
+  async function load() {
+    host.replaceChildren(el("div", { class: "skel" }));
+    try {
+      const data = await VS.samples(s.id, { includeRevoked: true });
+      state.items = data.items || [];
+      const sceneLabels = Object.fromEntries(state.items.filter((x) => x.scene).map((x) => [x.scene, x.scene]));
+      const sourceLabels = {
+        auto_enroll: "自动入库", user_confirmed: "确认时", user_created: "建档时",
+      };
+      options(sceneSel, [...new Set(state.items.map((x) => x.scene).filter(Boolean))], sceneLabels);
+      options(sourceSel, [...new Set(state.items.map((x) => x.source).filter(Boolean))], sourceLabels);
+      render();
+    } catch (err) {
+      host.replaceChildren(el("div", { class: "small muted", text: "样本加载失败" }));
+      toastError(err);
+    }
+  }
+  sceneSel.addEventListener("change", () => { state.scene = sceneSel.value; render(); });
+  sourceSel.addEventListener("change", () => { state.source = sourceSel.value; render(); });
+  revokedToggle.addEventListener("change", () => { state.showRevoked = revokedToggle.checked; render(); });
+  load();
 }
 
 // ---------------- 编辑（改名/备注/颜色） ----------------

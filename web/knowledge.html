@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoiceScribe · 知识库</title>
+  <link rel="stylesheet" href="/css/style.css" />
+  <script src="/js/theme.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>VoiceScribe</div>
+    <nav>
+      <a href="/">工程</a>
+      <a href="/speakers.html">声纹库</a>
+      <a href="/knowledge.html" class="active">知识库</a>
+      <a href="/settings.html">设置</a>
+    </nav>
+    <span class="spacer"></span>
+    <button class="btn ghost sm theme-toggle" id="theme-btn" type="button" title="切换主题（跟随系统 / 浅色 / 深色）"><span id="theme-icon">◐</span><span id="theme-label">跟随系统</span></button>
+    <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
+  </header>
+
+  <main class="wrap wrap-wide knowledge-page">
+    <section class="knowledge-hero">
+      <div class="knowledge-hero-copy">
+        <span class="eyebrow">检索 · 证据 · 关联</span>
+        <h1>把散落在会议里的判断，重新找回来。</h1>
+        <p>跨工程全文检索优先走本地 FTS5；引用问答只基于逐字稿证据，没有可核验引用就拒答。</p>
+      </div>
+      <div class="knowledge-hero-mark" aria-hidden="true">
+        <span>证</span><span>据</span><span>链</span>
+      </div>
+    </section>
+
+    <section class="card knowledge-search-card">
+      <div class="knowledge-toolbar">
+        <input id="knowledge-search" type="search" autocomplete="off"
+          placeholder="搜人名、结论、数字或原话，例如：产能爬坡 / 9 月 / 预算" aria-label="跨工程检索" />
+        <select id="knowledge-project" aria-label="限定工程">
+          <option value="">全部工程</option>
+        </select>
+        <button class="btn primary" id="btn-knowledge-search" type="button">检索</button>
+      </div>
+      <div class="knowledge-hint" id="knowledge-stats">输入关键词，跨所有工程查找逐字稿证据。</div>
+      <div id="search-results" class="search-results"></div>
+    </section>
+
+    <div class="knowledge-grid">
+      <section class="card knowledge-ask">
+        <div class="knowledge-section-head">
+          <div>
+            <span class="eyebrow">带引用问答</span>
+            <h2>先找证据，再回答</h2>
+          </div>
+          <span class="tag">可能调用模型</span>
+        </div>
+        <p class="small muted">模型只能读本次检索到的逐字稿片段。每条结论都必须附原文引用；引用校验不通过时整次回答作废。</p>
+        <textarea id="ask-input" rows="4" maxlength="500"
+          placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
+        <div class="knowledge-actions">
+          <span class="small muted">默认使用设置中的默认 Provider</span>
+          <button class="btn primary" id="btn-ask" type="button">引用问答</button>
+        </div>
+        <div id="ask-result" class="ask-result"></div>
+      </section>
+
+      <aside class="card knowledge-entity-panel">
+        <div class="knowledge-section-head">
+          <div>
+            <span class="eyebrow">轻量知识图谱</span>
+            <h2>人物、组织与主题</h2>
+          </div>
+          <button class="btn xs ghost" id="btn-rebuild-entities" type="button">重建索引</button>
+        </div>
+        <p class="small muted">实体来自已认名说话人、术语表、工程标签和逐字稿中的日期/组织/数字；不调用模型。</p>
+        <div class="entity-filters" id="entity-filters"></div>
+        <div id="entity-list" class="entity-list"></div>
+      </aside>
+    </div>
+
+    <section class="card knowledge-evidence">
+      <div class="knowledge-section-head">
+        <div>
+          <span class="eyebrow">证据网络</span>
+          <h2>实体与共现</h2>
+        </div>
+      </div>
+      <div class="knowledge-evidence-grid">
+        <div id="entity-detail" class="entity-detail"></div>
+        <div id="cooccurrence-list" class="cooccurrence-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/knowledge.js"></script>
+</body>
+</html>

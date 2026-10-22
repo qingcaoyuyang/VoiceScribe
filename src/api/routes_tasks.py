@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from src.api.schemas import ok, vs
-from src.constants import TaskKind
+from src.constants import TaskKind, TaskStatus
 from src.logging_setup import get_logger
 from src.pipeline.errors import ProjectNotFound, TaskNotFound
 from src.storage import repo_projects
@@ -34,6 +34,41 @@ async def get_progress(request: Request, pid: str) -> dict[str, Any]:
     if repo_projects.get_project(pid) is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
     return ok(st.orchestrator.snapshot(pid))
+
+
+@router.get("/api/tasks/active")
+async def active_tasks(request: Request) -> dict[str, Any]:
+    """全局任务坞：所有页面共用的一份运行中/刚结束任务快照。"""
+
+    st = vs(request)
+    kind_labels = {
+        TaskKind.PIPELINE.value: "转写流水线",
+        TaskKind.TRANSLATION.value: "双语翻译",
+        TaskKind.NOTES.value: "会议纪要",
+        TaskKind.PROFILE.value: "人物画像",
+        TaskKind.RECHECK.value: "分离复核",
+    }
+    items: list[dict[str, Any]] = []
+    for board in repo_projects.active_tasks():
+        view = st.orchestrator.task_view(board.task)
+        target = board.project_name
+        if board.task.kind == TaskKind.PROFILE.value and board.ref_name:
+            target = board.ref_name
+        elif board.task.kind == TaskKind.NOTES.value and board.note_version:
+            target = f"纪要 v{board.note_version}"
+        view.update({
+            "project_name": board.project_name,
+            "target_label": target,
+            "kind_label": kind_labels.get(board.task.kind, board.task.kind),
+            "duration_ms": board.task.duration_ms,
+        })
+        items.append(view)
+    running = sum(1 for item in items if item["status"] == TaskStatus.RUNNING.value)
+    return ok({
+        "items": items,
+        "running": running,
+        "queue_size": st.orchestrator.snapshot_all()["queue_size"],
+    })
 
 
 @router.get("/api/tasks/{tid}")

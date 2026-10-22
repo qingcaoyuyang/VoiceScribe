@@ -20,9 +20,10 @@ def test_expected_tables_match_schema() -> None:
     from src.storage import db
 
     schema = db.SCHEMA_PATH.read_text(encoding="utf-8")
-    schema_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", schema))
+    schema_tables = set(re.findall(r"CREATE (?:VIRTUAL )?TABLE IF NOT EXISTS\s+(\w+)", schema))
     assert set(db.EXPECTED_TABLES) == schema_tables
     assert "glossary" in db.EXPECTED_TABLES
+    assert "utterance_fts" in db.EXPECTED_TABLES
 
 
 def test_fresh_db_has_all_migrations(tmp_db: Path) -> None:

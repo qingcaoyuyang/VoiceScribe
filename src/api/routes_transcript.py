@@ -816,10 +816,21 @@ def _speaker_label(sid: str | None, raw: int, names: dict[str, str]) -> str:
 
 
 @router.get("/api/search")
-async def search_all(request: Request, q: str = "", limit: int = 100) -> dict[str, Any]:
-    """跨工程逐字稿检索（T-132）。空词/无命中都返回空列表，不报错（TC-152）。"""
+async def search_all(
+    request: Request,
+    q: str = "",
+    limit: int = 100,
+    project_id: str | None = None,
+    speaker_id: str | None = None,
+) -> dict[str, Any]:
+    """跨工程逐字稿检索（B1）。空词/无命中都返回空列表，不报错。"""
 
-    rows = repo_utterances.search_text(q, limit=max(1, min(limit, 300)))
+    rows = repo_utterances.search_text(
+        q,
+        limit=max(1, min(limit, 300)),
+        project_id=project_id,
+        speaker_id=speaker_id,
+    )
     names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
     groups: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -832,7 +843,12 @@ async def search_all(request: Request, q: str = "", limit: int = 100) -> dict[st
             "speaker": _speaker_label(r["speaker_id"], int(r["speaker_raw"] or 0), names),
         })
     items = list(groups.values())
-    return ok({"query": q, "items": items, "total": len(rows), "projects": len(items)})
+    terms = repo_utterances.search_terms(q)
+    return ok({
+        "query": q, "terms": terms, "items": items,
+        "total": len(rows), "projects": len(items),
+        "engine": "fts5" if terms and all(len(t) >= 3 for t in terms) else "like",
+    })
 
 
 # ---------------- 重新认名（优化点3：只重跑比对，不动转写/提取/用户校准）----------------

@@ -47,6 +47,10 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "project_tags",
     "project_tag_links",
     "glossary",
+    "project_chapters",
+    "entities",
+    "utterance_entities",
+    "utterance_fts",
 )
 
 
@@ -212,6 +216,82 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "M-24d",
         "CREATE INDEX IF NOT EXISTS idx_translations_project "
         "ON utterance_translations(project_id, lang, status)",
+    ),
+    # B 迭代：FTS5 全文索引（trigram 对中文友好）+ 章节 + 轻量实体。
+    (
+        "M-25a",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS utterance_fts USING fts5("
+        "text, content='utterances', content_rowid='rowid', tokenize='trigram')",
+    ),
+    (
+        "M-25b",
+        "CREATE TRIGGER IF NOT EXISTS utterances_fts_ai AFTER INSERT ON utterances BEGIN "
+        "INSERT INTO utterance_fts(rowid, text) VALUES (new.rowid, new.text); END",
+    ),
+    (
+        "M-25c",
+        "CREATE TRIGGER IF NOT EXISTS utterances_fts_ad AFTER DELETE ON utterances BEGIN "
+        "INSERT INTO utterance_fts(utterance_fts, rowid, text) "
+        "VALUES ('delete', old.rowid, old.text); END",
+    ),
+    (
+        "M-25d",
+        "CREATE TRIGGER IF NOT EXISTS utterances_fts_au AFTER UPDATE OF text ON utterances BEGIN "
+        "INSERT INTO utterance_fts(utterance_fts, rowid, text) "
+        "VALUES ('delete', old.rowid, old.text); "
+        "INSERT INTO utterance_fts(rowid, text) VALUES (new.rowid, new.text); END",
+    ),
+    (
+        "M-25e",
+        "INSERT INTO utterance_fts(utterance_fts) VALUES('rebuild')",
+    ),
+    (
+        "M-25f",
+        "CREATE INDEX IF NOT EXISTS idx_tasks_status_started ON tasks(status, started_at DESC)",
+    ),
+    (
+        "M-26a",
+        "CREATE TABLE IF NOT EXISTS project_chapters ("
+        "id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+        "idx INTEGER NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', "
+        "start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL, "
+        "start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, "
+        "start_utterance_id TEXT, method TEXT NOT NULL DEFAULT 'local', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(project_id, idx))",
+    ),
+    (
+        "M-26b",
+        "CREATE INDEX IF NOT EXISTS idx_chapters_project ON project_chapters(project_id, idx)",
+    ),
+    (
+        "M-27a",
+        "CREATE TABLE IF NOT EXISTS entities ("
+        "id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, "
+        "name_key TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+        "UNIQUE(kind, name_key))",
+    ),
+    (
+        "M-27b",
+        "CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name_key)",
+    ),
+    (
+        "M-27c",
+        "CREATE TABLE IF NOT EXISTS utterance_entities ("
+        "utterance_id TEXT NOT NULL REFERENCES utterances(id) ON DELETE CASCADE, "
+        "entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, "
+        "project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+        "start_ms INTEGER NOT NULL, created_at INTEGER NOT NULL, "
+        "PRIMARY KEY(utterance_id, entity_id))",
+    ),
+    (
+        "M-27d",
+        "CREATE INDEX IF NOT EXISTS idx_utt_entities_entity "
+        "ON utterance_entities(entity_id, project_id)",
+    ),
+    (
+        "M-27e",
+        "CREATE INDEX IF NOT EXISTS idx_utt_entities_project "
+        "ON utterance_entities(project_id, entity_id)",
     ),
 )
 

@@ -311,6 +311,16 @@ export const VS = {
     api.get(`/api/speakers?include_archived=${includeArchived}`
       + (tag ? `&tag=${encodeURIComponent(tag)}` : "")),
   speaker: (sid) => api.get(`/api/speakers/${sid}`),
+  samples: (sid, params = {}) => {
+    const q = new URLSearchParams();
+    if (params.includeRevoked !== undefined) q.set("include_revoked", String(!!params.includeRevoked));
+    if (params.scene) q.set("scene", params.scene);
+    if (params.source) q.set("source", params.source);
+    const s = q.toString();
+    return api.get(`/api/speakers/${sid}/samples${s ? "?" + s : ""}`);
+  },
+  patchSample: (sid, sampleId, revoked) =>
+    api.patch(`/api/speakers/${sid}/samples/${sampleId}`, { revoked }),
   sampleAudioUrl: (sid, sampleId) => `/api/speakers/${sid}/samples/${sampleId}/audio`,
   patchSpeaker: (sid, body) => api.patch(`/api/speakers/${sid}`, body),
   mergeSpeakers: (sourceId, targetId) =>
@@ -346,6 +356,7 @@ export const VS = {
   profileSync: (body = {}) => api.post("/api/profiles/sync", body),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
+  activeTasks: () => api.get("/api/tasks/active"),
   task: (tid) => api.get(`/api/tasks/${tid}`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),
   cancelTask: (tid) => api.post(`/api/tasks/${tid}/cancel`, {}),
@@ -421,8 +432,27 @@ export const VS = {
                  kind === "brief" ? "简洁纪要.docx" : "纪要.docx"),
 
   /** S3 跨工程全文检索（T-130）：命中带工程名与说话人，可直接跳回原工程。 */
-  search: (q, limit = 100) =>
-    api.get(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+  search: (q, limit = 100, params = {}) => {
+    const p = new URLSearchParams({ q, limit: String(limit) });
+    if (params.projectId) p.set("project_id", params.projectId);
+    if (params.speakerId) p.set("speaker_id", params.speakerId);
+    return api.get(`/api/search?${p}`);
+  },
+  chapters: (pid) => api.get(`/api/projects/${pid}/chapters`),
+  generateChapters: (pid) => api.post(`/api/projects/${pid}/chapters/generate`, {}),
+  patchChapter: (pid, cid, body) =>
+    api.patch(`/api/projects/${pid}/chapters/${cid}`, body),
+  knowledgeEntities: (params = {}) => {
+    const p = new URLSearchParams();
+    if (params.projectId) p.set("project_id", params.projectId);
+    if (params.q) p.set("q", params.q);
+    if (params.limit) p.set("limit", String(params.limit));
+    const s = p.toString();
+    return api.get("/api/knowledge/entities" + (s ? "?" + s : ""));
+  },
+  rebuildEntities: (projectId = null) =>
+    api.post("/api/knowledge/entities/rebuild", projectId ? { project_id: projectId } : {}),
+  askKnowledge: (body) => api.post("/api/knowledge/ask", body),
 };
 
 // ---------------- SSE（断线重连由 EventSource 自身负责，Last-Event-ID 自动带） ----------------
@@ -705,10 +735,19 @@ function paintThemeButton() {
  * 顶栏健康指示灯：所有页面共用（H7：同源同端口，只探测 /api/health）。
  * 顺带把「服务不可达」变成一句人话，而不是让页面各处各自失败。
  */
+let taskDockStarted = false;
+
 export async function initChrome(opts = {}) {
   const pill = document.getElementById("health");
   const txt = document.getElementById("health-text");
   initTheme();
+  if (!taskDockStarted && document.querySelector(".topbar")) {
+    taskDockStarted = true;
+    // 动态导入避免 api.js ↔ taskdock.js 的静态循环依赖。
+    import("/js/taskdock.js")
+      .then((mod) => mod.initTaskDock())
+      .catch(() => { taskDockStarted = false; });
+  }
   // 顶栏在窄屏会换行，高度不再是固定 56px。用实际高度驱动 sticky 偏移，
   // 避免设置页导航/播放器/说话人栏被第二行顶栏盖住。
   const topbar = document.querySelector(".topbar");

@@ -673,24 +673,73 @@ def move_group(
         return cur.rowcount or 0
 
 
-def search_text(q: str, limit: int = 100) -> list[sqlite3.Row]:
-    """跨工程句子检索（T-132）。LIKE 子串命中，按工程新旧 + 句序返回。
+def search_terms(q: str) -> list[str]:
+    """把用户输入拆成可检索词；保留中文短语，去掉纯标点。"""
 
-    用户输入里的 LIKE 元字符（% _ \）先转义，否则搜一个「%」会把全库句子捞出来。
+    import re
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in re.split(r"[\s,，。；;、:：!?！？()（）\[\]【】\"'“”]+", q.strip()):
+        term = raw.strip()
+        if not term or term in seen:
+            continue
+        seen.add(term)
+        out.append(term)
+    return out[:12]
+
+
+def search_text(
+    q: str,
+    limit: int = 100,
+    *,
+    project_id: str | None = None,
+    speaker_id: str | None = None,
+) -> list[sqlite3.Row]:
+    """跨工程句子检索（B1）。
+
+    3 字及以上优先走 FTS5 trigram（中文无需分词、支持子串），短词或 FTS 不可用时
+    回退 LIKE。多个词之间是 AND 关系，避免用户搜两个词时被任一泛词淹没。
     """
 
     from src.storage import db
 
-    kw = q.strip()
-    if not kw:
+    terms = search_terms(q)
+    if not terms:
         return []
-    esc = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    filters = ""
+    scope_params: list[Any] = []
+    if project_id:
+        filters += " AND u.project_id=?"
+        scope_params.append(project_id)
+    if speaker_id:
+        filters += " AND u.speaker_id=?"
+        scope_params.append(speaker_id)
+    select = """SELECT u.project_id, p.name AS project_name, u.id, u.seq, u.text,
+                       u.start_ms, u.end_ms, u.speaker_id, u.speaker_raw
+                  FROM utterances u JOIN projects p ON p.id = u.project_id"""
+    if all(len(t) >= 3 for t in terms):
+        match = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        try:
+            return db.query(
+                select
+                + " JOIN utterance_fts f ON f.rowid=u.rowid"
+                + " WHERE utterance_fts MATCH ?" + filters
+                + " ORDER BY p.created_at DESC, u.seq LIMIT ?",
+                (match, *scope_params, int(limit)),
+            )
+        except Exception:
+            # FTS 表缺失/损坏不能让跨工程检索整页失败，LIKE 仍可给出结果。
+            pass
+    where: list[str] = []
+    like_params: list[Any] = []
+    for term in terms:
+        esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("u.text LIKE ? ESCAPE '\\'")
+        like_params.append(f"%{esc}%")
     return db.query(
-        """SELECT u.project_id, p.name AS project_name, u.id, u.seq, u.text,
-                  u.start_ms, u.end_ms, u.speaker_id, u.speaker_raw
-             FROM utterances u JOIN projects p ON p.id = u.project_id
-            WHERE u.text LIKE ? ESCAPE '\\'
-            ORDER BY p.created_at DESC, u.seq
-            LIMIT ?""",
-        (f"%{esc}%", int(limit)),
+        select
+        + " WHERE " + " AND ".join(where) + filters
+        + " ORDER BY p.created_at DESC, u.seq LIMIT ?",
+        (*like_params, *scope_params, int(limit)),
     )

@@ -21,6 +21,7 @@ from src.api.schemas import (
     GroupSplitBody,
     MergeHintResolveBody,
     ResolveBody,
+    SamplePatchBody,
     SpeakerMergeBody,
     SpeakerPatchBody,
     TagBody,
@@ -1296,6 +1297,89 @@ async def get_speaker(request: Request, sid: str) -> dict[str, Any]:
              "created_at": sm.created_at}
             for sm in samples
         ],
+    })
+
+
+@router.get("/api/speakers/{sid}/samples")
+async def list_speaker_samples(
+    request: Request,
+    sid: str,
+    include_revoked: bool = True,
+    scene: str | None = None,
+    source: str | None = None,
+) -> dict[str, Any]:
+    """多样本治理清单：来源、场景、质量、SNR 与撤销状态一次看全。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    rows = repo_speakers.list_samples(
+        sid, include_revoked=include_revoked, scene=scene
+    )
+    if source:
+        rows = [row for row in rows if row.source == source]
+    active = sum(1 for row in rows if not row.revoked)
+    return ok({
+        "speaker_id": sid,
+        "items": [
+            {
+                "id": sm.id,
+                "project_id": sm.project_id,
+                "utterance_id": sm.utterance_id,
+                "duration_ms": sm.duration_ms,
+                "quality": sm.quality,
+                "snr": sm.snr,
+                "source": sm.source,
+                "scene": sm.scene,
+                "revoked": bool(sm.revoked),
+                "created_at": sm.created_at,
+                "anomaly": bool(
+                    (sm.quality is not None and float(sm.quality) < 0.35)
+                    or (sm.snr is not None and float(sm.snr) < 10)
+                    or int(sm.duration_ms) < max(1000, int(vs(request).settings.min_seg_sec * 1000))
+                ),
+            }
+            for sm in rows
+        ],
+        "total": len(rows),
+        "active": active,
+        "revoked": len(rows) - active,
+        "scenes": sorted({str(sm.scene or "") for sm in rows if sm.scene}),
+        "sources": sorted({str(sm.source or "") for sm in rows if sm.source}),
+    })
+
+
+@router.patch("/api/speakers/{sid}/samples/{sample_id}")
+async def patch_speaker_sample(
+    request: Request, sid: str, sample_id: str, body: SamplePatchBody
+) -> dict[str, Any]:
+    """撤销/恢复一条样本；成功后立即按剩余有效样本重算中心。"""
+
+    s = repo_speakers.get_speaker(sid)
+    if s is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    sm = repo_speakers.get_sample(sample_id)
+    if sm is None or sm.speaker_id != sid:
+        raise SpeakerNotFound(f"样本不存在：{sample_id}")
+    if body.revoked:
+        remaining = repo_speakers.sample_count(sid, include_revoked=False)
+        if not sm.revoked and remaining <= 1:
+            raise InvalidRequest("这是最后一条有效样本，撤销后无法重算声纹中心")
+    changed = repo_speakers.set_sample_revoked(sample_id, body.revoked)
+    repo_speakers.recount_speaker(sid)
+    if changed:
+        _rebuild_center(sid)
+    repo_audit.record(
+        "sample_revoke" if body.revoked else "sample_restore",
+        target=sample_id, detail=f"{s.name}({sid}) · changed={changed}",
+    )
+    fresh = repo_speakers.get_sample(sample_id)
+    return ok({
+        "sample_id": sample_id,
+        "revoked": bool(fresh.revoked) if fresh else body.revoked,
+        "changed": changed,
+        "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
+        "center_version": (repo_speakers.get_speaker(sid) or s).center_version,
     })
 
 

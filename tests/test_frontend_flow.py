@@ -23,10 +23,14 @@ from src.config import Settings
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
-PAGES = ["index.html", "project.html", "record.html", "settings.html", "speakers.html"]
+PAGES = [
+    "index.html", "project.html", "record.html", "settings.html", "speakers.html",
+    "knowledge.html",
+]
 JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
-            "undo.js", "glossary.js", "record.js", "match_ui.js", "promptedit.js"]
+            "undo.js", "glossary.js", "record.js", "match_ui.js", "promptedit.js",
+            "taskdock.js", "knowledge.js"]
 
 
 def test_web_files_exist() -> None:
@@ -771,6 +775,42 @@ def test_background_job_progress_contract() -> None:
     assert "waitTask(r.task_id, 1800)" not in project, "翻译过程中不得轮询后反复刷新页面"
     assert "onBackgroundJobComplete" in project and '"translation"' in project
     assert ".job-card" in css and "@keyframes job-in" in css
+
+
+def test_global_task_dock_is_visible_on_every_page() -> None:
+    """用户反馈「看不到任何进度」：全站顶栏必须自动挂任务坞，而不是只在所属页面。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    dock = (WEB / "js" / "taskdock.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    assert 'import("/js/taskdock.js")' in api
+    assert "VS.activeTasks()" in dock
+    assert "后台任务 · 空闲" in dock
+    assert "setInterval(refresh, POLL_MS)" in dock
+    assert "item.status === \"failed\"" in dock or "task.status === \"failed\"" in dock
+    assert "taskdock-meter" in dock
+    assert ".taskdock-toggle" in css and ".taskdock-meter" in css and ".taskdock.open" in css
+    assert "@media (max-width: 650px)" in css
+
+
+def test_b_iteration_frontend_surfaces_exist() -> None:
+    """B1–B5 的产品入口必须真实存在，不是只有后端接口。"""
+
+    knowledge_html = (WEB / "knowledge.html").read_text(encoding="utf-8")
+    knowledge = (WEB / "js" / "knowledge.js").read_text(encoding="utf-8")
+    project_html = (WEB / "project.html").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    speakers = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="knowledge-search"' in knowledge_html
+    assert "VS.askKnowledge" in knowledge and "citation-marker" in knowledge
+    assert "VS.knowledgeEntities" in knowledge and "cooccurrence" in knowledge
+    assert 'id="chapter-strip"' in project_html
+    assert "VS.generateChapters" in project and "jumpToChapter" in project
+    assert "VS.samples" in speakers and "VS.patchSample" in speakers
+    assert "排除后立即参与中心重算" in speakers
+    assert ".chapter-strip" in css and ".knowledge-hero" in css
 
 
 def test_raw_group_color_is_single_source_of_truth() -> None:
