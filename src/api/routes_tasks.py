@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from src.api.schemas import ok, vs
+from src.constants import TaskKind
 from src.logging_setup import get_logger
 from src.pipeline.errors import ProjectNotFound, TaskNotFound
 from src.storage import repo_projects
@@ -33,6 +34,16 @@ async def get_progress(request: Request, pid: str) -> dict[str, Any]:
     if repo_projects.get_project(pid) is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
     return ok(st.orchestrator.snapshot(pid))
+
+
+@router.get("/api/tasks/{tid}")
+async def get_task(request: Request, tid: str) -> dict[str, Any]:
+    """按任务 id 取状态；并发跑纪要/翻译时不能再靠「本工程最新任务」猜。"""
+
+    row = repo_projects.get_task(tid)
+    if row is None:
+        raise TaskNotFound(f"任务不存在：{tid}")
+    return ok(vs(request).orchestrator.task_view(row))
 
 
 @router.get("/api/projects/{pid}/events")
@@ -101,4 +112,14 @@ async def cancel_task(request: Request, tid: str) -> dict[str, Any]:
     if row is None:
         raise TaskNotFound(f"任务不存在：{tid}")
     cancelled = await st.orchestrator.cancel(tid)
-    return ok({"task_id": tid, "cancelled": bool(cancelled)})
+    cancellable = row.kind != TaskKind.TRANSLATION.value and row.status == "running"
+    return ok({
+        "task_id": tid,
+        "cancelled": bool(cancelled),
+        "cancellable": cancellable,
+        "reason": (
+            "翻译开始后不可取消，只能关闭双语展示"
+            if row.kind == TaskKind.TRANSLATION.value
+            else ""
+        ),
+    })

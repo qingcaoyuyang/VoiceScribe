@@ -23,7 +23,6 @@ from src.llm.client import ChatResult, chat
 from src.llm.registry import resolve
 from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, NotesFailed
-from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
 from src.storage import repo_llm, repo_projects, repo_speakers, repo_utterances
 
@@ -201,8 +200,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         log.info("纪要补跑：只生成简洁版 note=%s", note.id)
 
     def emit(ratio: float, detail: dict[str, Any]) -> None:
-        with contextlib.suppress(Exception):   # 进度事件失败不能拖垮纪要作业
-            ctx.bus.publish(make_event(ctx.project_id, ctx.task_id, STAGE_NOTES, ratio, detail))
+        ctx.report(STAGE_NOTES, ratio, detail)
 
     emit(0.05, {"stage": "prepare", "sentences": len(rows), "chars": chars,
                 "provider": provider.name, "kinds": [k.key for k in kinds]})

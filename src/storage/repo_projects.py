@@ -311,6 +311,34 @@ def latest_task(project_id: str) -> TaskRow | None:
     return TaskRow.from_row(r) if r else None
 
 
+def latest_task_of_kind(project_id: str, kind: str) -> TaskRow | None:
+    """某类作业在工程里的最新一条；rowid 兜底同一秒入队的排序。"""
+
+    from src.storage import db
+
+    r = db.query_one(
+        """SELECT * FROM tasks
+            WHERE project_id=? AND kind=?
+            ORDER BY started_at DESC, rowid DESC LIMIT 1""",
+        (project_id, str(kind)),
+    )
+    return TaskRow.from_row(r) if r else None
+
+
+def running_tasks(kind: str) -> list[TaskRow]:
+    """指定类型的排队/执行中任务，供跨工程作业看板恢复首屏。"""
+
+    from src.storage import db
+
+    rows = db.query(
+        """SELECT * FROM tasks
+            WHERE kind=? AND status=?
+            ORDER BY started_at ASC, rowid ASC""",
+        (str(kind), TaskStatus.RUNNING.value),
+    )
+    return [TaskRow.from_row(r) for r in rows]
+
+
 def update_task(tid: str, **fields: Any) -> None:
     from src.storage import db
 

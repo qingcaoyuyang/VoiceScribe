@@ -744,6 +744,35 @@ def test_a2_translation_ui_and_keyboard_audit_contract() -> None:
     assert "纯语气词" in project and "跳过模型翻译" in project
 
 
+def test_background_job_progress_contract() -> None:
+    """翻译/纪要/画像使用统一真实进度卡；翻译不可取消，完成后自动隐藏并刷新。"""
+
+    project_html = (WEB / "project.html").read_text(encoding="utf-8")
+    speakers_html = (WEB / "speakers.html").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    speakers = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    progress = (WEB / "js" / "progress.js").read_text(encoding="utf-8")
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="project-jobs"' in project_html
+    assert 'id="profile-jobs"' in speakers_html
+    assert "createJobStack" in project and "createJobStack" in speakers
+    assert 'kinds: ["translation", "notes"]' in project
+    assert 'kinds: ["profile"]' in speakers
+    assert "translation: {" in progress and "cancellable: false" in progress
+    assert "function animate()" in progress and "requestAnimationFrame(animate)" in progress
+    assert "job-finish" in progress and "onComplete(kind, state.task)" in progress
+    assert "taskId" in progress and "VS.task(taskId)" in progress
+    assert "task: (tid) => api.get(`/api/tasks/${tid}`)" in api
+    assert "regenerate: forceRegenerate" in project
+    assert "重新生成（覆盖现有译文）" in project
+    assert "翻译过程中不刷新" in project
+    assert "waitTask(r.task_id, 1800)" not in project, "翻译过程中不得轮询后反复刷新页面"
+    assert "onBackgroundJobComplete" in project and '"translation"' in project
+    assert ".job-card" in css and "@keyframes job-in" in css
+
+
 def test_raw_group_color_is_single_source_of_truth() -> None:
     """bug1：逐字稿行色与右侧说话人卡片色必须同源，不许再各写一份「10 色循环」。
 

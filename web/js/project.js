@@ -17,7 +17,7 @@ import {
   costVisible, cssColor, initChrome, pidFromUrl, toast, toastError,
 } from "./api.js";
 import { createPlayer } from "./player.js";
-import { createProgressPanel } from "./progress.js";
+import { createJobStack, createProgressPanel } from "./progress.js";
 import { createTranscript } from "./transcript.js";
 import { openSpeakerDialog, openTextDialog, openUttDialog, paletteColorAt } from "./annotate.js";
 import { openMatchAnalysisDialog, openMatchesDialog } from "./match_ui.js";
@@ -69,6 +69,8 @@ const S = {
   player: null,
   list: null,
   progressPanel: null,
+  jobStack: null,
+  notesOpen: false,
   undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
   costs: null,           // 成本看板（T-143）：本月 AI 花费与预算，用于顶部超预算提示
   panelHost: null,       // 分离质检 / 工程信息弹窗开着时记 {kind, el}：面板里的动作（复核错分 /
@@ -757,6 +759,16 @@ function renderHeader() {
   }
 }
 
+async function onBackgroundJobComplete(kind) {
+  if (kind === "translation") {
+    toast("双语翻译已完成，逐字稿已刷新", "ok", 5000);
+    await reload();
+    return;
+  }
+  // 纪要弹窗自己会刷新当前版；弹窗没开时重拉工程页，让下次打开直接看到新版本。
+  if (kind === "notes" && !S.notesOpen) await reload();
+}
+
 function translationInfo() {
   return {
     ...(S.project?.translation || {}),
@@ -1220,11 +1232,10 @@ function openNextPendingCard() {
 /** 等一个纯本地作业跑到终态（复核是秒级任务，用轮询比 SSE 简单）。 */
 async function waitTask(tid, tries = 75) {
   for (let i = 0; i < tries; i += 1) {
-    const snap = await VS.progress(PID).catch(() => null);
-    const t = snap && snap.task;
+    const t = await VS.task(tid).catch(() => null);
     // 后端 TaskStatus 的终态是 succeeded / failed / cancelled（src/constants.py），
     // 写成 "done" 会让成功的复核被误判成「没跑完」。
-    if (t && t.id === tid && ["succeeded", "failed", "cancelled"].includes(t.status)) return snap;
+    if (t && ["succeeded", "failed", "cancelled"].includes(t.status)) return { task: t };
     await new Promise((r) => setTimeout(r, 400));
   }
   return null;
@@ -1848,8 +1859,8 @@ async function openTranslationDialog() {
     [el("span", { text: "正在做只读预检…" })]);
   const body = el("div", {}, [
     el("p", { class: "small muted", style: { marginTop: 0 },
-      text: "开启后，模型会逐句翻译当前逐字稿；已有成功译文不会重复计费，"
-        + "改动原文只会让那一句重新翻译。下面先展示只读预估，不会自动调用模型。" }),
+      text: "开启后按句翻译当前逐字稿，工程页顶部会显示真实进度；翻译过程中不刷新"
+        + "逐字稿，全部完成后再一次性展示。已有成功译文不会重复计费。" }),
     el("label", { class: "field" }, [
       el("span", { text: "目标语言（默认英语）" }),
       langSel,
@@ -1859,8 +1870,13 @@ async function openTranslationDialog() {
       text: "展示方式（双语对照 / 仅展示第二语言）在设置 → 外观与界面中调整。" }),
   ]);
   let estimate = null;
+  let forceRegenerate = false;
   let d = null;
   const btnRun = el("button", { class: "btn primary", type: "button", text: "开始翻译" });
+  const btnRegen = el("button", {
+    class: "btn ghost", type: "button", text: "重新生成（覆盖现有译文）",
+    style: { display: "none" },
+  });
   const btnCancel = el("button", { class: "btn ghost", type: "button", text: "取消",
     onclick: () => d && d.close() });
   const btnDisable = info.enabled
@@ -1871,10 +1887,12 @@ async function openTranslationDialog() {
     btnRun.disabled = true;
     status.replaceChildren(el("span", { class: "muted", text: "正在做只读预检…" }));
     try {
-      estimate = await VS.translationEstimate(PID, langSel.value);
+      estimate = await VS.translationEstimate(PID, langSel.value, "", forceRegenerate);
       const c = estimate.cost_estimate || {};
       const eng = estimate.engine || {};
       const n = Number(estimate.items || 0);
+      const summary = estimate.summary || {};
+      const completed = Number(summary.ok || 0) + Number(summary.skipped || 0);
       const cost = c.priced
         ? "预计 ¥" + Number(c.min_yuan || 0).toFixed(3) + "–" +
           Number(c.max_yuan || 0).toFixed(3) + "（约 " + Number(c.call_count || 0) + " 批调用）"
@@ -1886,11 +1904,18 @@ async function openTranslationDialog() {
             : "；本任务不回退，失败句会保留原文并可重试")
         : "翻译引擎：未配置";
       status.replaceChildren(...[
+        forceRegenerate
+          ? el("div", { class: "tag warn",
+            text: "重新生成会逐句覆盖当前语言的全部已有译文" })
+          : null,
         el("div", { text: translationStatsText(estimate.summary) }),
         el("div", { class: "small muted", style: { marginTop: "4px" }, text: engineLine }),
         el("div", { class: "small muted", style: { marginTop: "4px" }, text: cost }),
         el("div", { class: "xs muted", style: { marginTop: "4px" },
-          text: n
+          text: forceRegenerate
+            ? "本次将重新翻译 " + n + " 句，约 " + Number(estimate.chars || 0)
+              + " 字；旧译文在新结果成功前仍保留在数据库中。"
+            : n
             ? "本次需要翻译或补译 " + n + " 句，约 " + Number(estimate.chars || 0) + " 字。"
             : "当前语言没有缺口，保存后即可按设置中的展示方式查看。" }),
         Number(estimate.filler_items || 0)
@@ -1898,10 +1923,16 @@ async function openTranslationDialog() {
             text: "另有 " + Number(estimate.filler_items) + " 句纯语气词，将弱化显示并跳过模型翻译。" })
           : null,
       ].filter(Boolean));
-      btnRun.textContent = n
-        ? (info.enabled ? "补译 " + n + " 句" : "开启并翻译 " + n + " 句")
-        : (info.enabled ? "保存当前语言" : "开启双语");
-      btnRun.disabled = false;
+      btnRegen.style.display = info.enabled && completed > 0 && !forceRegenerate ? "" : "none";
+      if (!n) {
+        btnRun.textContent = info.enabled ? "当前语言已完整" : "开启双语";
+        btnRun.disabled = info.enabled;
+      } else {
+        btnRun.textContent = forceRegenerate
+          ? "确认重新生成 " + n + " 句"
+          : info.enabled ? "补译 " + n + " 句" : "开启并翻译 " + n + " 句";
+        btnRun.disabled = false;
+      }
     } catch (err) {
       estimate = null;
       status.replaceChildren(el("span", { style: { color: "var(--bad)" },
@@ -1911,15 +1942,34 @@ async function openTranslationDialog() {
     }
   }
 
-  langSel.addEventListener("change", refresh);
+  langSel.addEventListener("change", () => {
+    forceRegenerate = false;
+    refresh();
+  });
+  btnRegen.addEventListener("click", async () => {
+    forceRegenerate = true;
+    btnRegen.style.display = "none";
+    await refresh();
+  });
   btnRun.addEventListener("click", async () => {
     if (!estimate) return;
+    const n = Number(estimate.items || 0);
+    const cost = estimate.cost_estimate || {};
+    if (forceRegenerate && !window.confirm(
+      "重新生成会重新调用翻译引擎，并逐句覆盖当前语言的 " + n + " 句旧译文。\n\n"
+      + (cost.priced
+        ? "预计 ¥" + Number(cost.min_yuan || 0).toFixed(3) + "–"
+          + Number(cost.max_yuan || 0).toFixed(3)
+        : "费用以实际调用记录为准")
+      + "\n\n继续？",
+    )) return;
     btnRun.disabled = true;
     btnRun.textContent = "提交中…";
     try {
       const r = await VS.startTranslation(PID, {
         lang: langSel.value,
         confirm: true,
+        regenerate: forceRegenerate,
       });
       d.close();
       if (!r.task_id) {
@@ -1927,17 +1977,20 @@ async function openTranslationDialog() {
         await reload();
         return;
       }
-      toast("已提交双语翻译，正在后台处理…", "info", 4000);
-      const snap = await waitTask(r.task_id, 1800);
-      const task = snap && snap.task;
-      if (task && task.status === "succeeded") {
-        toast("双语翻译完成", "ok");
-      } else if (task) {
-        toast(task.error || "翻译没有完成，可在工程页重试失败项", "error", 7000);
-      } else {
-        toast("翻译仍在后台运行，可稍后刷新查看", "info", 5000);
+      // 运行中不重载逐字稿：页面顶部任务卡实时显示按句进度，完成后统一刷新一次。
+      const translation = { enabled: true, lang: r.lang || langSel.value,
+        display_mode: translationInfo().display_mode || "bilingual" };
+      if (S.project) S.project.translation = { ...(S.project.translation || {}), ...translation };
+      if (S.transcript?.project) {
+        S.transcript.project.translation = {
+          ...(S.transcript.project.translation || {}), ...translation,
+        };
       }
-      await reload();
+      renderTranslationButton();
+      toast(forceRegenerate
+        ? "已提交重新生成，将逐句覆盖旧译文；工程页顶部可看进度"
+        : "已提交双语翻译，工程页顶部可看逐句进度", "info", 5200);
+      S.jobStack?.refresh();
     } catch (err) {
       toastError(err);
     } finally {
@@ -1950,7 +2003,7 @@ async function openTranslationDialog() {
       try {
         await VS.disableTranslation(PID);
         d.close();
-        toast("已关闭双语展示，已有译文仍保留；重新开启不会重复翻译", "ok", 5000);
+        toast("已关闭双语展示，已有译文仍保留；正在运行的翻译会继续完成", "ok", 5600);
         await reload();
       } catch (err) {
         toastError(err);
@@ -1961,7 +2014,7 @@ async function openTranslationDialog() {
   }
 
   d = dialog("双语逐字稿", body, {
-    footer: [btnCancel, btnDisable, btnRun].filter(Boolean),
+    footer: [btnCancel, btnDisable, btnRegen, btnRun].filter(Boolean),
   });
   await refresh();
   return d;
@@ -2265,6 +2318,7 @@ function mdToNode(md) {
 }
 
 async function openNotesDialog() {
+  S.notesOpen = true;
   const listHost = el("div", {});
   const viewHost = el("div", { style: { marginTop: "10px" } });
   const status = el("div", { class: "small muted", style: { marginTop: "6px" } });
@@ -2283,6 +2337,7 @@ async function openNotesDialog() {
   const btnExport = el("button", { class: "btn ghost", text: "导出 docx…" });
   const d = dialog("会议纪要", body, {
     wide: true,
+    onClose: () => { S.notesOpen = false; },
     footer: [el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }),
              btnExport, modelSel, btnNew],
   });
@@ -2586,6 +2641,7 @@ async function openNotesDialog() {
         text: "已提交（" + pick + "），正在生成…（长会议要分段跑，可能要一两分钟）" }));
       const r = await VS.createNote(PID,
         modelSel.hidden || !modelSel.value ? {} : { provider_id: modelSel.value });
+      S.jobStack?.refresh();
       const est = r.cost_estimate || {};
       const estText = est.priced
         ? "预计 ¥" + Number(est.min_yuan || 0).toFixed(3) + "–" +
@@ -2671,9 +2727,15 @@ async function main() {
     const ae = document.activeElement;
     if (ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.isContentEditable)) return;
     try { await loadAll({ keepScroll: true }); } catch { /* 重拉失败就维持现状 */ }
+    S.jobStack?.refresh();
   });
   try {
     await loadAll();
+    S.jobStack = createJobStack(byId("project-jobs"), PID, {
+      kinds: ["translation", "notes"],
+      onComplete: onBackgroundJobComplete,
+    });
+    await S.jobStack.start();
     if (S.project.status === "processing" || S.project.status === "created") {
       // 处理中：逐字稿还没有，等终态后自动重拉（progress 面板的 onTerminal）
       toast("正在处理，完成后会自动加载逐字稿", "info");

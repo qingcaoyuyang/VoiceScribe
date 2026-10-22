@@ -614,6 +614,28 @@ def test_overview_route_lists_state_and_labels(api: TestClient, s7_env: dict[str
     assert got["summary"]["total"] == 2
 
 
+def test_overview_route_lists_active_profile_jobs(
+    api: TestClient, s7_env: dict[str, Any]
+) -> None:
+    """画像进度挂在声纹库页：总览接口必须给出活动任务及其 anchor 工程。"""
+
+    sid = _attribution(s7_env, name="画像进度", raw=RAW_MAIN)
+    tid = new_id()
+    repo_projects.create_task(
+        tid=tid,
+        project_id=s7_env["pid"],
+        stage=STAGE_PROFILE,
+        kind=TaskKind.PROFILE.value,
+        ref_id=sid,
+    )
+    data = api.get("/api/profiles/overview").json()["data"]
+    assert len(data["active_jobs"]) == 1
+    job = data["active_jobs"][0]
+    assert job["id"] == tid and job["kind"] == "profile"
+    assert job["project_id"] == s7_env["pid"]
+    assert job["ref_id"] == sid and job["status"] == "running"
+
+
 def test_sync_route_enqueues_and_audits(
     api: TestClient, s7_env: dict[str, Any], llm_transport: Callable[[Any], None]
 ) -> None:

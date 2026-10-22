@@ -10,6 +10,7 @@ asyncio 内嵌队列，不引入 Celery/Redis（N6/H7）。默认串行 1 个工
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -92,10 +93,33 @@ class TaskContext:
     cancelled: bool = False
     emitted_cost: float = 0.0
     app_state: Any = None             # AppState：复用已加载的声纹提取器单例（避免重复加载模型）
+    on_progress: Callable[[int, float, dict[str, Any]], None] | None = None
+    reported_ratio: float = 0.0       # 作业进度只前进；自动重试不能让百分比回退
 
     @property
     def duration_ms(self) -> int:
         return int(self.audio_info.get("duration_ms") or 0)
+
+    def report(self, stage: int, ratio: float, detail: dict[str, Any] | None = None) -> None:
+        """报告可落库的作业进度。
+
+        编排器执行时走 `_emit()`，事件与 `tasks.progress` 同时更新；单测/CLI 裸跑
+        没有编排器回调时仍发 SSE，保持原有可观察性。
+        """
+
+        payload = detail or {}
+        # 纪要/画像的自动重试会从 prepare/map 重新走一遍。前端虽然会取最大值，
+        # 但 tasks.progress 若回退，用户中途刷新页面就会看到百分比倒退。
+        ratio = max(self.reported_ratio, min(1.0, max(0.0, float(ratio))))
+        self.reported_ratio = ratio
+        try:
+            if self.on_progress is not None:
+                self.on_progress(stage, ratio, payload)
+                return
+            self.bus.publish(make_event(self.project_id, self.task_id, stage, ratio, payload))
+        except Exception as exc:
+            # 进度是辅助信号，不能反过来拖垮一次已经付费的生成作业。
+            log.warning("进度事件发送失败 task=%s：%s", self.task_id, exc)
 
 
 def hydrate_resume_ctx(ctx: TaskContext, row: Any, proj: Any) -> None:
@@ -139,6 +163,7 @@ class TaskOrchestrator:
         self.app = app_state
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._cancelled: set[str] = set()
+        self._queued_tasks: set[str] = set()
         self._no_cloud: set[str] = set()
         self._shutdown = asyncio.Event()
         self._running_tasks: dict[str, str] = {}   # project_id -> task_id
@@ -196,6 +221,7 @@ class TaskOrchestrator:
             repo_projects.update_task(tid, asr_task_id=asr_task_id, tos_key=tos_key)
         if no_cloud:
             self._no_cloud.add(tid)
+        self._queued_tasks.add(tid)
         await self._queue.put(tid)
         log.info("任务入队 project=%s task=%s from_stage=%d no_cloud=%s",
                  project_id, tid, from_stage, no_cloud)
@@ -240,6 +266,9 @@ class TaskOrchestrator:
         row = repo_projects.get_task(task_id)
         if row is None:
             return False
+        if str(row.kind or "") == TaskKind.TRANSLATION.value:
+            log.info("翻译作业开始后不可取消 task=%s", task_id)
+            return False
         # 已终态（succeeded / failed / cancelled / interrupted）没有可取消的东西：
         # 返回 False 让前端说实话，别弹「已请求取消」却什么也没发生。
         # 队列中与执行中的任务在库里都是 running（见 repo_projects.create_task），同一分支覆盖。
@@ -256,27 +285,51 @@ class TaskOrchestrator:
         task = repo_projects.latest_task(project_id)
         last = self.bus.last(project_id)
         proj = repo_projects.get_project(project_id)
+        jobs = {
+            kind: self.task_view(job)
+            for kind in (
+                TaskKind.PIPELINE.value,
+                TaskKind.TRANSLATION.value,
+                TaskKind.NOTES.value,
+                TaskKind.PROFILE.value,
+                TaskKind.RECHECK.value,
+            )
+            if (job := repo_projects.latest_task_of_kind(project_id, kind)) is not None
+        }
         return {
             "project_id": project_id,
             "project_status": proj.status if proj else None,
-            "task": (
-                {
-                    "id": task.id,
-                    "stage": task.stage,
-                    "stage_label": task.stage_label,
-                    "progress": task.progress,
-                    "status": task.status,
-                    "error_code": task.error_code,
-                    "error": task.error,
-                   "poll_count": task.poll_count,
-                    "kind": task.kind,
-                   "started_at": task.started_at,
-                }
-                if task
-                else None
-            ),
+            "task": self.task_view(task) if task else None,
+            "jobs": jobs,
             "last_event": last.to_dict() if last else None,
             "queue_size": self._queue.qsize(),
+        }
+
+    def task_view(self, task: repo_projects.TaskRow) -> dict[str, Any]:
+        """任务接口与前端进度卡共用的单一字段口径。"""
+
+        queued = task.id in self._queued_tasks and task.status == TaskStatus.RUNNING.value
+        return {
+            "id": task.id,
+            "project_id": task.project_id,
+            "stage": task.stage,
+            "stage_label": task.stage_label,
+            "progress": task.progress,
+            "status": task.status,
+            "execution_state": (
+                "queued"
+                if queued
+                else "running"
+                if task.status == TaskStatus.RUNNING.value
+                else "finished"
+            ),
+            "kind": task.kind,
+            "ref_id": task.ref_id,
+            "error_code": task.error_code,
+            "error": task.error,
+            "poll_count": task.poll_count,
+            "started_at": task.started_at,
+            "finished_at": task.finished_at,
         }
 
     def snapshot_all(self) -> dict[str, Any]:
@@ -342,6 +395,7 @@ class TaskOrchestrator:
             repo_projects.set_status(row.project_id, "failed", error=err.message, last_stage=row.stage)
 
     async def _execute(self, task_id: str) -> None:
+        self._queued_tasks.discard(task_id)
         row = repo_projects.get_task(task_id)
         if row is None or row.status != TaskStatus.RUNNING.value:
             return  # 已被 cancel 或不存在
@@ -362,6 +416,7 @@ class TaskOrchestrator:
             no_cloud=task_id in self._no_cloud,
             app_state=self.app,
         )
+        ctx.on_progress = lambda stage, ratio, detail: self._emit(ctx, stage, ratio, detail)
         self._running_tasks[project_id] = task_id
         # T-115 场景预设：工程标了场景就用场景阈值覆盖三档认名松紧（未标 → 原样，TC-124）
         ctx.settings = apply_scene(ctx.settings, proj.scene)
@@ -544,15 +599,18 @@ class TaskOrchestrator:
         repo_projects.finish_task(
             ctx.task_id, TaskStatus.FAILED, error_code=str(err.error_code), error=err.message
         )
+        task = repo_projects.get_task(ctx.task_id)
+        ratio = float(task.progress) if task is not None else 0.0
         self._emit(
             ctx,
             stage,
-            0.0,
+            ratio,
             {
                 "failed": True,
                 "error_code": str(err.error_code),
                 "message": err.message,
                 "retryable": err.retryable,
+                **err.detail,
             },
         )
 

@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import datetime
 from typing import Any
 
@@ -22,7 +21,6 @@ from src.llm.client import ChatResult, chat
 from src.llm.registry import resolve
 from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, ProfileFailed
-from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
 from src.profile import axes, mbti, prompts, stats
 from src.storage import (
@@ -234,8 +232,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     name = str(speaker.name)
 
     def emit(ratio: float, detail: dict[str, Any]) -> None:
-        with contextlib.suppress(Exception):   # 进度事件失败不能拖垮画像作业
-            ctx.bus.publish(make_event(ctx.project_id, ctx.task_id, STAGE_PROFILE, ratio, detail))
+        ctx.report(STAGE_PROFILE, ratio, detail)
 
     by_project = _group_by_project(sid)
     name_of = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}

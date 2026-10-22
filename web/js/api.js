@@ -235,9 +235,10 @@ export const VS = {
   exportTranscript: (pid, fmt) =>
     downloadFile(`/api/projects/${pid}/export/transcript.${fmt}`, `transcript.${fmt}`),
   /** 双语逐字稿：预检只读、确认后才入队；历史成功译文不会重复计费。 */
-  translationEstimate: (pid, lang = "en", providerId = "") => {
+  translationEstimate: (pid, lang = "en", providerId = "", regenerate = false) => {
     const q = new URLSearchParams({ lang });
     if (providerId) q.set("provider_id", providerId);
+    if (regenerate) q.set("regenerate", "true");
     return api.get(`/api/projects/${pid}/translation/estimate?${q}`);
   },
   startTranslation: (pid, body) =>
@@ -345,6 +346,7 @@ export const VS = {
   profileSync: (body = {}) => api.post("/api/profiles/sync", body),
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
+  task: (tid) => api.get(`/api/tasks/${tid}`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),
   cancelTask: (tid) => api.post(`/api/tasks/${tid}/cancel`, {}),
   eventsUrl: (pid) => `/api/projects/${pid}/events`,
@@ -595,6 +597,7 @@ export const STAGE_LABELS = {
   101: "生成纪要",
   102: "分离复核",
   103: "生成画像",
+  104: "翻译逐字稿",
 };
 
 export function el(tag, attrs = {}, children = []) {

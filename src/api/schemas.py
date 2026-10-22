@@ -294,6 +294,7 @@ class TranslationBody(BaseModel):
     lang: str = Field(default="en", pattern="^[a-z]{2}(-[A-Za-z]{2,4})?$")
     provider_id: str | None = None
     confirm: bool = False
+    regenerate: bool = False
 
 
 class EmptyProjectBody(BaseModel):

@@ -22,7 +22,7 @@ from src.pipeline.errors import InvalidRequest, SpeakerNotFound
 from src.profile import runner as profile_runner
 from src.profile import sync as profile_sync
 from src.state import AppState
-from src.storage import repo_audit, repo_profiles, repo_speakers
+from src.storage import repo_audit, repo_profiles, repo_projects, repo_speakers
 from src.storage.files import profile_md
 
 log = get_logger(__name__)
@@ -202,9 +202,13 @@ async def profiles_overview(request: Request, include_archived: bool = False) ->
     回答用户最常问的两句：**谁的画像还没做**、**为什么说它过期了**。纯本地计算，零费用。
     """
 
-    vs(request)
+    st = vs(request)
     data = profile_sync.overview(include_archived=include_archived)
     data["state_labels"] = profile_sync.STATE_LABEL
+    data["active_jobs"] = [
+        st.orchestrator.task_view(row)
+        for row in repo_projects.running_tasks(TaskKind.PROFILE.value)
+    ]
     return ok(data)
 
 

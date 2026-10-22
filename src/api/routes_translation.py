@@ -13,6 +13,7 @@ from src.pipeline.errors import InvalidRequest, ProjectNotFound
 from src.state import AppState
 from src.storage import repo_projects, repo_translations
 from src.translation import engine, runner, volc_mt
+from src.translation.fillers import is_filler
 from src.translation.prompts import LANGUAGES
 
 log = get_logger(__name__)
@@ -41,10 +42,16 @@ def _estimate(
     pid: str,
     lang: str,
     provider_id: str | None,
+    *,
+    regenerate: bool = False,
 ) -> tuple[dict[str, Any], list[Any], list[Any], engine.TranslationPlan]:
     proj = _project(pid)
     plan = engine.build_plan(st.settings, provider_id)
     all_rows, pending, fillers = runner.translation_candidates(pid, lang)
+    if regenerate:
+        # 只读预检不能改库：按「所有非语气词都会重新翻译」在内存里重建集合。
+        pending = [row for row in all_rows if not is_filler(row.text)]
+        fillers = [row for row in all_rows if is_filler(row.text)]
     cost = _cost_estimate(plan, pending)
     summary = repo_translations.summary(pid, lang)
     provider_view = None
@@ -64,8 +71,9 @@ def _estimate(
         "total": len(all_rows),
         "items": len(pending),
         "filler_items": len(fillers),
-        "skipped": len(all_rows) - len(pending) - len(fillers),
+        "skipped": 0 if regenerate else len(all_rows) - len(pending) - len(fillers),
         "chars": sum(len(r.text) for r in pending),
+        "regenerate": regenerate,
         "summary": summary,
         "engine": engine.view(plan),
         "provider": provider_view,
@@ -120,12 +128,13 @@ async def estimate_translation(
     pid: str,
     lang: str = "en",
     provider_id: str | None = None,
+    regenerate: bool = False,
 ) -> dict[str, Any]:
     """免费、只读：展示将补多少句、大约几次调用与金额区间。"""
 
     code = _lang_or_400(lang)
     data, _pending, _fillers, _plan = _estimate(
-        vs(request), pid, code, provider_id
+        vs(request), pid, code, provider_id, regenerate=regenerate
     )
     return ok(data)
 
@@ -138,7 +147,12 @@ async def start_translation(
 
     st = vs(request)
     lang = _lang_or_400(body.lang)
-    data, pending, fillers, plan = _estimate(st, pid, lang, body.provider_id)
+    current = repo_projects.latest_task_of_kind(pid, TaskKind.TRANSLATION.value)
+    if current is not None and current.status == "running":
+        raise InvalidRequest("这个工程的翻译作业正在进行，请稍后再看结果")
+    data, pending, fillers, plan = _estimate(
+        st, pid, lang, body.provider_id, regenerate=body.regenerate
+    )
     if not pending:
         runner.mark_fillers_skipped(pid, lang, fillers)
         repo_projects.update_project(
@@ -160,14 +174,9 @@ async def start_translation(
             detail={"estimate": data},
         )
 
-    latest = repo_projects.latest_task(pid)
-    if (
-        latest is not None
-        and latest.kind == TaskKind.TRANSLATION.value
-        and latest.status == "running"
-    ):
-        raise InvalidRequest("这个工程的翻译作业正在进行，请稍后再看结果")
-
+    if body.regenerate:
+        repo_translations.mark_all_stale(pid, lang)
+        data["summary"] = repo_translations.summary(pid, lang)
     repo_projects.update_project(
         pid, translation_enabled=True, translation_lang=lang
     )
@@ -175,14 +184,15 @@ async def start_translation(
         pid, kind=TaskKind.TRANSLATION.value, ref_id=plan.ref_id
     )
     log.info(
-        "翻译入队 project=%s lang=%s items=%d engine=%s ref=%s task=%s",
-        pid, lang, len(pending), plan.primary, plan.ref_id, tid,
+        "翻译入队 project=%s lang=%s items=%d engine=%s ref=%s task=%s regenerate=%s",
+        pid, lang, len(pending), plan.primary, plan.ref_id, tid, body.regenerate,
     )
     return ok({
         "task_id": tid,
         "lang": lang,
         "enabled": True,
         "already_complete": False,
+        "regenerate": body.regenerate,
         "engine": engine.view(plan),
         "status": data["summary"],
         "cost_estimate": data["cost_estimate"],

@@ -14,9 +14,13 @@ import { VS, dialog, el, fmtClock, fmtDate, fmtDur, initChrome, qs, toast, toast
          costVisible, cssColor } from "./api.js";
 import { COLOR_CHOICES, dupSpeakerHint, findDupSpeaker, invalidateTags, loadTags,
          speakerAttrInputs, tagPicker, suggestColor } from "./annotate.js";
+import { createJobStack } from "./progress.js";
 
 const byId = (id) => document.getElementById(id);
-const S = { items: [], showArchived: false, overview: null, tags: [], tagFilter: "" };
+const S = {
+  items: [], showArchived: false, overview: null, tags: [], tagFilter: "",
+  profileJobStacks: new Map(),
+};
 
 // ---------------- 加载与渲染 ----------------
 
@@ -44,6 +48,46 @@ async function refresh({ silent = false } = {}) {
     S.overview = null;
   }
   renderOverview();
+  renderProfileJobs();
+}
+
+/** 画像跨工程，进度统一挂在声纹库页；每个活动作业只订阅它自己的 anchor 工程。 */
+function renderProfileJobs() {
+  const host = byId("profile-jobs");
+  if (!host) return;
+  const jobs = (S.overview && S.overview.active_jobs) || [];
+  const wanted = new Set(jobs.map((job) => String(job.id)));
+  for (const [id, entry] of S.profileJobStacks) {
+    if (wanted.has(id)) continue;
+    entry.stack.destroy();
+    entry.host.remove();
+    S.profileJobStacks.delete(id);
+  }
+  for (const job of jobs) {
+    const id = String(job.id);
+    const existing = S.profileJobStacks.get(id);
+    if (existing) {
+      existing.stack.refresh();
+      continue;
+    }
+    const cardHost = el("div");
+    host.appendChild(cardHost);
+    const stack = createJobStack(cardHost, job.project_id, {
+      kinds: ["profile"],
+      taskId: id,
+      onComplete: () => refresh({ silent: true }),
+    });
+    S.profileJobStacks.set(id, { stack, host: cardHost });
+    stack.start();
+  }
+  host.classList.toggle("hidden", jobs.length === 0);
+}
+
+async function syncProfileJobs() {
+  try {
+    S.overview = await VS.profileOverview(S.showArchived);
+    renderProfileJobs();
+  } catch { /* 顶部任务卡失败不影响画像弹窗本身 */ }
 }
 
 /** 标签筛选条：库大了之后「翻十几屏找一个人」是主要痛点，标签就是索引。 */
@@ -441,6 +485,7 @@ async function detail(sid) {
  */
 function openProfileDialog(s) {
   const host = el("div", {}, [el("div", { class: "small muted pulse", text: "读取中…" })]);
+  const jobHost = el("div", { class: "job-stack hidden", style: { marginTop: "10px" } });
   const status = el("div", { class: "small muted", style: { marginTop: "8px" } });
   const modelSel = el("select", { hidden: true,
     title: "这次生成用哪个模型；默认 = 设置里带「默认」标签的那个" });
@@ -449,13 +494,15 @@ function openProfileDialog(s) {
       text: "画像 = 本地统计（免费、可核对）+ 大模型对这个人发言文本的归纳。" +
             "金句是原文逐字摘录，点「回听」就能听到当时那句话。每次重新生成都会新增一版，" +
             "已沉淀的金句会保留下来 —— 越攒越多。" }),
-    host, status,
+    host, jobHost, status,
   ]);
   const btnGen = el("button", { class: "btn primary", text: "生成画像" });
   const btnMd = el("button", { class: "btn ghost", text: "下载 md", hidden: true });
   const btnCalls = el("button", { class: "btn ghost", text: "AI 交互记录", hidden: true });
+  let dialogJobStack = null;
   const d = dialog(s.name + " · 人物画像", body, {
     wide: true,
+    onClose: () => { if (dialogJobStack) dialogJobStack.destroy(); },
     footer: [el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }),
              btnCalls, btnMd, modelSel, btnGen],
   });
@@ -1115,7 +1162,7 @@ function openProfileDialog(s) {
   };
 
   /** 等这一次生成落定：generation 前进 = 成功；status=failed = 失败。 */
-  const waitProfile = async (before, taskId, anchorPid) => {
+  const waitProfile = async (before, taskId) => {
     for (let i = 0; i < 240; i++) {
       await new Promise((r) => setTimeout(r, 1500));
       let v2;
@@ -1123,9 +1170,8 @@ function openProfileDialog(s) {
       if (v2.status === "failed") return { failed: true, view: v2 };
       if ((v2.generation || 0) > before) return { view: v2 };
       try {
-        const snap = await VS.progress(anchorPid);
-        const t = snap && snap.task;
-        if (t && t.id === taskId && t.status === "failed") return { failed: true, view: v2 };
+        const t = await VS.task(taskId);
+        if (t && t.status === "failed") return { failed: true, view: v2 };
       } catch { /* 进度只是锦上添花，拿不到就算了 */ }
     }
     return null;
@@ -1144,13 +1190,22 @@ function openProfileDialog(s) {
     try {
       const r = await VS.createProfile(s.id,
         modelSel.hidden || !modelSel.value ? {} : { provider_id: modelSel.value });
-      const got = await waitProfile(before, r.task_id, r.project_id);
+      if (dialogJobStack) dialogJobStack.destroy();
+      dialogJobStack = createJobStack(jobHost, r.project_id, {
+        kinds: ["profile"],
+        taskId: r.task_id,
+        onComplete: async () => { await syncProfileJobs(); await refresh(true); },
+      });
+      await dialogJobStack.start();
+      await syncProfileJobs();
+      const got = await waitProfile(before, r.task_id);
       if (!got) throw new Error("生成超时，可到「设置 → AI 交互记录」看调用过程");
       if (got.failed) throw new Error("这次生成失败，原因见「AI 交互记录」");
       status.replaceChildren(el("span", { class: "small",
         text: "第 " + got.view.generation + " 版已生成，md 已存入本地画像目录" }));
       toast("画像已更新（v" + got.view.generation + "）", "ok");
       render(got.view);
+      await syncProfileJobs();
     } catch (err) {
       status.replaceChildren(el("span", { class: "small", style: { color: "var(--bad)" },
         text: String((err && err.message) || err) }));

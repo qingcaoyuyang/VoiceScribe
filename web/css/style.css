@@ -466,6 +466,43 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .progress > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width 0.35s; }
 .progress.done > i { background: var(--ok); }
 .progress.failed > i { background: var(--bad); }
+.job-stack { display: grid; gap: 10px; }
+.job-card {
+  position: relative;
+  overflow: hidden;
+  border-left: 3px solid var(--accent);
+  background:
+    linear-gradient(110deg, var(--wash-accent-soft), transparent 58%),
+    var(--panel);
+  animation: job-in 0.22s ease-out both;
+}
+.job-card::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: linear-gradient(180deg, var(--accent), var(--accent-2));
+}
+.job-card.done { border-left-color: var(--ok); }
+.job-card.done::after { background: var(--ok); }
+.job-card.failed { border-left-color: var(--bad); }
+.job-card.failed::after { background: var(--bad); }
+.job-head { align-items: baseline; gap: 10px; }
+.job-head > strong { letter-spacing: 0.01em; }
+.job-pct { font-size: 18px; font-variant-numeric: tabular-nums; min-width: 48px; text-align: right; }
+.job-progress { height: 6px; margin: 9px 0 7px; }
+.job-detail { min-height: 18px; font-variant-numeric: tabular-nums; }
+.job-error { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.job-actions { margin-top: 8px; gap: 6px; }
+.job-actions:empty { display: none; }
+.job-finish { animation: job-out 0.36s ease-in forwards; }
+@keyframes job-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes job-out {
+  to { opacity: 0; transform: translateY(-3px); max-height: 0; margin: 0; padding-top: 0; padding-bottom: 0; }
+}
 .stage-steps { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 10px; }
 .stage-step { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--bg-soft); color: var(--muted); border: 1px solid transparent; }
 .stage-step.active { color: var(--stage-active-fg); background: var(--stage-active-bg); border-color: var(--stage-active-line); }

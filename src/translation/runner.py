@@ -7,8 +7,8 @@ source_hash 匹配当前原文的句子永不重复调用模型。一次调用�
 
 from __future__ import annotations
 
-import contextlib
 import json
+from collections.abc import Callable
 from typing import Any
 
 from src.constants import STAGE_TRANSLATION
@@ -17,7 +17,6 @@ from src.llm.client import ChatResult, chat
 from src.llm.cost import compute_cost_yuan
 from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, TranslationFailed
-from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
 from src.storage import repo_glossary, repo_projects, repo_translations, repo_utterances
 from src.translation import engine, prompts, volc_mt
@@ -181,15 +180,18 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         raise TranslationFailed(f"工程不存在：{ctx.project_id}")
     lang = project.translation_lang or "en"
     rows, pending, fillers = translation_candidates(ctx.project_id, lang)
-    skipped = len(rows) - len(pending) - len(fillers)
-    if not project.translation_enabled:
-        return {"lang": lang, "translated": 0, "failed": 0, "skipped": skipped,
-                "disabled": True}
-    skipped += mark_fillers_skipped(ctx.project_id, lang, fillers)
+    total = len(rows)
+    completed = len(rows) - len(pending) - len(fillers)
+    skipped = completed
+    # 关闭双语是关闭展示，不是取消已创建的翻译作业。即使任务排队期间用户关了
+    # 双语，这里也必须继续把已有任务跑完；否则「不能取消」只是一句空话。
+    filler_skipped = mark_fillers_skipped(ctx.project_id, lang, fillers)
+    skipped += filler_skipped
+    completed += filler_skipped
     if not pending:
         return {
             "lang": lang, "translated": 0, "failed": 0, "skipped": skipped,
-            "filler_skipped": len(fillers),
+            "filler_skipped": filler_skipped,
         }
 
     task = repo_projects.get_task(ctx.task_id)
@@ -208,17 +210,27 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
     fallback_attempted = 0
     fallback_succeeded = 0
 
-    def emit(done: int, total: int, detail: dict[str, Any]) -> None:
-        with contextlib.suppress(Exception):
-            ctx.bus.publish(make_event(
-                ctx.project_id,
-                ctx.task_id,
-                STAGE_TRANSLATION,
-                done / max(1, total),
-                detail,
-            ))
+    def advance() -> None:
+        nonlocal completed, translated
+        completed += 1
+        translated += 1
+        emit("translate")
 
-    emit(0, len(batches), {
+    def emit(stage: str, detail: dict[str, Any] | None = None) -> None:
+        payload = {
+            "stage": stage,
+            "lang": lang,
+            "sentences_done": completed,
+            "sentences_total": total,
+            "translated": translated,
+            "failed": failed,
+            "skipped": skipped,
+            "engine": plan.primary,
+            **(detail or {}),
+        }
+        ctx.report(STAGE_TRANSLATION, completed / max(1, total), payload)
+
+    emit("prepare", {
         "stage": "prepare", "lang": lang, "sentences": len(pending),
         "skipped": skipped,
         "engine": plan.primary,
@@ -237,7 +249,7 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 row.id, ctx.project_id, lang,
                 source_text=row.text, status="running",
             )
-        emit(no - 1, len(batches), {
+        emit("translate", {
             "stage": "translate", "batch": no, "total": len(batches),
             "sentences": len(batch), "engine": plan.primary,
         })
@@ -259,6 +271,8 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                         model=volc_mt.MODEL_NAME,
                     )
                     translated += 1
+                    completed += 1
+                    emit("translate")
                 else:
                     retry_rows.append(row)
                     retry_errors.append(
@@ -273,8 +287,8 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                     retry_rows,
                     provider=plan.fallback_provider,
                     glossary_terms=glossary_terms,
+                    on_success=advance,
                 )
-                translated += ok_count
                 failed += bad_count
                 fallback_succeeded += ok_count
             else:
@@ -289,21 +303,29 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
                 batch,
                 provider=plan.provider,
                 glossary_terms=glossary_terms,
+                on_success=advance,
             )
-            translated += ok_count
             failed += bad_count
 
-    emit(len(batches), len(batches), {
-        "stage": "done", "translated": translated, "failed": failed,
-        "skipped": skipped, "filler_skipped": len(fillers), "lang": lang,
+    emit("partial" if failed else "done", {
+        "translated": translated, "failed": failed,
+        "skipped": skipped, "filler_skipped": filler_skipped,
+        "lang": lang,
         "engine": plan.primary, "fallback_attempted": fallback_attempted,
         "fallback_succeeded": fallback_succeeded,
+        "ratio": round(completed / max(1, total), 4),
     })
     if failed:
         raise TranslationFailed(
             f"双语逐字稿已翻译 {translated} 句，失败 {failed} 句；"
             "成功译文已保留，可在工程页只重试失败项",
-            detail={"translated": translated, "failed": failed, "skipped": skipped},
+            detail={
+                "translated": translated,
+                "failed": failed,
+                "skipped": skipped,
+                "sentences_done": completed,
+                "sentences_total": total,
+            },
         )
     log.info(
         "翻译完成 project=%s lang=%s engine=%s translated=%d skipped=%d batches=%d "
@@ -376,6 +398,7 @@ async def _translate_with_llm(
     *,
     provider: Any,
     glossary_terms: list[str],
+    on_success: Callable[[], None] | None = None,
 ) -> tuple[int, int]:
     """用大模型翻译一组行；返回 (成功数, 失败数)，不因单批失败丢掉后续可用批次。"""
 
@@ -440,4 +463,6 @@ async def _translate_with_llm(
                 provider_id=provider.id, model=provider.model,
             )
             translated += 1
+            if on_success is not None:
+                on_success()
     return translated, failed

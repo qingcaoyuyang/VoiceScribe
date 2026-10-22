@@ -222,6 +222,27 @@ def mark_stale(utterance_id: str, source_text: str) -> int:
         return int(cur.rowcount or 0)
 
 
+def mark_all_stale(project_id: str, lang: str) -> int:
+    """重新生成前把当前工程当前语言全部标记为待覆盖。
+
+    只改状态、不删正文：新译文逐句成功后覆盖旧正文；即使任务中断，旧文本仍在
+    数据库里可追溯，但不会再被当成当前可用译文展示。
+    """
+
+    from src.storage import db
+
+    with db.transaction() as c:
+        cur = c.execute(
+            """UPDATE utterance_translations
+                  SET status='stale',
+                      error='重新生成：等待新译文覆盖',
+                      updated_at=?
+                WHERE project_id=? AND lang=? AND status<>'stale'""",
+            (now_sec(), project_id, lang),
+        )
+        return int(cur.rowcount or 0)
+
+
 def summary(project_id: str, lang: str) -> dict[str, int]:
     """按当前工程句子全集统计；没有译文行 = missing，而不是假装 pending。"""
 

@@ -72,6 +72,26 @@ def _stage_that_fails(
     return _run
 
 
+def test_job_progress_report_is_monotonic_across_retries(tmp_path: Path) -> None:
+    """自动重试重新进入 prepare/map 时，落库百分比不能倒退。"""
+
+    seen: list[float] = []
+    ctx = TaskContext(
+        project_id="p1",
+        task_id="t1",
+        settings=_settings(tmp_path),
+        files=ProjectFiles(tmp_path / "projects", "p1"),
+        bus=EventBus(),
+        on_progress=lambda stage, ratio, detail: seen.append(ratio),
+    )
+
+    ctx.report(103, 0.4, {"stage": "map"})
+    ctx.report(103, 0.2, {"stage": "retry"})
+    ctx.report(103, 0.7, {"stage": "reduce"})
+
+    assert seen == [0.4, 0.4, 0.7]
+
+
 def test_retryable_stage_succeeds_after_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

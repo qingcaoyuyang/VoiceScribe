@@ -1192,11 +1192,15 @@ def test_progress_snapshot_shape(client: TestClient, pid: str) -> None:
     assert snap["project_id"] == pid
     assert snap["project_status"] == "finalized"
     assert {"task", "last_event", "queue_size"} <= set(snap)
+    assert "jobs" in snap and "pipeline" in snap["jobs"]
     assert snap["queue_size"] == 0
     task = snap["task"]
     assert task is not None and task["status"] == "succeeded"
     assert {"id", "stage", "stage_label", "progress", "status", "error_code",
-            "error", "poll_count", "started_at"} <= set(task)
+            "error", "poll_count", "started_at", "kind", "project_id",
+            "execution_state"} <= set(task)
+    by_id = _data(client.get(f"/api/tasks/{task['id']}"))
+    assert by_id["id"] == task["id"] and by_id["kind"] == "pipeline"
 
     r = client.get("/api/projects/nope/progress")
     assert r.status_code == 404 and _err(r)["error_code"] == "PROJECT_NOT_FOUND"

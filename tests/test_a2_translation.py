@@ -386,6 +386,7 @@ def _run_translation(
     provider_id: str,
     *,
     task_id: str = "task-a2-translation",
+    on_progress: Any = None,
 ) -> Any:
     import asyncio
 
@@ -409,6 +410,7 @@ def _run_translation(
         settings=test_settings,
         files=files,
         bus=EventBus(),
+        on_progress=on_progress,
     )
     return asyncio.run(runner.run(ctx))
 
@@ -1064,3 +1066,173 @@ def test_a2_translation_engine_setting_is_selectable_and_validated(
         "values": {"translation_engine": "unknown"}
     })
     assert bad.status_code == 400
+
+
+def test_a2_runner_reports_real_sentence_progress_and_counts_fillers(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """任务进度以全篇句数为分母；语气词本地跳过也计入完成量。"""
+
+    from src.storage import repo_projects
+    from src.translation import runner
+
+    _seed_project(texts=("嗯。", "甲。", "乙。"))
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    provider = _provider()
+
+    async def fake_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        return _chat_result(
+            '{"translations":[{"i":1,"text":"A."},{"i":2,"text":"B."}]}'
+        )
+
+    monkeypatch.setattr(runner, "chat", fake_chat)
+    events: list[tuple[int, float, dict[str, Any]]] = []
+    out = _run_translation(
+        test_settings,
+        provider.id,
+        task_id="task-progress",
+        on_progress=lambda stage, ratio, detail: events.append((stage, ratio, detail)),
+    )
+
+    assert out["translated"] == 2 and out["filler_skipped"] == 1
+    assert events
+    assert all(stage == runner.STAGE_TRANSLATION for stage, _ratio, _detail in events)
+    assert events[-1][1] == 1.0
+    assert events[-1][2]["sentences_done"] == 3
+    assert events[-1][2]["sentences_total"] == 3
+    ratios = [ratio for _stage, ratio, _detail in events]
+    assert ratios == sorted(ratios), "进度只能单调前进，不能回退"
+    assert any(abs(ratio - (1 / 3)) < 1e-9 for ratio in ratios)
+    assert any(abs(ratio - (2 / 3)) < 1e-9 for ratio in ratios)
+
+
+def test_a2_runner_continues_after_bilingual_display_is_closed(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关闭双语只影响展示；已经入队的翻译作业仍要完整跑完。"""
+
+    from src.storage import repo_projects
+    from src.translation import runner
+
+    _seed_project(texts=("甲。", "乙。"))
+    # 模拟任务排队期间用户关闭双语：任务和作业都已经创建，不能因此中止付费翻译。
+    repo_projects.update_project(
+        "p-a2", translation_enabled=False, translation_lang="en"
+    )
+    provider = _provider()
+
+    async def fake_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        return _chat_result(
+            '{"translations":[{"i":1,"text":"A."},{"i":2,"text":"B."}]}'
+        )
+
+    monkeypatch.setattr(runner, "chat", fake_chat)
+    out = _run_translation(test_settings, provider.id, task_id="task-display-closed")
+
+    assert out["translated"] == 2
+    assert out["failed"] == 0
+    assert "disabled" not in out
+
+
+def test_a2_regenerate_preview_is_read_only_and_post_marks_old_text_for_overwrite(
+    a2_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重新生成先只读报全量，确认后保留旧文本但把状态改为待覆盖。"""
+
+    from src.storage import repo_projects, repo_translations
+
+    _seed_project(texts=("甲。", "乙。"))
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    provider = _provider()
+    for lang, text in (("en", "Old A"), ("ja", "旧A")):
+        repo_translations.upsert_result(
+            utterance_id="p-a2-u0",
+            project_id="p-a2",
+            lang=lang,
+            text=text,
+            source_text="甲。",
+            status="ok",
+        )
+
+    preview = _data(a2_client.get(
+        "/api/projects/p-a2/translation/estimate",
+        params={"lang": "en", "provider_id": provider.id, "regenerate": "true"},
+    ))
+    assert preview["regenerate"] is True and preview["items"] == 2
+    assert repo_translations.get("p-a2-u0", "en").status == "ok"  # type: ignore[union-attr]
+
+    unconfirmed = a2_client.post(
+        "/api/projects/p-a2/translation",
+        json={
+            "lang": "en",
+            "provider_id": provider.id,
+            "confirm": False,
+            "regenerate": True,
+        },
+    )
+    assert unconfirmed.status_code == 400
+    assert repo_translations.get("p-a2-u0", "en").status == "ok"  # type: ignore[union-attr]
+
+    st = a2_client.app.state.vs
+    enqueue = AsyncMock(return_value="task-regenerate")
+    monkeypatch.setattr(st.orchestrator, "enqueue", enqueue)
+    started = _data(a2_client.post(
+        "/api/projects/p-a2/translation",
+        json={
+            "lang": "en",
+            "provider_id": provider.id,
+            "confirm": True,
+            "regenerate": True,
+        },
+    ))
+    assert started["task_id"] == "task-regenerate"
+    old_en = repo_translations.get("p-a2-u0", "en")
+    assert old_en is not None
+    assert old_en.status == "stale" and old_en.text == "Old A", "旧译文正文不能在入队时被删除"
+    assert repo_translations.get("p-a2-u0", "ja").status == "ok"  # type: ignore[union-attr]
+
+
+def test_a2_translation_rejects_parallel_regenerate_and_cancel(
+    a2_client: TestClient,
+) -> None:
+    """同一工程的翻译运行中不重复入队；翻译任务也不能被取消。"""
+
+    from src.storage import repo_projects, repo_translations
+    from src.util.ids import new_id
+
+    _seed_project(texts=("甲。", "乙。"))
+    provider = _provider()
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    repo_translations.upsert_result(
+        utterance_id="p-a2-u0",
+        project_id="p-a2",
+        lang="en",
+        text="A",
+        source_text="甲。",
+        status="ok",
+    )
+    tid = new_id()
+    repo_projects.create_task(
+        tid=tid, project_id="p-a2", kind="translation", ref_id=f"auto:{provider.id}"
+    )
+
+    rejected = a2_client.post(
+        "/api/projects/p-a2/translation",
+        json={
+            "lang": "en",
+            "provider_id": provider.id,
+            "confirm": True,
+            "regenerate": True,
+        },
+    )
+    assert rejected.status_code == 400
+    assert repo_translations.get("p-a2-u0", "en").status == "ok"  # type: ignore[union-attr]
+
+    cancelled = _data(a2_client.post(f"/api/tasks/{tid}/cancel"))
+    assert cancelled["cancelled"] is False
+    assert cancelled["cancellable"] is False
+    assert "不可取消" in cancelled["reason"]
+    assert repo_projects.get_task(tid).status == "running"  # type: ignore[union-attr]
+
+    task_view = _data(a2_client.get(f"/api/tasks/{tid}"))
+    assert task_view["id"] == tid and task_view["kind"] == "translation"
