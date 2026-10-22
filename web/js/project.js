@@ -26,6 +26,10 @@ import { openGlossaryDialog } from "./glossary.js";
 
 const PID = pidFromUrl();
 const byId = (id) => document.getElementById(id);
+const TRANSLATION_LANG_LABEL = {
+  en: "英语", zh: "简体中文", ja: "日语", ko: "韩语", fr: "法语",
+  de: "德语", es: "西班牙语", ru: "俄语", pt: "葡萄牙语", it: "意大利语", ar: "阿拉伯语",
+};
 
 /** 说话人栏展开/收起（v0.14.0）：版面紧张时把右侧整栏让给逐字稿。
  *  偏好存 localStorage —— 这是「我怎么用这个页面」的选择，不该每次重来。 */
@@ -92,6 +96,8 @@ function decorate(u, speakerIndex) {
   if (u.quality !== null && u.quality !== undefined && Number(u.quality) < 0.35) {
     flags.push({ text: "音质偏低", cls: "candidate" });
   }
+  const translationMode = S.transcript?.project?.translation?.display_mode || "bilingual";
+  const translationText = u.translation?.usable ? String(u.translation.text || "") : "";
   return {
     ...u,
     // T-201 行编码：全工程 1-based 顺序号（= 逐字稿左侧的 #N）。用户口述「第 12 到第 40 句」
@@ -106,6 +112,9 @@ function decorate(u, speakerIndex) {
       ? (top.pct * 100).toFixed(0) + "% → " + (top.name || "?")
       : (u.match_state === "auto" && u.confidence ? (Number(u.confidence) * 100).toFixed(0) + "%" : ""),
     durationText: u.seg_dur_ms ? (u.seg_dur_ms / 1000).toFixed(1) + "s" : "",
+    translationMode,
+    translationText,
+    translationStatus: u.translation?.status || "missing",
   };
 }
 
@@ -196,6 +205,7 @@ function renderRows() {
   // 让设置页关闭卡拉OK后首次打开工程也立即生效（BUG-18）。
   S.list.setKaraoke(Boolean(byId("opt-karaoke").checked));
   applyFilterTo();
+  renderTranslationButton();
   const st = S.list.getStats();
   byId("t-foot").textContent =
     "共 " + tr.stats.utterance_count + " 句 · " + tr.stats.word_count + " 词 · " +
@@ -583,13 +593,42 @@ function wireBulk() {
   byId("btn-range-assign").addEventListener("click", () => openRangeDialog());
 }
 
-/** T-105：Cmd+F 定位搜索框、Cmd+S 提示自动保存（本工具每步都实时落库）。 */
+function shortcutBlocked(e) {
+  const t = e.target;
+  const editing = t && (
+    t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" ||
+    t.isContentEditable
+  );
+  return Boolean(editing || document.querySelector(".modal-mask"));
+}
+
+/** A2 键盘审校：J/K 上下句、Space 播放暂停、U 撤销、E 编辑当前句。
+ *
+ * Space 已由 player.js 的唯一全局监听负责，这里刻意不重复绑定；输入框与弹窗内
+ * 一律让位给原生键盘行为，避免用户打 “u” 时把页面动作撤掉。
+ */
 function wireShortcuts() {
   document.addEventListener("keydown", (e) => {
-    if (!(e.metaKey || e.ctrlKey)) return;
     const k = String(e.key).toLowerCase();
-    if (k === "f") { e.preventDefault(); byId("q").focus(); byId("q").select(); }
-    else if (k === "s") { e.preventDefault(); toast("每一步都已实时保存，无需手动保存", "info", 2400); }
+    if (e.metaKey || e.ctrlKey) {
+      if (k === "f") { e.preventDefault(); byId("q").focus(); byId("q").select(); }
+      else if (k === "s") {
+        e.preventDefault();
+        toast("每一步都已实时保存，无需手动保存", "info", 2400);
+      }
+      return;
+    }
+    if (shortcutBlocked(e)) return;
+    if (k === "j" || k === "k") {
+      e.preventDefault();
+      if (S.list) S.list.stepCurrent(k === "j" ? 1 : -1);
+    } else if (k === "e") {
+      e.preventDefault();
+      if (S.list) S.list.editCurrent();
+    } else if (k === "u") {
+      e.preventDefault();
+      if (S.undo) S.undo.undo();
+    }
   });
 }
 
@@ -716,6 +755,29 @@ function renderHeader() {
     panel.classList.add("hidden");
     if (S.progressPanel) { S.progressPanel.destroy(); S.progressPanel = null; }
   }
+}
+
+function translationInfo() {
+  return {
+    ...(S.project?.translation || {}),
+    ...(S.transcript?.project?.translation || {}),
+  };
+}
+
+function renderTranslationButton() {
+  const btn = byId("btn-translate");
+  if (!btn) return;
+  const info = translationInfo();
+  const enabled = Boolean(info.enabled);
+  const lang = info.lang || "en";
+  btn.classList.toggle("on", enabled);
+  btn.textContent = enabled
+    ? "双语 · " + (TRANSLATION_LANG_LABEL[lang] || lang)
+    : "双语";
+  btn.title = enabled
+    ? "双语已开启（" + (TRANSLATION_LANG_LABEL[lang] || lang) +
+      "）；点此查看进度、补译或关闭"
+    : "开启双语逐字稿：先看费用预检，再决定是否翻译";
 }
 
 // ---------------- 筛选条 ----------------
@@ -1702,8 +1764,8 @@ function wireMenus() {
   document.addEventListener("click", () => closeMenus());
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
 
-  // 导出逐字稿（第 3 项优化）：顶部只留一个入口，展开后选格式。
-  // 后端五个格式一直在（routes_transcript.py），文件名由后端 content-disposition 下发。
+  // 导出逐字稿：顶部只留一个入口，展开后选格式。
+  // 后端六种格式统一走 routes_transcript.py，文件名与双语展示口径由后端下发。
   for (const item of document.querySelectorAll("#menu-export-formats [data-fmt]")) {
     item.addEventListener("click", async () => {
       const fmt = item.getAttribute("data-fmt");
@@ -1750,6 +1812,146 @@ function openRenameDialog() {
   btnSave.addEventListener("click", submit);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
   setTimeout(() => { input.focus(); input.select(); }, 60);
+}
+
+function translationStatsText(summary) {
+  const s = summary || {};
+  const parts = [
+    "已完成 " + Number(s.ok || 0) + " 句",
+    "待补 " + Number(s.missing || 0) + " 句",
+  ];
+  if (Number(s.stale || 0)) parts.push("原文已改 " + Number(s.stale) + " 句");
+  if (Number(s.failed || 0)) parts.push("失败 " + Number(s.failed) + " 句");
+  if (Number(s.pending || 0)) parts.push("处理中 " + Number(s.pending) + " 句");
+  return parts.join(" · ");
+}
+
+/** 双语入口：先只读预检，用户明确点“开始翻译”后才 POST 入队。 */
+async function openTranslationDialog() {
+  let defaults = {};
+  try {
+    defaults = (await VS.settings()).tunable || {};
+  } catch { /* 设置读取失败不挡住语言选择，继续用英文默认 */ }
+  const info = translationInfo();
+  const initialLang = info.lang || defaults.translation_default_lang || "en";
+  const langSel = el("select", {
+    "aria-label": "双语目标语言",
+    style: { minWidth: "150px" },
+  });
+  for (const [code, label] of Object.entries(TRANSLATION_LANG_LABEL)) {
+    langSel.appendChild(el("option", { value: code, text: label + "（" + code + "）" }));
+  }
+  langSel.value = initialLang;
+
+  const status = el("div", { class: "small muted", style: { minHeight: "42px" } },
+    [el("span", { text: "正在做只读预检…" })]);
+  const body = el("div", {}, [
+    el("p", { class: "small muted", style: { marginTop: 0 },
+      text: "开启后，模型会逐句翻译当前逐字稿；已有成功译文不会重复计费，"
+        + "改动原文只会让那一句重新翻译。下面先展示只读预估，不会自动调用模型。" }),
+    el("label", { class: "field" }, [
+      el("span", { text: "目标语言（默认英语）" }),
+      langSel,
+    ]),
+    status,
+    el("div", { class: "xs muted", style: { marginTop: "6px" },
+      text: "展示方式（双语对照 / 仅展示第二语言）在设置 → 外观与界面中调整。" }),
+  ]);
+  let estimate = null;
+  let d = null;
+  const btnRun = el("button", { class: "btn primary", type: "button", text: "开始翻译" });
+  const btnCancel = el("button", { class: "btn ghost", type: "button", text: "取消",
+    onclick: () => d && d.close() });
+  const btnDisable = info.enabled
+    ? el("button", { class: "btn ghost", type: "button", text: "关闭双语（保留译文）" })
+    : null;
+
+  async function refresh() {
+    btnRun.disabled = true;
+    status.replaceChildren(el("span", { class: "muted", text: "正在做只读预检…" }));
+    try {
+      estimate = await VS.translationEstimate(PID, langSel.value);
+      const c = estimate.cost_estimate || {};
+      const n = Number(estimate.items || 0);
+      const cost = c.priced
+        ? "预计 ¥" + Number(c.min_yuan || 0).toFixed(3) + "–" +
+          Number(c.max_yuan || 0).toFixed(3) + "（约 " + Number(c.call_count || 0) + " 批调用）"
+        : "Provider 未配置单价，无法估算金额";
+      status.replaceChildren(
+        el("div", { text: translationStatsText(estimate.summary) }),
+        el("div", { class: "small muted", style: { marginTop: "4px" }, text: cost }),
+        el("div", { class: "xs muted", style: { marginTop: "4px" },
+          text: n
+            ? "本次需要翻译或补译 " + n + " 句，约 " + Number(estimate.chars || 0) + " 字。"
+            : "当前语言没有缺口，保存后即可按设置中的展示方式查看。" }),
+      );
+      btnRun.textContent = n
+        ? (info.enabled ? "补译 " + n + " 句" : "开启并翻译 " + n + " 句")
+        : (info.enabled ? "保存当前语言" : "开启双语");
+      btnRun.disabled = false;
+    } catch (err) {
+      estimate = null;
+      status.replaceChildren(el("span", { style: { color: "var(--bad)" },
+        text: String((err && err.message) || err) }));
+      btnRun.textContent = "无法开始";
+      btnRun.disabled = true;
+    }
+  }
+
+  langSel.addEventListener("change", refresh);
+  btnRun.addEventListener("click", async () => {
+    if (!estimate) return;
+    btnRun.disabled = true;
+    btnRun.textContent = "提交中…";
+    try {
+      const r = await VS.startTranslation(PID, {
+        lang: langSel.value,
+        confirm: true,
+      });
+      d.close();
+      if (!r.task_id) {
+        toast("双语已开启；这个语言没有需要补译的句子", "ok", 4000);
+        await reload();
+        return;
+      }
+      toast("已提交双语翻译，正在后台处理…", "info", 4000);
+      const snap = await waitTask(r.task_id, 1800);
+      const task = snap && snap.task;
+      if (task && task.status === "succeeded") {
+        toast("双语翻译完成", "ok");
+      } else if (task) {
+        toast(task.error || "翻译没有完成，可在工程页重试失败项", "error", 7000);
+      } else {
+        toast("翻译仍在后台运行，可稍后刷新查看", "info", 5000);
+      }
+      await reload();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      if (d) d.close();
+    }
+  });
+  if (btnDisable) {
+    btnDisable.addEventListener("click", async () => {
+      btnDisable.disabled = true;
+      try {
+        await VS.disableTranslation(PID);
+        d.close();
+        toast("已关闭双语展示，已有译文仍保留；重新开启不会重复翻译", "ok", 5000);
+        await reload();
+      } catch (err) {
+        toastError(err);
+      } finally {
+        btnDisable.disabled = false;
+      }
+    });
+  }
+
+  d = dialog("双语逐字稿", body, {
+    footer: [btnCancel, btnDisable, btnRun].filter(Boolean),
+  });
+  await refresh();
+  return d;
 }
 
 function wireHeader() {
@@ -1822,6 +2024,7 @@ function wireHeader() {
 
   // 纪要（T-129）：用自备 Provider 把逐字稿整理成摘要/议题/决议/行动项
   byId("btn-notes").addEventListener("click", () => openNotesDialog());
+  byId("btn-translate").addEventListener("click", () => openTranslationDialog());
 
   // 术语表（T-102 / v0.16.0）：热词下次转写时随请求带给云端 ASR。
   // 现在是**全系统一套**（用户在工程里看到什么词、设置页看到的就是同一份），

@@ -38,19 +38,25 @@
         <p class="sub" id="p-sub"></p>
         <div class="ph-actions">
           <button class="btn ghost sm" id="btn-notes" title="用你自己的大模型把逐字稿整理成会议纪要">纪要</button>
-          <!-- 导出 ▾：逐字稿 5 种格式 + 工程包，全部收进这一个下拉（用户：导出的整合到一个下拉中） -->
+          <button class="btn ghost sm" id="btn-translate" type="button"
+            title="开启双语逐字稿：选择目标语言，模型翻译后逐句上下对照">双语</button>
+          <!-- 导出 ▾：逐字稿 6 种格式 + 工程包，全部收进这一个下拉（用户：导出的整合到一个下拉中） -->
           <div class="menu-wrap">
             <button class="btn primary sm" id="btn-export-menu" type="button"
               aria-haspopup="menu" aria-expanded="false"
-              title="导出逐字稿（txt / pdf / docx / srt / vtt）或工程包（.vsproj）">导出 ▾</button>
+              title="导出逐字稿（txt / md / pdf / docx / srt / vtt）或工程包（.vsproj）">导出 ▾</button>
             <div class="menu-panel" id="menu-export" role="menu" hidden>
               <div class="menu-note">逐字稿</div>
-              <!-- 五种格式静态列出（只此一处声明），JS 只按 data-fmt 绑动作；
-                   后端 routes_transcript.py 的五个格式一直没动，文件名由它下发。 -->
+              <!-- 六种格式静态列出（只此一处声明），JS 只按 data-fmt 绑动作；
+                   文件名与双语/仅译文口径由后端 content-disposition 与展示设置决定。 -->
               <div id="menu-export-formats">
                 <button class="menu-item" role="menuitem" data-fmt="txt" type="button">
                   <span class="mi-label">TXT 纯文本</span>
                   <span class="mi-desc">只要文字，适合复制到聊天 / 邮件里</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-fmt="md" type="button">
+                  <span class="mi-label">Markdown 文档</span>
+                  <span class="mi-desc">带标题与段落，适合 Obsidian / 知识库归档</span>
                 </button>
                 <button class="menu-item" role="menuitem" data-fmt="pdf" type="button">
                   <span class="mi-label">PDF 文档</span>

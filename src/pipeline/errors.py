@@ -318,6 +318,14 @@ class ProfileFailed(VoiceScribeError):
     status_code = 502
 
 
+class TranslationFailed(VoiceScribeError):
+    """双语逐字稿部分/全部失败：成功句保留，失败句可单独重试。"""
+
+    error_code = ErrorCode.TRANSLATION_FAILED
+    retryable = True
+    status_code = 502
+
+
 class ConsentRequired(VoiceScribeError):
     """S6：建档/录样本前必须勾选知情同意。"""
 

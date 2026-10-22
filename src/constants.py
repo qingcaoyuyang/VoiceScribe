@@ -59,6 +59,7 @@ class TaskKind(StrEnum):
     RECHECK = "recheck"     # 分离复核（纯本地，零费用，不改工程终态）
     NOTES = "notes"         # 纪要生成（调大模型，S3）
     PROFILE = "profile"     # 人物画像（S7-new：本地统计 + 大模型归纳）
+    TRANSLATION = "translation"  # 双语逐字稿（A2：只补 missing/stale/failed）
 
 
 # 非流水线作业的阶段号。**不能扩 Stage 枚举**：STAGE_PROGRESS / STAGE_LABELS 与
@@ -67,6 +68,7 @@ class TaskKind(StrEnum):
 STAGE_NOTES: Final[int] = 101
 STAGE_RECHECK: Final[int] = 102
 STAGE_PROFILE: Final[int] = 103
+STAGE_TRANSLATION: Final[int] = 104
 
 
 # 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
@@ -93,6 +95,7 @@ STAGE_LABELS: Final[dict[int, str]] = {
     STAGE_NOTES: "生成纪要",
     STAGE_RECHECK: "分离复核",
     STAGE_PROFILE: "生成画像",
+    STAGE_TRANSLATION: "翻译逐字稿",
 }
 
 # 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果
@@ -165,6 +168,7 @@ class ErrorCode(StrEnum):
     IMPORT_TOO_LARGE = "IMPORT_TOO_LARGE"  # .vsproj 超过体积/解压总量上限
     CRYPTO_UNAVAILABLE = "CRYPTO_UNAVAILABLE"
     PROFILE_FAILED = "PROFILE_FAILED"
+    TRANSLATION_FAILED = "TRANSLATION_FAILED"
     REALTIME_FAILED = "REALTIME_FAILED"
     INTERNAL = "INTERNAL"
 

@@ -30,6 +30,7 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "tasks",
     "speakers",
     "utterances",
+    "utterance_translations",
     "speaker_samples",
     "merge_hints",
     "settings",
@@ -186,6 +187,31 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "  SELECT COALESCE(SUM(duration_ms),0) FROM speaker_samples s "
         "  WHERE s.speaker_id=speakers.id AND s.revoked=0"
         ")",
+    ),
+    # A2 双语逐字稿：工程级开关/目标语言 + 独立译文表。
+    # 表结构必须与 schema.sql 同文；新库虽已直接建好，仍走 CREATE IF NOT EXISTS 登记迁移。
+    (
+        "M-24a",
+        "ALTER TABLE projects ADD COLUMN translation_enabled INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "M-24b",
+        "ALTER TABLE projects ADD COLUMN translation_lang TEXT NOT NULL DEFAULT 'en'",
+    ),
+    (
+        "M-24c",
+        "CREATE TABLE IF NOT EXISTS utterance_translations ("
+        "utterance_id TEXT NOT NULL REFERENCES utterances(id) ON DELETE CASCADE, "
+        "project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+        "lang TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', "
+        "source_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', "
+        "provider_id TEXT, model TEXT, error TEXT NOT NULL DEFAULT '', "
+        "updated_at INTEGER NOT NULL, PRIMARY KEY (utterance_id, lang))",
+    ),
+    (
+        "M-24d",
+        "CREATE INDEX IF NOT EXISTS idx_translations_project "
+        "ON utterance_translations(project_id, lang, status)",
     ),
 )
 

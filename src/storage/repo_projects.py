@@ -31,6 +31,8 @@ class ProjectRow:
     error: str | None
     tos_cleaned: bool
     cost_yuan: float
+    translation_enabled: bool
+    translation_lang: str
     owner_id: str
     created_at: int
     updated_at: int
@@ -56,6 +58,8 @@ class ProjectRow:
             error=r["error"],
             tos_cleaned=bool(r["tos_cleaned"]),
             cost_yuan=float(r["cost_yuan"] or 0.0),
+            translation_enabled=bool(r["translation_enabled"]),
+            translation_lang=str(r["translation_lang"] or "en"),
             owner_id=r["owner_id"] or "local",
             created_at=r["created_at"],
             updated_at=r["updated_at"],
@@ -106,7 +110,7 @@ class TaskRow:
 _PROJ_COLS = (
     "id,name,source_path,source_kind,source_ext,duration_ms,size_bytes,sample_rate,channels,"
     "language_hint,ssd_version,hotwords_json,scene,status,last_stage,error,tos_cleaned,cost_yuan,"
-    "owner_id,created_at,updated_at"
+    "translation_enabled,translation_lang,owner_id,created_at,updated_at"
 )
 
 
@@ -216,6 +220,10 @@ def update_project(pid: str, **fields: Any) -> None:
         fields["hotwords_json"] = json.dumps(fields.pop("hotwords"), ensure_ascii=False)
     if "tos_cleaned" in fields:
         fields["tos_cleaned"] = int(bool(fields["tos_cleaned"]))
+    if "translation_enabled" in fields:
+        fields["translation_enabled"] = int(bool(fields["translation_enabled"]))
+    if "translation_lang" in fields:
+        fields["translation_lang"] = str(fields["translation_lang"] or "en").strip() or "en"
     fields["updated_at"] = now_sec()
     cols = ", ".join(f"{k}=?" for k in fields)
     db.execute(f"UPDATE projects SET {cols} WHERE id=?", (*fields.values(), pid))

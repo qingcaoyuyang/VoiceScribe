@@ -99,7 +99,12 @@ export function createTranscript(o) {
   function estHeight(u) {
     const cached = heights.get(u.id);
     if (cached) return cached;
-    const lines = Math.max(1, Math.ceil(textUnits(u.text) / charsPerLine));
+    const mainText = u.translationMode === "second_only" && u.translationText
+      ? u.translationText : u.text;
+    let lines = Math.max(1, Math.ceil(textUnits(mainText) / charsPerLine));
+    if (u.translationMode === "bilingual" && u.translationText) {
+      lines += Math.max(1, Math.ceil(textUnits(u.translationText) / charsPerLine));
+    }
     // T-210：标记（不可建库/已改判…）已并入 head 行，不再单独占一行高度
     return ROW_BASE_H + lines * LINE_H;
   }
@@ -213,13 +218,14 @@ export function createTranscript(o) {
       head.appendChild(btnEdit);
     }
 
+    const secondOnly = u.translationMode === "second_only" && Boolean(u.translationText);
     const textNode = el("div", { class: "utt-text" });
     let wordNodes = [];
     const words = Array.isArray(u.words) ? u.words : [];
     // T-203：词级渲染时把 text 里的标点回贴到词 span（阅读态不再缺标点）
     const segs = words.length && words.length <= MAX_KARAOKE_WORDS
       ? alignPunct(u.text, words) : null;
-    if (segs) {
+    if (segs && !secondOnly) {
       // 词级：每个词一个 span，中文词之间不加空格（按原样拼接）
       for (let k = 0; k < words.length; k += 1) {
         const w = words[k];
@@ -239,9 +245,18 @@ export function createTranscript(o) {
         wordNodes.push(span);
       }
     } else {
-      // 无词级时间戳 / 长句降级（性能门禁）/ 标点对齐失败 → 整句文本（标点齐全，整句高亮）
-      textNode.textContent = u.text;
+      // 无词级时间戳 / 长句降级 / second_only → 整句文本（整句高亮）。
+      // second_only 没有第二语言的词级时间轴，因此诚实地降级为整句高亮。
+      textNode.textContent = secondOnly ? u.translationText : u.text;
       wordNodes = [];
+    }
+    let translationNode = null;
+    if (u.translationMode === "bilingual" && u.translationText) {
+      translationNode = el("div", {
+        class: "utt-translation",
+        lang: u.translation?.lang || undefined,
+        text: u.translationText,
+      });
     }
 
     const node = el("div", {
@@ -251,6 +266,7 @@ export function createTranscript(o) {
     });
     node.appendChild(head);
     node.appendChild(textNode);
+    if (translationNode) node.appendChild(translationNode);
     node.addEventListener("click", (ev) => {
       // T-211：先挂起 DBLCLICK_MS —— 双击的第二击到来时会 cancelClick，播放不会被触发；
       // T-209：这里不再调 scrollToUtt（行点击只管播放，列表停在用户当前的滚动位置）
@@ -262,7 +278,7 @@ export function createTranscript(o) {
       cancelClick();      // T-211：吞掉第一击挂起的「整句从头播」
       openEditor(u);
     });
-    return { node, wordNodes, pick, textNode };
+    return { node, wordNodes, pick, textNode, translationNode };
   }
 
   /** 只渲染视口范围内的行；已挂载的行只改 top。 */
@@ -468,7 +484,11 @@ export function createTranscript(o) {
     const q = query.trim().toLowerCase();
     view = rows.filter((u) => {
       if (filterFn && !filterFn(u)) return false;
-      if (q && !String(u.text || "").toLowerCase().includes(q)) return false;
+      if (q) {
+        const original = String(u.text || "").toLowerCase();
+        const translated = String(u.translationText || "").toLowerCase();
+        if (!original.includes(q) && !translated.includes(q)) return false;
+      }
       return true;
     });
     for (const u of view) delete u._measured;
@@ -544,6 +564,35 @@ export function createTranscript(o) {
     return true;
   }
 
+  function currentIndex() {
+    if (activeId) {
+      const hit = view.findIndex((u) => u.id === activeId);
+      if (hit >= 0) return hit;
+    }
+    return Math.max(0, indexAt(Math.max(0, scroller.scrollTop)));
+  }
+
+  function stepCurrent(delta) {
+    if (!view.length) return null;
+    const base = currentIndex();
+    const idx = Math.max(0, Math.min(view.length - 1, base + delta));
+    const u = view[idx];
+    if (!u) return null;
+    if (activeId) {
+      const prev = mounted.get(activeId);
+      if (prev) prev.node.classList.remove("active");
+    }
+    activeId = u.id;
+    scrollToUtt(u.id);
+    scheduleRender();
+    return u;
+  }
+
+  function editCurrent() {
+    if (!view.length) return;
+    startEditAt(currentIndex());
+  }
+
   function setKaraoke(v) { karaoke = !!v; if (!karaoke) clearLit(); }
   function setFollow(v) { follow = !!v; }
   function getStats() {
@@ -563,6 +612,9 @@ export function createTranscript(o) {
     setQuery,
     onTime,
     scrollToUtt,
+    stepCurrent,
+    editCurrent,
+    currentId: () => activeId,
     setKaraoke,
     setFollow,
     getStats,

@@ -288,6 +288,14 @@ class NoteBody(BaseModel):
     template: str = Field(default="minutes", pattern="^(minutes|summary)$")
 
 
+class TranslationBody(BaseModel):
+    """A2：开启/重试双语逐字稿。confirm 是付费前的显式二次确认。"""
+
+    lang: str = Field(default="en", pattern="^[a-z]{2}(-[A-Za-z]{2,4})?$")
+    provider_id: str | None = None
+    confirm: bool = False
+
+
 class EmptyProjectBody(BaseModel):
     """POST /api/projects/empty（S8a R8-1）：只要一个名字，不传则用「未命名录音」。"""
 

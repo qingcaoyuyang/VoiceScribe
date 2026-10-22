@@ -59,6 +59,15 @@ const FIELDS = [
     hint: "同时处理的工程数。默认 1（串行）；声纹推理也吃 CPU，上限锁 3（后端会拒绝更大的值）。" },
   { key: "karaoke_enabled", label: "词级卡拉OK高亮", type: "bool",
     hint: "逐字稿随播放逐词点亮。关闭后只整句高亮（老机器可关）。默认开。" },
+  { key: "translation_display_mode", label: "双语逐字稿展示方式", type: "select",
+    options: [["bilingual", "双语对照"], ["second_only", "仅展示第二语言"]],
+    hint: "双语对照 = 原文在上、译文在下；仅展示第二语言 = 主位置显示译文，缺译/失效时自动回退原文。默认「双语对照」。" },
+  { key: "translation_default_lang", label: "双语默认目标语言", type: "select",
+    options: [["en", "英语 English"], ["zh", "简体中文"], ["ja", "日语 日本語"],
+      ["ko", "韩语 한국어"], ["fr", "法语 Français"], ["de", "德语 Deutsch"],
+      ["es", "西班牙语 Español"], ["ru", "俄语 Русский"], ["pt", "葡萄牙语 Português"],
+      ["it", "意大利语 Italiano"], ["ar", "阿拉伯语 العربية"]],
+    hint: "在工程页第一次点「开启双语」时预选的语言。默认英语；不影响已经开启的工程。" },
   { key: "keep_minimal_slices", label: "只保留必要切片", type: "bool",
     hint: "开启后才允许「立即清理」删掉老工程里的派生文件（旧逐句切片 / 波形缓存 / 旧归一化音频）。默认关；关着时清理按钮会被后端直接拒绝。" },
   { key: "disk_warn_gb", label: "磁盘告警阈值（GB）", type: "float", step: "1", min: 0, max: 10000,
@@ -122,7 +131,8 @@ const FIELDS_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
 // 每组的 form 是 HTML 里的空 <form id="...">，这里负责把控件渲染进去。
 const GROUPS = [
   { form: "form-interface", group: "appearance", blocks: [
-    { keys: ["karaoke_enabled"] },
+    { title: "播放与双语逐字稿",
+      keys: ["karaoke_enabled", "translation_display_mode", "translation_default_lang"] },
   ] },
   { form: "form-speakers", group: "speakers", blocks: [
     { title: "认名松紧（日常只需要动这几档）",
@@ -227,6 +237,10 @@ function defaultText(f) {
   const v = factoryDefaults[f.key];
   if (v === undefined || v === null) return "未知";
   if (f.type === "bool") return v ? "开" : "关";
+  if (f.type === "select") {
+    const hit = (f.options || []).find(([value]) => String(value) === String(v));
+    return hit ? hit[1] : String(v);
+  }
   const s = String(v);
   return s === "" ? "内置" : s;
 }
@@ -244,6 +258,11 @@ function makeControl(f) {
     input = el("select", {});
     input.appendChild(el("option", { value: "true", text: "开启" }));
     input.appendChild(el("option", { value: "false", text: "关闭" }));
+  } else if (f.type === "select") {
+    input = el("select", {});
+    for (const [value, label] of f.options || []) {
+      input.appendChild(el("option", { value: String(value), text: String(label) }));
+    }
   } else {
     input = el("input", {
       type: f.type === "text" ? "text" : "number",

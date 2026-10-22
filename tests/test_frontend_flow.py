@@ -646,11 +646,13 @@ def test_project_header_is_exactly_two_lines() -> None:
     assert 'id="p-sub"' in html.split("ph-line-2", 1)[1], "第 2 行要有工程信息副标题"
     assert line2, "动作区要在第 2 行内（不是自己新起一行）"
 
-    # ② 导出整合成一个下拉：5 种格式静态列在 #menu-export-formats，工程包并入同一面板
+    # ② 导出整合成一个下拉：6 种格式静态列在 #menu-export-formats，工程包并入同一面板
     assert 'id="btn-export-menu"' in html, "导出要有唯一入口按钮"
     assert 'id="menu-export-formats"' in html, "逐字稿格式要收进导出下拉"
     fmts = re.findall(r'data-fmt="([^"]+)"', html)
-    assert fmts == ["txt", "pdf", "docx", "srt", "vtt"], f"导出下拉要恰好列这 5 种格式，实为 {fmts}"
+    assert fmts == ["txt", "md", "pdf", "docx", "srt", "vtt"], (
+        f"导出下拉要恰好列这 6 种格式，实为 {fmts}"
+    )
     export_panel = html.split('id="menu-export"', 1)[1].split("</div>\n          </div>", 1)[0]
     assert 'id="btn-export"' in export_panel, "工程包导出要在导出下拉面板里"
     # 旧的一排独立导出按钮（每个格式一个）不许再出现
@@ -706,6 +708,34 @@ def test_project_header_is_exactly_two_lines() -> None:
     # ⑦ 按钮中文一律不许折行（历史高频 bug：中文被压成竖排单字）
     assert "white-space: nowrap" in css.split(".ph-actions .btn {", 1)[1].split("}", 1)[0]
     assert 'white-space: nowrap;' in css.split(".page-head .back-btn {", 1)[1].split("}", 1)[0]
+
+
+def test_a2_translation_ui_and_keyboard_audit_contract() -> None:
+    """A2：工程页双语入口、设置展示模式、快捷键与双语行渲染必须同时存在。"""
+
+    html = (WEB / "project.html").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    transcript = (WEB / "js" / "transcript.js").read_text(encoding="utf-8")
+    settings = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+    player = (WEB / "js" / "player.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="btn-translate"' in html
+    assert 'data-fmt="md"' in html
+    assert "openTranslationDialog" in project
+    assert "VS.translationEstimate(PID" in project
+    assert "VS.startTranslation(PID" in project
+    assert "VS.disableTranslation(PID)" in project
+    assert "translation_display_mode" in settings
+    assert "双语对照" in settings and "仅展示第二语言" in settings
+    assert "translation_default_lang" in settings
+    assert "stepCurrent(k === \"j\" ? 1 : -1)" in project
+    assert "S.list.editCurrent()" in project
+    assert "S.undo.undo()" in project
+    assert "Space 已由 player.js" in project
+    assert "e.code !== \"Space\"" in player
+    assert "utt-translation" in transcript and "utt-translation" in css
+    assert "translationMode === \"second_only\"" in transcript
 
 
 def test_raw_group_color_is_single_source_of_truth() -> None:

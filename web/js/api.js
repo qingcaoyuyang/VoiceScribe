@@ -162,7 +162,7 @@ export function uploadWithProgress(path, form, { onProgress, signal, timeoutMs =
   });
 }
 
-/** 文件下载（三种导出共用一个实现）：文件名以后端 content-disposition 为准。 */
+/** 文件下载（所有导出共用一个实现）：文件名以后端 content-disposition 为准。 */
 async function downloadFile(path, fallbackName, method = "GET") {
   const res = await request(method, path, { raw: true });
   if (!res.ok) {
@@ -231,9 +231,18 @@ export const VS = {
   /** 工程合并（T-212）：project_ids 的顺序即合并顺序，第一个工程名成为新工程名。 */
   mergeProjects: (projectIds) => api.post("/api/projects/merge", { project_ids: projectIds }),
   exportProject: (pid) => downloadFile(`/api/projects/${pid}/export`, "project.vsproj", "POST"),
-  /** 导出全篇逐字稿（优化点2）：fmt = "txt" | "pdf"，文件名由后端按工程名下发。 */
+  /** 导出全篇逐字稿：txt / md / pdf / docx / srt / vtt，文件名由后端按工程名下发。 */
   exportTranscript: (pid, fmt) =>
     downloadFile(`/api/projects/${pid}/export/transcript.${fmt}`, `transcript.${fmt}`),
+  /** 双语逐字稿：预检只读、确认后才入队；历史成功译文不会重复计费。 */
+  translationEstimate: (pid, lang = "en", providerId = "") => {
+    const q = new URLSearchParams({ lang });
+    if (providerId) q.set("provider_id", providerId);
+    return api.get(`/api/projects/${pid}/translation/estimate?${q}`);
+  },
+  startTranslation: (pid, body) =>
+    api.post(`/api/projects/${pid}/translation`, body),
+  disableTranslation: (pid) => api.del(`/api/projects/${pid}/translation`),
   /** 重新认名（优化点3）：只重跑声纹比对，库里新增的人认上，不动转写与手动校准。 */
   rematch: (pid) => api.post(`/api/projects/${pid}/rematch`, {}),
 

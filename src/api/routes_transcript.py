@@ -25,7 +25,13 @@ from src.constants import MatchState
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound, SpeakerNotFound, VoiceScribeError
 from src.profile import sync as profile_sync
-from src.storage import repo_audit, repo_projects, repo_speakers, repo_utterances
+from src.storage import (
+    repo_audit,
+    repo_projects,
+    repo_speakers,
+    repo_translations,
+    repo_utterances,
+)
 from src.util.timefmt import ms_to_clock
 from src.voice import matcher
 
@@ -37,7 +43,12 @@ router = APIRouter(tags=["transcript"])
 MAX_FULL_TRANSCRIPT = 6000
 
 
-def _utt_view(u: repo_utterances.UttRow, *, with_words: bool = True) -> dict[str, Any]:
+def _utt_view(
+    u: repo_utterances.UttRow,
+    *,
+    with_words: bool = True,
+    translation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     d: dict[str, Any] = {
         "id": u.id,
         "seq": u.seq,
@@ -60,7 +71,41 @@ def _utt_view(u: repo_utterances.UttRow, *, with_words: bool = True) -> dict[str
     }
     if with_words:
         d["words"] = u.words
+    if translation is not None:
+        d["translation"] = translation
     return d
+
+
+def _translation_for_utterance(
+    u: repo_utterances.UttRow,
+    translations: dict[str, dict[str, Any]],
+    *,
+    enabled: bool,
+    lang: str,
+) -> dict[str, Any]:
+    """单句译文的展示视图。
+
+    译文只是派生层：工程未开启、状态非 ok、文本为空或原文指纹已变化时，
+    一律把 text 清空并标 usable=false，由页面/导出层回退原文。
+    """
+
+    raw = translations.get(u.id)
+    status = str(raw.get("status") or "missing") if raw else "missing"
+    source_hash = str(raw.get("source_hash") or "") if raw else ""
+    text = str(raw.get("text") or "").strip() if raw else ""
+    usable = bool(
+        enabled
+        and raw
+        and status == "ok"
+        and text
+        and source_hash == repo_translations.source_hash(u.text)
+    )
+    return {
+        "lang": lang,
+        "text": text if usable else "",
+        "status": status,
+        "usable": usable,
+    }
 
 
 @router.get("/api/projects/{pid}/utterances")
@@ -102,9 +147,15 @@ async def get_transcript(request: Request, pid: str, words: bool = True) -> dict
     附带 speaker 汇总：前端渲染说话人色条与卡片时不必再发一次请求。
     """
 
+    st = vs(request)
     proj = repo_projects.get_project(pid)
     if proj is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
+    lang = proj.translation_lang or st.settings.translation_default_lang
+    enabled = bool(proj.translation_enabled)
+    translations = (
+        repo_translations.project_map(pid, lang) if enabled else {}
+    )
     total = repo_utterances.count_by_project(pid)
     degraded = total > MAX_FULL_TRANSCRIPT
     # 超长逐字稿不能让整页打不开：降级为前 6,000 句 + 明示还有多少句，
@@ -129,8 +180,22 @@ async def get_transcript(request: Request, pid: str, words: bool = True) -> dict
 
     return ok({
         "project": {"id": pid, "name": proj.name, "duration_ms": proj.duration_ms,
-                    "status": proj.status},
-        "utterances": [_utt_view(u, with_words=words) for u in rows],
+                    "status": proj.status,
+                    "translation": {
+                        "enabled": enabled,
+                        "lang": lang,
+                        "display_mode": st.settings.translation_display_mode,
+                    }},
+        "utterances": [
+            _utt_view(
+                u,
+                with_words=words,
+                translation=_translation_for_utterance(
+                    u, translations, enabled=enabled, lang=lang
+                ),
+            )
+            for u in rows
+        ],
         "speakers": speakers,
         "speaker_index": {
             s.id: {"name": spk_by_id[s.id].name, "color": spk_by_id[s.id].color}
@@ -574,38 +639,98 @@ def _download(body: bytes, filename: str, media_type: str) -> Response:
     )
 
 
-def _transcript_lines(pid: str) -> tuple[str, list[str]]:
-    """全篇逐字稿行：「说话人 [起 → 止] 文本」；返回 (工程名, 行列表)。"""
+def _export_context(request: Request, pid: str) -> dict[str, Any]:
+    """导出所需的同一次快照：工程、全量句子、说话人名、译文与展示模式。"""
 
+    st = vs(request)
     proj = repo_projects.get_project(pid)
     if proj is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
     rows = repo_utterances.all_by_project(pid)
     if not rows:
         raise InvalidRequest("该工程还没有逐字稿，无法导出")
-    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
-    lines = [
-        f"{names.get(u.speaker_id or '') or f'说话人{u.speaker_raw}'} "
-        f"[{ms_to_clock(u.start_ms)} → {ms_to_clock(u.end_ms)}] {u.text}"
-        for u in rows
-    ]
-    return proj.name, lines
+    lang = proj.translation_lang or st.settings.translation_default_lang
+    enabled = bool(proj.translation_enabled)
+    return {
+        "name": proj.name,
+        "rows": rows,
+        "names": {
+            s.id: s.name
+            for s in repo_speakers.list_speakers(include_archived=True)
+        },
+        "display_mode": st.settings.translation_display_mode,
+        "translation_enabled": enabled,
+        "translation_lang": lang,
+        "translations": (
+            repo_translations.project_map(pid, lang) if enabled else {}
+        ),
+    }
+
+
+def _translation_text(
+    u: repo_utterances.UttRow, ctx: dict[str, Any]
+) -> str:
+    item = _translation_for_utterance(
+        u,
+        ctx["translations"],
+        enabled=bool(ctx["translation_enabled"]),
+        lang=str(ctx["translation_lang"]),
+    )
+    return str(item["text"]) if item["usable"] else ""
+
+
+def _transcript_lines(request: Request, pid: str) -> tuple[str, list[str]]:
+    """全篇逐字稿行：「说话人 [起 → 止] 文本」；返回 (工程名, 行列表)。
+
+    bilingual 时译文另起一行并缩进；second_only 时主位置只放可用译文，
+    缺译/失效则回退原文。工程未开启双语时行为与原导出一致。
+    """
+
+    ctx = _export_context(request, pid)
+    names: dict[str, str] = ctx["names"]
+    lines: list[str] = []
+    for u in ctx["rows"]:
+        speaker = names.get(u.speaker_id or "") or f"说话人{u.speaker_raw}"
+        prefix = f"{speaker} [{ms_to_clock(u.start_ms)} → {ms_to_clock(u.end_ms)}] "
+        translated = _translation_text(u, ctx)
+        if ctx["display_mode"] == "second_only" and translated:
+            lines.append(prefix + translated)
+            continue
+        lines.append(prefix + u.text)
+        if ctx["display_mode"] == "bilingual" and translated:
+            lines.append("    " + translated)
+    return str(ctx["name"]), lines
 
 
 @router.get("/api/projects/{pid}/export/transcript.txt")
 async def export_transcript_txt(request: Request, pid: str) -> Response:
-    name, lines = _transcript_lines(pid)
+    name, lines = _transcript_lines(request, pid)
     body = (name + "\n\n" + "\n".join(lines) + "\n").encode("utf-8")
     log.info("导出逐字稿 txt project=%s 行=%d", pid, len(lines))
     repo_audit.record("export", target="逐字稿.txt", project_id=pid, detail=f"{len(lines)} 行")
     return _download(body, f"{_safe_filename(name, pid)}.txt", "text/plain; charset=utf-8")
 
 
+@router.get("/api/projects/{pid}/export/transcript.md")
+async def export_transcript_md(request: Request, pid: str) -> Response:
+    name, lines = _transcript_lines(request, pid)
+    body = (f"# {name}\n\n" + "\n".join(lines) + "\n").encode("utf-8")
+    log.info("导出逐字稿 markdown project=%s 行=%d", pid, len(lines))
+    repo_audit.record(
+        "export", target="逐字稿.md", project_id=pid, detail=f"{len(lines)} 行"
+    )
+    return _download(
+        body,
+        f"{_safe_filename(name, pid)}.md",
+        "text/markdown; charset=utf-8",
+    )
+
+
 @router.get("/api/projects/{pid}/export/transcript.pdf")
 async def export_transcript_pdf(request: Request, pid: str) -> Response:
     from src.util.pdfwriter import make_pdf
 
-    name, lines = _transcript_lines(pid)
+    name, lines = _transcript_lines(request, pid)
     log.info("导出逐字稿 pdf project=%s 行=%d", pid, len(lines))
     repo_audit.record("export", target="逐字稿.pdf", project_id=pid, detail=f"{len(lines)} 行")
     return _download(make_pdf(name, lines), f"{_safe_filename(name, pid)}.pdf",
@@ -621,29 +746,27 @@ def _stamp(ms: int | None, sep: str) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}{sep}{total % 1000:03d}"
 
 
-def _subtitle_rows(pid: str) -> tuple[str, list[Any]]:
-    """字幕导出要 start_ms/end_ms 与说话人，_transcript_lines 只回字符串行，故单独取行。"""
-
-    proj = repo_projects.get_project(pid)
-    if proj is None:
-        raise ProjectNotFound(f"工程不存在：{pid}")
-    rows = repo_utterances.all_by_project(pid)
-    if not rows:
-        raise InvalidRequest("该工程还没有逐字稿，无法导出")
-    return proj.name, rows
-
-
 def _speaker_of(u: Any, names: dict[str, str]) -> str:
     return names.get(u.speaker_id or "") or f"说话人{u.speaker_raw}"
 
 
+def _subtitle_text(u: Any, ctx: dict[str, Any]) -> str:
+    speaker = _speaker_of(u, ctx["names"])
+    translated = _translation_text(u, ctx)
+    if ctx["display_mode"] == "second_only" and translated:
+        return f"{speaker}: {translated}"
+    if ctx["display_mode"] == "bilingual" and translated:
+        return f"{speaker}: {u.text}\n{translated}"
+    return f"{speaker}: {u.text}"
+
+
 @router.get("/api/projects/{pid}/export/transcript.srt")
 async def export_transcript_srt(request: Request, pid: str) -> Response:
-    name, rows = _subtitle_rows(pid)
-    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    ctx = _export_context(request, pid)
+    name, rows = str(ctx["name"]), ctx["rows"]
     blocks = [
         f"{i}\n{_stamp(u.start_ms, ',')} --> {_stamp(u.end_ms, ',')}\n"
-        f"{_speaker_of(u, names)}: {u.text}\n"
+        f"{_subtitle_text(u, ctx)}\n"
         for i, u in enumerate(rows, 1)
     ]
     log.info("导出逐字稿 srt project=%s 行=%d", pid, len(rows))
@@ -654,11 +777,11 @@ async def export_transcript_srt(request: Request, pid: str) -> Response:
 
 @router.get("/api/projects/{pid}/export/transcript.vtt")
 async def export_transcript_vtt(request: Request, pid: str) -> Response:
-    name, rows = _subtitle_rows(pid)
-    names = {s.id: s.name for s in repo_speakers.list_speakers(include_archived=True)}
+    ctx = _export_context(request, pid)
+    name, rows = str(ctx["name"]), ctx["rows"]
     blocks = [
         f"{_stamp(u.start_ms, '.')} --> {_stamp(u.end_ms, '.')}\n"
-        f"{_speaker_of(u, names)}: {u.text}\n"
+        f"{_subtitle_text(u, ctx)}\n"
         for u in rows
     ]
     body = "WEBVTT\n\n" + "\n".join(blocks)
@@ -672,7 +795,7 @@ async def export_transcript_vtt(request: Request, pid: str) -> Response:
 async def export_transcript_docx(request: Request, pid: str) -> Response:
     from src.util.docxwriter import make_docx
 
-    name, lines = _transcript_lines(pid)
+    name, lines = _transcript_lines(request, pid)
     blocks = [("title", name), ("meta", f"共 {len(lines)} 句")]
     blocks += [("p", line) for line in lines]
     log.info("导出逐字稿 docx project=%s 行=%d", pid, len(lines))

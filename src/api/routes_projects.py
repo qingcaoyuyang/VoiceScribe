@@ -40,6 +40,7 @@ from src.storage import (
     repo_project_tags,
     repo_projects,
     repo_speakers,
+    repo_translations,
     repo_utterances,
 )
 from src.util import ffmpeg
@@ -215,6 +216,10 @@ def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) ->
         "cost_yuan": row.cost_yuan,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
+        "translation": {
+            "enabled": row.translation_enabled,
+            "lang": row.translation_lang,
+        },
     }
     if with_stats:
         # v0.16.0：术语表是全局的，工程视图里这个键**保留但值恒为全局表** ——
@@ -225,6 +230,9 @@ def _project_view(row: repo_projects.ProjectRow, *, with_stats: bool = False) ->
         d["stats"] = repo_utterances.project_stats(row.id)
         d["match_states"] = repo_utterances.match_state_counts(row.id)
         d["speaker_groups"] = repo_utterances.speaker_group_stats(row.id)
+        d["translation"]["status"] = repo_translations.summary(
+            row.id, row.translation_lang
+        )
         task = repo_projects.latest_task(row.id)
         d["last_task"] = (
             {

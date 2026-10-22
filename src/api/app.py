@@ -36,6 +36,7 @@ from src.api import (
     routes_speakers,
     routes_tasks,
     routes_transcript,
+    routes_translation,
 )
 from src.api.security import LocalOnlyGuard, allowed_hosts_for
 from src.config import Settings, load_settings
@@ -299,6 +300,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_projects.router,
         routes_glossary.router,
         routes_transcript.router,
+        routes_translation.router,
         routes_audio.router,
         routes_speakers.router,
         routes_tasks.router,

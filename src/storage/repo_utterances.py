@@ -390,6 +390,10 @@ def update_utt(uid: str, **fields: Any) -> None:
     if not fields:
         return
     fields = dict(fields)
+    old_text: str | None = None
+    if "text" in fields:
+        old = get(uid)
+        old_text = old.text if old is not None else None
     if "candidates" in fields:
         fields["candidates_json"] = fields.pop("candidates")
     fields = {_FIELD_ALIASES.get(k, k): v for k, v in fields.items()}
@@ -407,6 +411,12 @@ def update_utt(uid: str, **fields: Any) -> None:
         fields["match_state"] = fields["match_state"].value
     cols = ", ".join(f"{k}=?" for k in fields)
     db.execute(f"UPDATE utterances SET {cols} WHERE id=?", (*fields.values(), uid))
+    # 原文一变，所有语言的译文立即失效；下一次翻译作业只补这一句。
+    # 批量替换、撤销/重做都调用本函数，因此 stale 语义只在这一处维护。
+    if "text" in fields and old_text != str(fields["text"]):
+        from src.storage import repo_translations
+
+        repo_translations.mark_stale(uid, str(fields["text"] or ""))
 
 
 def bulk_update_match(

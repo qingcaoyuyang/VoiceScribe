@@ -19,6 +19,7 @@ from src.constants import (
     STAGE_NOTES,
     STAGE_PROFILE,
     STAGE_RECHECK,
+    STAGE_TRANSLATION,
     ProjectStatus,
     Stage,
     TaskKind,
@@ -512,6 +513,11 @@ class TaskOrchestrator:
             from src.profile import runner as profile_runner
 
             job_run = profile_runner.run
+        elif kind == TaskKind.TRANSLATION.value:
+            stage = STAGE_TRANSLATION
+            from src.translation import runner as translation_runner
+
+            job_run = translation_runner.run
         else:
             self._job_failed(
                 ctx,

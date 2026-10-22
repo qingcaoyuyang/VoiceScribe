@@ -233,6 +233,11 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
   flex: 0 0 auto; margin-left: auto;
 }
 .ph-actions .btn { flex: 0 0 auto; white-space: nowrap; }
+.ph-actions .btn.on {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--wash-accent-soft);
+}
 /* 按钮的语义色 */
 .btn.tint-warn { color: var(--warn-fg); border-color: rgba(245, 158, 11, 0.45); }
 .btn.tint-bad { color: var(--bad); }
@@ -657,6 +662,13 @@ button.chip { font-family: inherit; }
 .utt-text { color: var(--utt-text); word-break: break-word; }
 .utt-text .w { transition: color 0.08s, background 0.08s; border-radius: 3px; }
 .utt-text .w.lit { color: var(--karaoke-fg); background: var(--karaoke-bg); border-radius: 3px; }
+/* A2 双语对照：第二语言永远弱于原文，避免两行正文抢同一视觉层级。 */
+.utt-translation {
+  margin-top: 3px; padding-left: 9px;
+  border-left: 2px solid var(--line);
+  color: var(--muted); font-size: 13px; line-height: 1.45;
+  word-break: break-word;
+}
 .utt.hidden-by-filter { display: none; }
 /* ✎ 单句校准入口（优化点1）：悬停整行时才浮现，避免 1760 行满屏铅笔 */
 .utt-edit {

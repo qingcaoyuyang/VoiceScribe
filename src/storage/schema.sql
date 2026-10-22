@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS projects (
   error          TEXT,
   tos_cleaned    INTEGER DEFAULT 0,         -- R8：云端副本是否已删
   cost_yuan      REAL DEFAULT 0,            -- 0.8 元/小时 × 音频时长
+  translation_enabled INTEGER NOT NULL DEFAULT 0, -- A2：本工程是否开启双语逐字稿
+  translation_lang    TEXT NOT NULL DEFAULT 'en', -- A2：目标语言
   owner_id       TEXT DEFAULT 'local',      -- N1 商业化预留
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
@@ -111,6 +113,25 @@ CREATE INDEX IF NOT EXISTS idx_utt_project_seq ON utterances(project_id, seq);
 CREATE INDEX IF NOT EXISTS idx_utt_project_spk ON utterances(project_id, speaker_raw);
 CREATE INDEX IF NOT EXISTS idx_utt_speaker     ON utterances(speaker_id);
 CREATE INDEX IF NOT EXISTS idx_utt_state       ON utterances(project_id, match_state);
+
+-- A2：译文是独立派生层，原文、时间轴与词级高亮仍是唯一事实源。
+-- source_hash 判断译文是否对应当前原文；missing/pending/running/failed/stale
+-- 一律由展示层与导出层回退原文，绝不隐藏句子。
+CREATE TABLE IF NOT EXISTS utterance_translations (
+  utterance_id TEXT NOT NULL REFERENCES utterances(id) ON DELETE CASCADE,
+  project_id   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  lang         TEXT NOT NULL,
+  text         TEXT NOT NULL DEFAULT '',
+  source_hash  TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'pending',
+  provider_id  TEXT,
+  model        TEXT,
+  error        TEXT NOT NULL DEFAULT '',
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (utterance_id, lang)
+);
+CREATE INDEX IF NOT EXISTS idx_translations_project
+  ON utterance_translations(project_id, lang, status);
 
 -- 声纹库：样本（审计与重算用途，不参与实时比对 H4）
 CREATE TABLE IF NOT EXISTS speaker_samples (

@@ -59,6 +59,8 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "auto_notes",
     "profile_auto_update",
     "profile_auto_create",
+    "translation_default_lang",
+    "translation_display_mode",
 )
 
 
@@ -148,6 +150,10 @@ class Settings:
     profile_auto_update: bool = True
     profile_auto_create: bool = False
 
+    # A2：双语逐字稿。目标语言默认英语；展示默认为原文 + 译文上下对照。
+    translation_default_lang: str = "en"
+    translation_display_mode: str = "bilingual"
+
     # S4 T-144：极速通道本期不接入（D3）。字段先留好，值只允许 standard，
     # 填 fast 会在 _validate 里被明确拒绝并说明原因 —— 不留一个「配了也没用」的哑开关。
     asr_channel: str = "standard"
@@ -211,6 +217,8 @@ class Settings:
             "auto_notes": self.auto_notes,
             "profile_auto_update": self.profile_auto_update,
             "profile_auto_create": self.profile_auto_create,
+            "translation_default_lang": self.translation_default_lang,
+            "translation_display_mode": self.translation_display_mode,
         }
 
 
@@ -301,6 +309,8 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
         profile_auto_update=_as_bool(_env("VS_PROFILE_AUTO_UPDATE", "true"), True),
         profile_auto_create=_as_bool(_env("VS_PROFILE_AUTO_CREATE", "false"), False),
+        translation_default_lang=_env("VS_TRANSLATION_DEFAULT_LANG", "en"),
+        translation_display_mode=_env("VS_TRANSLATION_DISPLAY_MODE", "bilingual"),
     )
 
     if strict:
@@ -379,6 +389,18 @@ def _validate(s: Settings) -> None:
         raise ConfigError(
             f"当前只支持 standard 通道（录音文件识别 2.0 标准版），收到 VS_ASR_CHANNEL="
             f"{s.asr_channel}；极速通道（fast）本期未接入 —— 见《05》D3，接入前请用 standard"
+        )
+    from src.translation.prompts import LANGUAGES
+
+    if s.translation_default_lang not in LANGUAGES:
+        raise ConfigError(
+            "VS_TRANSLATION_DEFAULT_LANG 不受支持："
+            f"{s.translation_default_lang}（可选：{', '.join(LANGUAGES)}）"
+        )
+    if s.translation_display_mode not in {"bilingual", "second_only"}:
+        raise ConfigError(
+            "VS_TRANSLATION_DISPLAY_MODE 只能是 bilingual 或 second_only"
+            f"（当前 {s.translation_display_mode}）"
         )
 
 
