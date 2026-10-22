@@ -59,6 +59,7 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "auto_notes",
     "profile_auto_update",
     "profile_auto_create",
+    "translation_engine",
     "translation_default_lang",
     "translation_display_mode",
 )
@@ -151,6 +152,8 @@ class Settings:
     profile_auto_create: bool = False
 
     # A2：双语逐字稿。目标语言默认英语；展示默认为原文 + 译文上下对照。
+    # auto = 有语音 API Key 时优先火山机器翻译，失败句回退默认 Provider。
+    translation_engine: str = "auto"
     translation_default_lang: str = "en"
     translation_display_mode: str = "bilingual"
 
@@ -217,6 +220,7 @@ class Settings:
             "auto_notes": self.auto_notes,
             "profile_auto_update": self.profile_auto_update,
             "profile_auto_create": self.profile_auto_create,
+            "translation_engine": self.translation_engine,
             "translation_default_lang": self.translation_default_lang,
             "translation_display_mode": self.translation_display_mode,
         }
@@ -309,6 +313,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
         profile_auto_update=_as_bool(_env("VS_PROFILE_AUTO_UPDATE", "true"), True),
         profile_auto_create=_as_bool(_env("VS_PROFILE_AUTO_CREATE", "false"), False),
+        translation_engine=_env("VS_TRANSLATION_ENGINE", "auto").lower(),
         translation_default_lang=_env("VS_TRANSLATION_DEFAULT_LANG", "en"),
         translation_display_mode=_env("VS_TRANSLATION_DISPLAY_MODE", "bilingual"),
     )
@@ -392,6 +397,11 @@ def _validate(s: Settings) -> None:
         )
     from src.translation.prompts import LANGUAGES
 
+    if s.translation_engine not in {"auto", "volc_mt", "llm"}:
+        raise ConfigError(
+            "VS_TRANSLATION_ENGINE 只能是 auto、volc_mt 或 llm"
+            f"（当前 {s.translation_engine}）"
+        )
     if s.translation_default_lang not in LANGUAGES:
         raise ConfigError(
             "VS_TRANSLATION_DEFAULT_LANG 不受支持："

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -581,7 +582,8 @@ def test_a2_estimate_is_read_only_and_post_requires_confirmation(
     assert accepted["status"]["needs_work"] == 3
     enqueue.assert_awaited_once()
     kwargs = enqueue.await_args.kwargs
-    assert kwargs["kind"] == "translation" and kwargs["ref_id"] == provider.id
+    assert kwargs["kind"] == "translation"
+    assert kwargs["ref_id"] == f"auto:{provider.id}"
     proj = repo_projects.get_project("p-a2")
     assert proj.translation_enabled is True and proj.translation_lang == "en"  # type: ignore[union-attr]
 
@@ -755,3 +757,310 @@ def test_a2_subtitle_pdf_and_docx_use_same_display_mode(
         xml = zf.read("word/document.xml").decode("utf-8")
     assert "Hello, world." in xml and "你好，世界。" in xml
     assert "Old translation" not in xml
+
+
+def _mt_body(translations: list[str]) -> dict[str, Any]:
+    return {
+        "code": 20000000,
+        "message": "ok",
+        "data": {
+            "translation_list": [
+                {
+                    "translation": text,
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 8,
+                        "total_tokens": 18,
+                    },
+                }
+                for text in translations
+            ]
+        },
+    }
+
+
+def test_a2_volc_mt_headers_batching_mapping_and_audit(
+    tmp_db: Path, test_settings: Any
+) -> None:
+    """复用语音 Key，按 16 条切批；返回顺序映射真实，请求和响应都不泄露 Key。"""
+
+    from src.storage import db
+    from src.translation import volc_mt
+
+    seen: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append({
+            "headers": dict(request.headers),
+            "body": body,
+        })
+        return httpx.Response(
+            200,
+            json=_mt_body([f"EN:{text}" for text in body["text_list"]]),
+        )
+
+    volc_mt.set_transport(httpx.MockTransport(handler))
+    try:
+        texts = [f"第{i}句" for i in range(1, 18)]
+        result = __import__("asyncio").run(volc_mt.translate(
+            texts, target_lang="en", settings=test_settings, project_id="p-volc"
+        ))
+    finally:
+        volc_mt.set_transport(None)
+
+    assert [len(item["body"]["text_list"]) for item in seen] == [16, 1]
+    assert [item["body"]["target_language"] for item in seen] == ["en", "en"]
+    for item in seen:
+        headers = {k.lower(): v for k, v in item["headers"].items()}
+        assert headers["x-api-key"] == test_settings.speech_api_key
+        assert headers["x-api-resource-id"] == "volc.speech.mt"
+        assert headers["x-api-request-id"]
+    assert result.succeeded == 17
+    assert result.items[0].text == "EN:第1句"
+    assert result.items[16].text == "EN:第17句"
+    assert result.request_count == 2
+    assert result.total_tokens == 17 * 18
+
+    calls = db.query(
+        "SELECT provider_id,provider_name,model,purpose,request_json,response_text "
+        "FROM llm_calls ORDER BY created_at,rowid"
+    )
+    assert len(calls) == 2
+    assert {row["provider_id"] for row in calls} == {"volc_mt"}
+    assert {row["provider_name"] for row in calls} == {"火山机器翻译大模型"}
+    assert {row["model"] for row in calls} == {"volc.speech.mt"}
+    assert {row["purpose"] for row in calls} == {"translation"}
+    blob = json.dumps([dict(row) for row in calls], ensure_ascii=False)
+    assert test_settings.speech_api_key not in blob
+
+
+def test_a2_volc_mt_splits_overflow_and_retries_internal_error(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """45000130 递归拆到可用批次；55000001 有限退避且每次尝试都有审计。"""
+
+    from src.storage import db
+    from src.translation import volc_mt
+
+    sizes: list[int] = []
+    failed_once: set[tuple[str, ...]] = set()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        texts = body["text_list"]
+        sizes.append(len(texts))
+        if len(texts) > 2:
+            return httpx.Response(
+                200, json={"code": 45000130, "message": "overflow text_list"}
+            )
+        key = tuple(texts)
+        if key not in failed_once:
+            failed_once.add(key)
+            return httpx.Response(
+                200, json={"code": 55000001, "message": "pipeline failed"}
+            )
+        return httpx.Response(200, json=_mt_body([f"T:{text}" for text in texts]))
+
+    monkeypatch.setattr(volc_mt, "RETRY_DELAYS", (0.0, 0.0))
+    volc_mt.set_transport(httpx.MockTransport(handler))
+    try:
+        result = __import__("asyncio").run(volc_mt.translate(
+            ["甲", "乙", "丙"], target_lang="en", settings=test_settings,
+            project_id="p-overflow",
+        ))
+    finally:
+        volc_mt.set_transport(None)
+
+    assert result.succeeded == 3
+    assert sizes[:5] == [3, 1, 1, 2, 2], sizes
+    assert db.scalar(
+        "SELECT COUNT(*) FROM llm_calls WHERE project_id='p-overflow'", default=0
+    ) == len(sizes)
+    assert db.scalar(
+        "SELECT COUNT(*) FROM llm_calls "
+        "WHERE project_id='p-overflow' AND status='ok'", default=0
+    ) == 2
+    assert db.scalar(
+        "SELECT COUNT(*) FROM llm_calls "
+        "WHERE project_id='p-overflow' AND error LIKE '%55000001%'", default=0
+    ) == 2
+    assert db.scalar(
+        "SELECT COUNT(*) FROM llm_calls "
+        "WHERE project_id='p-overflow' AND error LIKE '%45000130%'", default=0
+    ) == 1
+
+
+def test_a2_volc_mt_rejects_length_mismatch_without_partial_mapping(
+    tmp_db: Path, test_settings: Any
+) -> None:
+    """响应少一条也必须整批失败，不能把前一条译文冒险映射给别的句子。"""
+
+    from src.storage import db
+    from src.translation import volc_mt
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_mt_body(["ONLY ONE"]))
+
+    volc_mt.set_transport(httpx.MockTransport(handler))
+    try:
+        result = __import__("asyncio").run(volc_mt.translate(
+            ["甲。", "乙。"], target_lang="en", settings=test_settings,
+            project_id="p-bad-length",
+        ))
+    finally:
+        volc_mt.set_transport(None)
+
+    assert result.succeeded == 0
+    assert set(result.items) == {0, 1}
+    assert all("整批已拒绝" in result.items[index].error for index in (0, 1))
+    assert db.scalar(
+        "SELECT COUNT(*) FROM llm_calls "
+        "WHERE project_id='p-bad-length' AND status='error' "
+        "AND error LIKE '%整批已拒绝%'",
+        default=0,
+    ) == 1
+
+
+def test_a2_auto_mt_empty_translation_falls_back_only_that_sentence(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实响应解析后，成功句直接落库；空译文只把对应句交给大模型。"""
+
+    from src.storage import repo_projects, repo_translations
+    from src.translation import runner, volc_mt
+
+    _seed_project(texts=("甲句。", "乙句。"))
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    provider = _provider()
+    llm_seen: list[list[str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["text_list"] == ["甲句。", "乙句。"]
+        return httpx.Response(
+            200,
+            json=_mt_body(["Alpha sentence.", ""]),
+        )
+
+    async def fake_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        payload = json.loads(messages[1]["content"])
+        llm_seen.append([item["text"] for item in payload["sentences"]])
+        return _chat_result('{"translations":[{"i":1,"text":"Beta sentence."}]}')
+
+    monkeypatch.setattr(runner, "chat", fake_chat)
+    volc_mt.set_transport(httpx.MockTransport(handler))
+    try:
+        out = _run_translation(
+            test_settings, f"auto:{provider.id}", task_id="task-empty-mt"
+        )
+    finally:
+        volc_mt.set_transport(None)
+
+    assert out["translated"] == 2
+    assert out["fallback_attempted"] == 1
+    assert out["fallback_succeeded"] == 1
+    assert llm_seen == [["乙句。"]]
+    assert repo_translations.get("p-a2-u0", "en").provider_id == volc_mt.PROVIDER_ID  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u0", "en").text == "Alpha sentence."  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u1", "en").provider_id == provider.id  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u1", "en").text == "Beta sentence."  # type: ignore[union-attr]
+
+
+def test_a2_auto_falls_back_only_failed_sentences_and_does_not_repeat_success(
+    tmp_db: Path, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """专用引擎成功句直接落库；只把失败句交给指定 Provider，第二次运行零调用。"""
+
+    from src.storage import repo_projects, repo_translations
+    from src.translation import runner, volc_mt
+
+    _seed_project(texts=("甲句。", "乙句。", "丙句。"))
+    repo_projects.update_project("p-a2", translation_enabled=True, translation_lang="en")
+    provider = _provider()
+    mt_calls: list[list[str]] = []
+    llm_seen: list[list[str]] = []
+
+    async def fake_mt(texts: list[str], **kwargs: Any) -> Any:
+        mt_calls.append(list(texts))
+        return volc_mt.MtBatchResult(
+            items={
+                0: volc_mt.MtItem(text="A"),
+                1: volc_mt.MtItem(error="45000130 single overflow"),
+                2: volc_mt.MtItem(text="C"),
+            },
+            request_count=1,
+        )
+
+    async def fake_chat(messages: list[dict[str, str]], **kwargs: Any) -> Any:
+        payload = json.loads(messages[1]["content"])
+        llm_seen.append([item["text"] for item in payload["sentences"]])
+        return _chat_result('{"translations":[{"i":1,"text":"B"}]}')
+
+    monkeypatch.setattr(volc_mt, "translate", fake_mt)
+    monkeypatch.setattr(runner, "chat", fake_chat)
+    out = _run_translation(
+        test_settings, f"auto:{provider.id}", task_id="task-auto"
+    )
+
+    assert out["translated"] == 3
+    assert out["fallback_attempted"] == 1 and out["fallback_succeeded"] == 1
+    assert llm_seen == [["乙句。"]]
+    assert repo_translations.get("p-a2-u0", "en").provider_id == "volc_mt"  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u1", "en").provider_id == provider.id  # type: ignore[union-attr]
+    assert repo_translations.get("p-a2-u2", "en").provider_id == "volc_mt"  # type: ignore[union-attr]
+
+    mt_calls.clear()
+    llm_seen.clear()
+    out2 = _run_translation(
+        test_settings, f"auto:{provider.id}", task_id="task-auto-noop"
+    )
+    assert out2["translated"] == 0
+    assert mt_calls == [] and llm_seen == []
+
+
+def test_a2_volc_mt_can_estimate_and_queue_without_llm_provider(
+    a2_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """专用引擎独立可用：没有 Provider 也能估价并入队；设置接口不回显 Key。"""
+
+    _seed_project(texts=("甲。", "乙。"))
+    settings_data = _data(a2_client.get("/api/settings"))
+    assert settings_data["engine_status"]["volc_mt_configured"] is True
+    assert settings_data["engine_status"]["llm_configured"] is False
+    blob = json.dumps(settings_data, ensure_ascii=False)
+    assert "test-key-123456" not in blob
+
+    estimate = _data(a2_client.get(
+        "/api/projects/p-a2/translation/estimate", params={"lang": "en"}
+    ))
+    assert estimate["engine"]["primary"] == "volc_mt"
+    assert estimate["engine"]["can_fallback"] is False
+    assert estimate["provider"] is None
+    assert estimate["cost_estimate"]["priced"] is True
+    assert estimate["cost_estimate"]["call_count"] == 1
+
+    st = a2_client.app.state.vs
+    enqueue = AsyncMock(return_value="task-volc-only")
+    monkeypatch.setattr(st.orchestrator, "enqueue", enqueue)
+    started = _data(a2_client.post(
+        "/api/projects/p-a2/translation",
+        json={"lang": "en", "confirm": True},
+    ))
+    assert started["task_id"] == "task-volc-only"
+    assert started["engine"]["primary"] == "volc_mt"
+    assert enqueue.await_args.kwargs["ref_id"] == "volc_mt"
+
+
+def test_a2_translation_engine_setting_is_selectable_and_validated(
+    a2_client: TestClient,
+) -> None:
+    data = _data(a2_client.put("/api/settings", json={
+        "values": {"translation_engine": "llm"}
+    }))
+    assert data["tunable"]["translation_engine"] == "llm"
+    assert data["defaults"]["translation_engine"] == "auto"
+    bad = a2_client.put("/api/settings", json={
+        "values": {"translation_engine": "unknown"}
+    })
+    assert bad.status_code == 400

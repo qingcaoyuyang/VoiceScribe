@@ -15,13 +15,12 @@ from src.constants import STAGE_TRANSLATION
 from src.llm import prompts as llm_prompts
 from src.llm.client import ChatResult, chat
 from src.llm.cost import compute_cost_yuan
-from src.llm.registry import resolve
 from src.logging_setup import get_logger
 from src.pipeline.errors import LlmBadJson, TranslationFailed
 from src.pipeline.events import make_event
 from src.pipeline.orchestrator import TaskContext
 from src.storage import repo_glossary, repo_projects, repo_translations, repo_utterances
-from src.translation import prompts
+from src.translation import engine, prompts, volc_mt
 from src.translation.fillers import is_filler
 
 log = get_logger(__name__)
@@ -194,10 +193,20 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         }
 
     task = repo_projects.get_task(ctx.task_id)
-    provider = resolve(ctx.settings, str(task.ref_id) if task and task.ref_id else None)
-    batches = build_batches(pending)
+    plan = engine.plan_from_ref(
+        ctx.settings, str(task.ref_id) if task and task.ref_id else None
+    )
+    if plan.primary == engine.ENGINE_LLM and plan.provider is None:
+        raise TranslationFailed("大模型翻译方案缺少可用 Provider")
+    batches = (
+        _volc_batches(pending)
+        if plan.primary == engine.ENGINE_VOLC_MT
+        else build_batches(pending)
+    )
     glossary_terms = repo_glossary.list_terms()
     translated = failed = 0
+    fallback_attempted = 0
+    fallback_succeeded = 0
 
     def emit(done: int, total: int, detail: dict[str, Any]) -> None:
         with contextlib.suppress(Exception):
@@ -211,7 +220,15 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
 
     emit(0, len(batches), {
         "stage": "prepare", "lang": lang, "sentences": len(pending),
-        "skipped": skipped, "provider": provider.name, "batches": len(batches),
+        "skipped": skipped,
+        "engine": plan.primary,
+        "provider": plan.provider.name if plan.provider is not None else "火山机器翻译",
+        "fallback": (
+            plan.fallback_provider.name
+            if plan.fallback_provider is not None
+            else ""
+        ),
+        "batches": len(batches),
     })
 
     for no, batch in enumerate(batches, 1):
@@ -222,8 +239,154 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
             )
         emit(no - 1, len(batches), {
             "stage": "translate", "batch": no, "total": len(batches),
-            "sentences": len(batch),
+            "sentences": len(batch), "engine": plan.primary,
         })
+        if plan.primary == engine.ENGINE_VOLC_MT:
+            mt_result = await volc_mt.translate(
+                [row.text for row in batch],
+                target_lang=lang,
+                settings=ctx.settings,
+                project_id=ctx.project_id,
+            )
+            retry_rows: list[repo_utterances.UttRow] = []
+            retry_errors: list[str] = []
+            for index, row in enumerate(batch):
+                item = mt_result.items.get(index)
+                if item is not None and item.ok:
+                    _save_success(
+                        ctx, lang, row, item.text,
+                        provider_id=volc_mt.PROVIDER_ID,
+                        model=volc_mt.MODEL_NAME,
+                    )
+                    translated += 1
+                else:
+                    retry_rows.append(row)
+                    retry_errors.append(
+                        item.error if item is not None else "专用引擎未返回这句话的译文"
+                    )
+
+            if retry_rows and plan.fallback_provider is not None:
+                fallback_attempted += len(retry_rows)
+                ok_count, bad_count = await _translate_with_llm(
+                    ctx,
+                    lang,
+                    retry_rows,
+                    provider=plan.fallback_provider,
+                    glossary_terms=glossary_terms,
+                )
+                translated += ok_count
+                failed += bad_count
+                fallback_succeeded += ok_count
+            else:
+                for row, error in zip(retry_rows, retry_errors, strict=True):
+                    _mark_failed(ctx, lang, row, error)
+                failed += len(retry_rows)
+        else:
+            assert plan.provider is not None
+            ok_count, bad_count = await _translate_with_llm(
+                ctx,
+                lang,
+                batch,
+                provider=plan.provider,
+                glossary_terms=glossary_terms,
+            )
+            translated += ok_count
+            failed += bad_count
+
+    emit(len(batches), len(batches), {
+        "stage": "done", "translated": translated, "failed": failed,
+        "skipped": skipped, "filler_skipped": len(fillers), "lang": lang,
+        "engine": plan.primary, "fallback_attempted": fallback_attempted,
+        "fallback_succeeded": fallback_succeeded,
+    })
+    if failed:
+        raise TranslationFailed(
+            f"双语逐字稿已翻译 {translated} 句，失败 {failed} 句；"
+            "成功译文已保留，可在工程页只重试失败项",
+            detail={"translated": translated, "failed": failed, "skipped": skipped},
+        )
+    log.info(
+        "翻译完成 project=%s lang=%s engine=%s translated=%d skipped=%d batches=%d "
+        "fallback=%d/%d",
+        ctx.project_id, lang, plan.primary, translated, skipped, len(batches),
+        fallback_succeeded, fallback_attempted,
+    )
+    return {
+        "lang": lang,
+        "translated": translated,
+        "failed": 0,
+        "skipped": skipped,
+        "filler_skipped": len(fillers),
+        "batches": len(batches),
+        "engine": plan.primary,
+        "fallback_attempted": fallback_attempted,
+        "fallback_succeeded": fallback_succeeded,
+    }
+
+
+def _volc_batches(
+    rows: list[repo_utterances.UttRow],
+) -> list[list[repo_utterances.UttRow]]:
+    """专用引擎按官方上限切批；不按字符估算，超限时由模块继续拆半。"""
+
+    return [
+        rows[start:start + volc_mt.BATCH_MAX_ITEMS]
+        for start in range(0, len(rows), volc_mt.BATCH_MAX_ITEMS)
+    ]
+
+
+def _save_success(
+    ctx: TaskContext,
+    lang: str,
+    row: repo_utterances.UttRow,
+    text: str,
+    *,
+    provider_id: str,
+    model: str,
+) -> None:
+    repo_translations.upsert_result(
+        utterance_id=row.id,
+        project_id=ctx.project_id,
+        lang=lang,
+        text=text,
+        source_text=row.text,
+        status="ok",
+        provider_id=provider_id,
+        model=model,
+    )
+
+
+def _mark_failed(
+    ctx: TaskContext, lang: str, row: repo_utterances.UttRow, error: str
+) -> None:
+    repo_translations.mark_status(
+        row.id,
+        ctx.project_id,
+        lang,
+        source_text=row.text,
+        status="failed",
+        error=error,
+    )
+
+
+async def _translate_with_llm(
+    ctx: TaskContext,
+    lang: str,
+    rows: list[repo_utterances.UttRow],
+    *,
+    provider: Any,
+    glossary_terms: list[str],
+) -> tuple[int, int]:
+    """用大模型翻译一组行；返回 (成功数, 失败数)，不因单批失败丢掉后续可用批次。"""
+
+    translated = failed = 0
+    batches = build_batches(rows)
+    for batch_no, batch in enumerate(batches, 1):
+        for row in batch:
+            repo_translations.mark_status(
+                row.id, ctx.project_id, lang,
+                source_text=row.text, status="running",
+            )
         batch_text = "\n".join(row.text for row in batch)
         matched_terms = [term for term in glossary_terms if term in batch_text]
         try:
@@ -244,65 +407,37 @@ async def run(ctx: TaskContext) -> dict[str, Any]:
         except LlmBadJson as exc:
             message = str(exc)
             for row in batch:
-                repo_translations.mark_status(
-                    row.id, ctx.project_id, lang,
-                    source_text=row.text, status="failed", error=message,
-                )
+                _mark_failed(ctx, lang, row, message)
             failed += len(batch)
-            log.warning("翻译批次输出不可用 project=%s batch=%d：%s",
-                        ctx.project_id, no, message)
+            log.warning(
+                "翻译批次输出不可用 project=%s batch=%d：%s",
+                ctx.project_id, batch_no, message,
+            )
             continue
         except Exception as exc:
             message = str(exc)
             for row in batch:
-                repo_translations.mark_status(
-                    row.id, ctx.project_id, lang,
-                    source_text=row.text, status="failed", error=message,
-                )
-            failed += len(batch)
-            log.warning("翻译调用失败 project=%s batch=%d：%s",
-                        ctx.project_id, no, message)
+                _mark_failed(ctx, lang, row, message)
+                failed += 1
+            later = [row for b in batches[batch_no:] for row in b]
+            for row in later:
+                _mark_failed(ctx, lang, row, message)
+                failed += 1
+            log.warning(
+                "翻译调用失败 project=%s batch=%d：%s",
+                ctx.project_id, batch_no, message,
+            )
             break
 
         for index, row in enumerate(batch, 1):
             translated_text = got.get(index, "")
             if not translated_text:
-                repo_translations.mark_status(
-                    row.id, ctx.project_id, lang,
-                    source_text=row.text, status="failed",
-                    error="模型没有返回这句话的译文",
-                )
+                _mark_failed(ctx, lang, row, "模型没有返回这句话的译文")
                 failed += 1
                 continue
-            repo_translations.upsert_result(
-                utterance_id=row.id,
-                project_id=ctx.project_id,
-                lang=lang,
-                text=translated_text,
-                source_text=row.text,
-                status="ok",
-                provider_id=provider.id,
-                model=provider.model,
+            _save_success(
+                ctx, lang, row, translated_text,
+                provider_id=provider.id, model=provider.model,
             )
             translated += 1
-
-    emit(len(batches), len(batches), {
-        "stage": "done", "translated": translated, "failed": failed,
-        "skipped": skipped, "filler_skipped": len(fillers), "lang": lang,
-    })
-    if failed:
-        raise TranslationFailed(
-            f"双语逐字稿已翻译 {translated} 句，失败 {failed} 句；"
-            "成功译文已保留，可在工程页只重试失败项",
-            detail={"translated": translated, "failed": failed, "skipped": skipped},
-        )
-    log.info("翻译完成 project=%s lang=%s translated=%d skipped=%d batches=%d",
-             ctx.project_id, lang, translated, skipped, len(batches))
-    return {
-        "lang": lang,
-        "translated": translated,
-        "failed": 0,
-        "skipped": skipped,
-        "filler_skipped": len(fillers),
-        "batches": len(batches),
-    }
+    return translated, failed

@@ -1873,13 +1873,21 @@ async function openTranslationDialog() {
     try {
       estimate = await VS.translationEstimate(PID, langSel.value);
       const c = estimate.cost_estimate || {};
+      const eng = estimate.engine || {};
       const n = Number(estimate.items || 0);
       const cost = c.priced
         ? "预计 ¥" + Number(c.min_yuan || 0).toFixed(3) + "–" +
           Number(c.max_yuan || 0).toFixed(3) + "（约 " + Number(c.call_count || 0) + " 批调用）"
-        : "Provider 未配置单价，无法估算金额";
+        : "费用无法完整估算：请检查引擎配置或 Provider 单价";
+      const engineLine = eng.primary
+        ? "翻译引擎：" + (eng.primary_label || eng.primary) +
+          (eng.can_fallback && eng.fallback_provider
+            ? "；失败句自动回退「" + eng.fallback_provider.name + "」"
+            : "；本任务不回退，失败句会保留原文并可重试")
+        : "翻译引擎：未配置";
       status.replaceChildren(...[
         el("div", { text: translationStatsText(estimate.summary) }),
+        el("div", { class: "small muted", style: { marginTop: "4px" }, text: engineLine }),
         el("div", { class: "small muted", style: { marginTop: "4px" }, text: cost }),
         el("div", { class: "xs muted", style: { marginTop: "4px" },
           text: n

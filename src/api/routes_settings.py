@@ -20,6 +20,7 @@ from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest
 from src.storage import db, repo_audit, repo_llm, repo_projects, repo_utterances
 from src.storage.files import global_disk_stats, shrink_legacy_derived
+from src.translation import engine as translation_engine
 from src.util.ids import now_sec
 
 log = get_logger(__name__)
@@ -54,6 +55,7 @@ def _tunable_view(st: Any) -> dict[str, Any]:
         "tunable_keys": list(TUNABLE_KEYS),
         "overrides": _db_overrides(),
         "config": st.settings.safe_summary(),
+        "engine_status": translation_engine.status(st.settings),
     }
 
 

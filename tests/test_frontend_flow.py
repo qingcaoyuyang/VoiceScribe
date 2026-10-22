@@ -726,6 +726,9 @@ def test_a2_translation_ui_and_keyboard_audit_contract() -> None:
     assert "VS.translationEstimate(PID" in project
     assert "VS.startTranslation(PID" in project
     assert "VS.disableTranslation(PID)" in project
+    assert "翻译引擎：" in project and "失败句自动回退" in project
+    assert "translation_engine" in settings
+    assert "已检测到语音 API Key" in settings and "volc.speech.mt" in settings
     assert "translation_display_mode" in settings
     assert "双语对照" in settings and "仅展示第二语言" in settings
     assert "translation_default_lang" in settings

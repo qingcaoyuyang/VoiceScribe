@@ -59,6 +59,11 @@ const FIELDS = [
     hint: "同时处理的工程数。默认 1（串行）；声纹推理也吃 CPU，上限锁 3（后端会拒绝更大的值）。" },
   { key: "karaoke_enabled", label: "词级卡拉OK高亮", type: "bool",
     hint: "逐字稿随播放逐词点亮。关闭后只整句高亮（老机器可关）。默认开。" },
+  { key: "translation_engine", label: "双语翻译引擎", type: "select",
+    options: [["auto", "自动（优先火山机器翻译，失败句回退大模型）"],
+      ["volc_mt", "只用火山机器翻译（更快、更省）"],
+      ["llm", "只用大模型 Provider（术语与上下文更强）"]],
+    hint: "火山机器翻译直接复用现有语音 API Key，无需另填 Key。若该 Key 设置了资源白名单，需要把 volc.speech.mt 加入权限；首次翻译时会验证。默认「自动」：成功句不重复计费，只有专用引擎失败的句子才回退大模型。" },
   { key: "translation_display_mode", label: "双语逐字稿展示方式", type: "select",
     options: [["bilingual", "双语对照"], ["second_only", "仅展示第二语言"]],
     hint: "双语对照 = 原文在上、译文在下；仅展示第二语言 = 主位置显示译文，缺译/失效时自动回退原文。默认「双语对照」。" },
@@ -120,6 +125,7 @@ const inputs = new Map();
 const fieldNodes = new Map();    // 键 → 该项的 .field-block 节点（搜索时要就地藏/显）
 let currentTunable = {};        // 当前生效值（GET/PUT /api/settings 的 tunable）
 let factoryDefaults = {};       // 出厂默认值（GET /api/settings 的 defaults）
+let engineStatus = {};          // 翻译引擎可用性（只含布尔值/Provider 名称，不含 Key）
 const dirtyKeys = new Set();    // 有未保存改动的键：只在非空时拦「离开页面」
 
 const FIELDS_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
@@ -132,7 +138,8 @@ const FIELDS_BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
 const GROUPS = [
   { form: "form-interface", group: "appearance", blocks: [
     { title: "播放与双语逐字稿",
-      keys: ["karaoke_enabled", "translation_display_mode", "translation_default_lang"] },
+      keys: ["karaoke_enabled", "translation_engine", "translation_display_mode",
+             "translation_default_lang"] },
   ] },
   { form: "form-speakers", group: "speakers", blocks: [
     { title: "认名松紧（日常只需要动这几档）",
@@ -318,8 +325,25 @@ function makeField(f) {
   const node = el("div", { class: "field-block", "data-search": hay }, [
     head, input, el("div", { class: "xs muted", text: f.hint }),
   ]);
+  if (f.key === "translation_engine") {
+    node.appendChild(el("div", {
+      class: "xs muted", style: { marginTop: "4px", color: "var(--muted)" },
+      text: translationEngineStatusText(),
+    }));
+  }
   fieldNodes.set(f.key, node);   // 搜索要在原地藏/显这一块，所以留住节点
   return node;
+}
+
+function translationEngineStatusText() {
+  const keyText = engineStatus.volc_mt_configured
+    ? "已检测到语音 API Key（可用于 volc.speech.mt）"
+    : "未检测到语音 API Key，火山机器翻译不可用";
+  const llmText = engineStatus.llm_configured
+    ? "大模型回退：已就绪" +
+      (engineStatus.llm_provider_name ? "（" + engineStatus.llm_provider_name + "）" : "")
+    : "大模型回退：未配置 Provider";
+  return "当前状态：" + keyText + "；" + llmText + "。";
 }
 
 function buildForms() {
@@ -419,6 +443,7 @@ async function saveKeys(keys, btn, status) {
     const r = await VS.putSettings(values);
     currentTunable = r.tunable || currentTunable;
     if (r.defaults) factoryDefaults = r.defaults;
+    if (r.engine_status) engineStatus = r.engine_status;
     fillForm(currentTunable);
     if (status) status.textContent = savedEffectSummary(Object.keys(values));
     toast("已保存 " + Object.keys(values).length + " 项", "ok");
@@ -464,6 +489,7 @@ async function restoreKeys(keys) {
     const r = await VS.putSettings(values);
     currentTunable = r.tunable || currentTunable;
     if (r.defaults) factoryDefaults = r.defaults;
+    if (r.engine_status) engineStatus = r.engine_status;
     fillForm(currentTunable);
     toast("已恢复默认（" + Object.keys(values).length + " 项）", "ok");
   } catch (err) {
@@ -478,6 +504,7 @@ async function loadSettings() {
     const data = await VS.settings();
     currentTunable = data.tunable || {};
     factoryDefaults = data.defaults || {};
+    engineStatus = data.engine_status || {};
     buildForms();   // 先拿到默认值再渲染，才能显示「默认 0.80」与「恢复默认」
     fillForm(currentTunable);   // 必须晚于 buildForms：控件是它建出来的
     renderCredSummary(data.config || {}, data.overrides || {});

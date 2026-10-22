@@ -8,12 +8,11 @@ from fastapi import APIRouter, Request
 
 from src.api.schemas import TranslationBody, ok, vs
 from src.constants import TaskKind
-from src.llm import registry as llm_registry
 from src.logging_setup import get_logger
 from src.pipeline.errors import InvalidRequest, ProjectNotFound
 from src.state import AppState
 from src.storage import repo_projects, repo_translations
-from src.translation import runner
+from src.translation import engine, runner, volc_mt
 from src.translation.prompts import LANGUAGES
 
 log = get_logger(__name__)
@@ -42,15 +41,22 @@ def _estimate(
     pid: str,
     lang: str,
     provider_id: str | None,
-) -> tuple[dict[str, Any], list[Any], list[Any]]:
+) -> tuple[dict[str, Any], list[Any], list[Any], engine.TranslationPlan]:
     proj = _project(pid)
-    provider = llm_registry.resolve(st.settings, provider_id)
+    plan = engine.build_plan(st.settings, provider_id)
     all_rows, pending, fillers = runner.translation_candidates(pid, lang)
-    cost = runner.estimate_cost(
-        pending, price_in=provider.price_in, price_out=provider.price_out
-    )
+    cost = _cost_estimate(plan, pending)
     summary = repo_translations.summary(pid, lang)
-    return {
+    provider_view = None
+    if plan.provider is not None:
+        provider_view = {
+            "id": plan.provider.id,
+            "name": plan.provider.name,
+            "model": plan.provider.model,
+            "price_in": plan.provider.price_in,
+            "price_out": plan.provider.price_out,
+        }
+    data = {
         "project_id": pid,
         "project": proj.name,
         "lang": lang,
@@ -61,15 +67,51 @@ def _estimate(
         "skipped": len(all_rows) - len(pending) - len(fillers),
         "chars": sum(len(r.text) for r in pending),
         "summary": summary,
-        "provider": {
-            "id": provider.id,
-            "name": provider.name,
-            "model": provider.model,
-            "price_in": provider.price_in,
-            "price_out": provider.price_out,
-        },
+        "engine": engine.view(plan),
+        "provider": provider_view,
         "cost_estimate": cost,
-    }, pending, fillers
+    }
+    return data, pending, fillers, plan
+
+
+def _cost_estimate(
+    plan: engine.TranslationPlan, pending: list[Any]
+) -> dict[str, Any]:
+    """按实际主引擎估算；auto 把“最坏全部回退 LLM”计入上限。"""
+
+    if plan.primary == engine.ENGINE_LLM:
+        assert plan.provider is not None
+        return runner.estimate_cost(
+            pending,
+            price_in=plan.provider.price_in,
+            price_out=plan.provider.price_out,
+        )
+
+    mt_cost = volc_mt.estimate_cost([row.text for row in pending])
+    fallback = plan.fallback_provider
+    if fallback is None:
+        return mt_cost
+    llm_cost = runner.estimate_cost(
+        pending,
+        price_in=fallback.price_in,
+        price_out=fallback.price_out,
+    )
+    priced = bool(mt_cost["priced"] and llm_cost["priced"])
+    return {
+        **mt_cost,
+        "min_yuan": mt_cost["min_yuan"],
+        "max_yuan": round(float(mt_cost["max_yuan"]) + float(llm_cost["max_yuan"]), 6),
+        "priced": priced,
+        "fallback_call_count": llm_cost["call_count"],
+        "fallback_min_yuan": llm_cost["min_yuan"],
+        "fallback_max_yuan": llm_cost["max_yuan"],
+        "basis": (
+            mt_cost["basis"]
+            + f"。自动回退最多再加 {llm_cost['call_count']} 批大模型调用；"
+            "只有专用引擎失败的句子会回退，已成功句不会重复计费"
+            + ("" if priced else "（回退 Provider 未填单价，上限未计入金额）")
+        ),
+    }
 
 
 @router.get("/api/projects/{pid}/translation/estimate")
@@ -82,7 +124,9 @@ async def estimate_translation(
     """免费、只读：展示将补多少句、大约几次调用与金额区间。"""
 
     code = _lang_or_400(lang)
-    data, _pending, _fillers = _estimate(vs(request), pid, code, provider_id)
+    data, _pending, _fillers, _plan = _estimate(
+        vs(request), pid, code, provider_id
+    )
     return ok(data)
 
 
@@ -94,7 +138,7 @@ async def start_translation(
 
     st = vs(request)
     lang = _lang_or_400(body.lang)
-    data, pending, fillers = _estimate(st, pid, lang, body.provider_id)
+    data, pending, fillers, plan = _estimate(st, pid, lang, body.provider_id)
     if not pending:
         runner.mark_fillers_skipped(pid, lang, fillers)
         repo_projects.update_project(
@@ -106,12 +150,13 @@ async def start_translation(
             "lang": lang,
             "enabled": True,
             "already_complete": True,
+            "engine": engine.view(plan),
             "status": data["summary"],
             "cost_estimate": data["cost_estimate"],
         })
     if not body.confirm:
         raise InvalidRequest(
-            "开启双语会产生大模型费用，请先查看预估并确认后再开始",
+            "开启双语会产生翻译费用，请先查看预估并确认后再开始",
             detail={"estimate": data},
         )
 
@@ -123,22 +168,22 @@ async def start_translation(
     ):
         raise InvalidRequest("这个工程的翻译作业正在进行，请稍后再看结果")
 
-    provider = llm_registry.resolve(st.settings, body.provider_id)
     repo_projects.update_project(
         pid, translation_enabled=True, translation_lang=lang
     )
     tid = await st.orchestrator.enqueue(
-        pid, kind=TaskKind.TRANSLATION.value, ref_id=provider.id
+        pid, kind=TaskKind.TRANSLATION.value, ref_id=plan.ref_id
     )
     log.info(
-        "翻译入队 project=%s lang=%s items=%d provider=%s task=%s",
-        pid, lang, len(pending), provider.name, tid,
+        "翻译入队 project=%s lang=%s items=%d engine=%s ref=%s task=%s",
+        pid, lang, len(pending), plan.primary, plan.ref_id, tid,
     )
     return ok({
         "task_id": tid,
         "lang": lang,
         "enabled": True,
         "already_complete": False,
+        "engine": engine.view(plan),
         "status": data["summary"],
         "cost_estimate": data["cost_estimate"],
     })
