@@ -122,7 +122,19 @@
             <span class="field-name">项目（可选）</span>
             <input id="kc-project" type="text" autocomplete="off"
                    placeholder="留空 = 默认项目；知识库不在默认项目时填写项目标识" />
-            <span class="xs muted">列库与检索使用同一个项目标识，避免同名知识库定位错误。</span>
+            <span class="xs muted">留空时，连接测试会用 API Key 自动识别绑定库的项目。</span>
+          </label>
+          <label class="field-block">
+            <span class="field-name">地域 ID</span>
+            <input id="kc-region" type="text" autocomplete="off"
+                   placeholder="cn-beijing" spellcheck="false" />
+            <span class="xs muted">华北2（北京）填 cn-beijing；不写死地区，便于后续接入其他地域。</span>
+          </label>
+          <label class="field-block">
+            <span class="field-name">API Endpoint（高级）</span>
+            <input id="kc-endpoint" type="text" autocomplete="off"
+                   placeholder="api-knowledgebase.mlp.cn-beijing.volces.com" spellcheck="false" />
+            <span class="xs muted">留空会按地域生成；仅允许火山 / BytePlus 域名，避免把请求发往任意主机。</span>
           </label>
         </div>
 
@@ -135,10 +147,12 @@
         <div class="row knowledge-config-actions">
           <button class="btn primary" id="btn-kc-save" type="button">保存连接</button>
           <button class="btn" id="btn-kc-save-test" type="button">保存并测试</button>
+          <button class="btn ghost" id="btn-kc-discover" type="button">用 API Key 识别库与项目</button>
           <button class="btn ghost" id="btn-kc-test" type="button">测试已保存连接</button>
           <button class="btn ghost" id="btn-kc-delete" type="button">移除连接</button>
         </div>
         <div id="kc-result" class="knowledge-config-result" aria-live="polite"></div>
+        <div id="kc-discover-result" class="knowledge-base-list" aria-live="polite"></div>
 
         <details class="subsection knowledge-management">
           <summary class="small"><b>不知道库名？用 AK/SK 加载知识库列表</b></summary>

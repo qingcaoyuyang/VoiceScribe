@@ -456,6 +456,7 @@ export const VS = {
   knowledgeConfig: () => api.get("/api/knowledge/config"),
   putKnowledgeConfig: (body) => api.put("/api/knowledge/config", body),
   testKnowledgeConfig: () => api.post("/api/knowledge/config/test", {}),
+  discoverKnowledgeBases: () => api.post("/api/knowledge/config/discover", {}),
   listKnowledgeBases: () => api.post("/api/knowledge/config/list-bases", {}),
   deleteKnowledgeConfig: () => api.del("/api/knowledge/config"),
 };

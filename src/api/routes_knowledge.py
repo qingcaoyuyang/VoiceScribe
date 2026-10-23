@@ -6,6 +6,7 @@ import json
 import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
@@ -44,6 +45,8 @@ log = get_logger(__name__)
 router = APIRouter(tags=["knowledge"])
 
 _COLLECTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_REGION_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_ENDPOINT_SUFFIXES = (".volces.com", ".volcengineapi.com", ".byteplus.com")
 _VIKING_HELP_URLS = {
     "api-key": (
         "https://console.volcengine.com/vikingdb/knowledge/"
@@ -88,6 +91,32 @@ def _encrypt(settings: Any, value: str | None) -> bytes | None:
         raise KnowledgeUnavailable(
             "知识库凭据无法加密保存，请检查本机主密钥与数据目录权限"
         ) from exc
+
+
+def _normalize_region(value: str | None, fallback: str = "") -> str:
+    region = (value or fallback or viking_client.DEFAULT_REGION).strip()
+    if not _REGION_RE.fullmatch(region):
+        raise InvalidRequest("地域 ID 只能包含小写字母、数字和短横线，例如 cn-beijing")
+    return region
+
+
+def _normalize_endpoint(value: str | None, *, region: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return viking_client.endpoint_for_region(region)
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.scheme != "https" or parsed.path not in {"", "/"}:
+            raise InvalidRequest("Viking Endpoint 只接受 HTTPS 域名，不要带路径")
+        host = parsed.netloc
+    else:
+        host = raw.rstrip("/")
+    if not host or "/" in host or "@" in host:
+        raise InvalidRequest("Viking Endpoint 格式不正确")
+    hostname = host.split(":", 1)[0].lower()
+    if not any(hostname.endswith(suffix) for suffix in _ENDPOINT_SUFFIXES):
+        raise InvalidRequest("Viking Endpoint 必须是 volces.com、volcengineapi.com 或 byteplus.com 域名")
+    return host.lower()
 
 
 def _config_view(row: repo_knowledge_config.KnowledgeConfigRow | None, settings: Any) -> dict[str, Any]:
@@ -189,6 +218,16 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
         )
     if api_key_enc and not collection_name:
         raise InvalidRequest("请填写 Viking 知识库 API Key 绑定的真实知识库名称")
+    region = _normalize_region(
+        body.region,
+        existing.region if existing else viking_client.DEFAULT_REGION,
+    )
+    if body.endpoint.strip():
+        endpoint = _normalize_endpoint(body.endpoint, region=region)
+    elif existing and existing.region == region and existing.endpoint.strip():
+        endpoint = existing.endpoint
+    else:
+        endpoint = viking_client.endpoint_for_region(region)
 
     changed_api_key = existing is None or (
         body.api_key is not None and bool(body.api_key.strip())
@@ -199,10 +238,12 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
         or (body.sk is not None and bool(body.sk.strip()))
     )
     changed_collection = existing is None or existing.collection_name != collection_name
+    changed_region = existing is None or existing.region != region
+    changed_endpoint = existing is None or existing.endpoint != endpoint
     semantic_configured = bool(api_key_enc and collection_name)
     if not semantic_configured:
         status = "not_configured"
-    elif changed_api_key or changed_collection:
+    elif changed_api_key or changed_collection or changed_region or changed_endpoint:
         status = "untested"
     else:
         status = existing.connection_status if existing else "untested"
@@ -210,15 +251,15 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
         api_key_enc=api_key_enc,
         ak_enc=ak_enc,
         sk_enc=sk_enc,
-        region=viking_client.DEFAULT_REGION,
-        endpoint=viking_client.DEFAULT_ENDPOINT,
+        region=region,
+        endpoint=endpoint,
         collection_name=collection_name,
         project=body.project.strip(),
         semantic_enabled=body.semantic_enabled,
         rerank_enabled=body.rerank_enabled,
         connection_status=status,
     )
-    if changed_api_key or changed_collection:
+    if changed_api_key or changed_collection or changed_region or changed_endpoint:
         repo_knowledge_config.reset_test_state(status)
         row = repo_knowledge_config.get_config() or row
     repo_audit.record(
@@ -228,12 +269,15 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
             f"api_key={'updated' if changed_api_key else 'unchanged'}; "
             f"aksk={'configured' if ak_enc and sk_enc else 'none'}; "
             f"management_changed={changed_management}; "
+            f"region={region}; endpoint={endpoint}; "
             f"semantic={body.semantic_enabled}; rerank={body.rerank_enabled}"
         ),
     )
     log.info(
-        "知识库连接已保存 collection=%s semantic=%s rerank=%s management=%s",
+        "知识库连接已保存 collection=%s region=%s endpoint=%s semantic=%s rerank=%s management=%s",
         collection_name,
+        region,
+        endpoint,
         body.semantic_enabled,
         body.rerank_enabled,
         bool(ak_enc and sk_enc),
@@ -250,6 +294,20 @@ async def test_knowledge_config(request: Request) -> dict[str, Any]:
     if row is None or not row.api_key_enc:
         raise KnowledgeNotConfigured("请先保存 Viking API Key 与知识库名称")
     api_key = _decrypt(st.settings, row.api_key_enc, "Viking API Key ")
+    auto_project = ""
+    if not row.project.strip():
+        try:
+            bound = await viking_client.discover_knowledge_bases(
+                api_key=api_key,
+                endpoint=row.endpoint,
+            )
+        except viking_client.VikingError:
+            bound = []
+        matches = [item for item in bound if item.collection_name == row.collection_name]
+        if len(matches) == 1 and matches[0].project:
+            auto_project = matches[0].project
+            repo_knowledge_config.set_project(auto_project)
+            row = repo_knowledge_config.get_config() or row
     started = time.perf_counter()
     try:
         result = await viking_client.search_knowledge(
@@ -272,7 +330,43 @@ async def test_knowledge_config(request: Request) -> dict[str, Any]:
         "hit_count": len(result.hits),
         "request_id": result.request_id,
         "token_usage": result.token_usage,
+        "project": row.project,
+        "auto_discovered_project": auto_project,
     })
+
+
+def _knowledge_base_items(bases: list[viking_client.KnowledgeBase]) -> list[dict[str, Any]]:
+    return [
+        {
+            "collection_name": item.collection_name,
+            "description": item.description,
+            "resource_id": item.resource_id,
+            "project": item.project,
+            "version": item.version,
+            "data_type": item.data_type,
+        }
+        for item in bases
+    ]
+
+
+@router.post("/api/knowledge/config/discover")
+async def discover_knowledge_bases(request: Request) -> dict[str, Any]:
+    """用已保存的库级 API Key 自动发现绑定库及其项目。"""
+
+    st = vs(request)
+    row = repo_knowledge_config.get_config()
+    if row is None or not row.api_key_enc:
+        raise KnowledgeNotConfigured("请先保存 Viking 知识库 API Key")
+    api_key = _decrypt(st.settings, row.api_key_enc, "Viking API Key ")
+    try:
+        bases = await viking_client.discover_knowledge_bases(
+            api_key=api_key,
+            endpoint=row.endpoint,
+        )
+    except viking_client.VikingError as exc:
+        raise _connection_error(exc) from None
+    items = _knowledge_base_items(bases)
+    return ok({"items": items, "total": len(items)})
 
 
 @router.post("/api/knowledge/config/list-bases")
@@ -290,21 +384,15 @@ async def list_knowledge_bases(request: Request) -> dict[str, Any]:
     sk = _decrypt(st.settings, row.sk_enc, "Viking SK ")
     try:
         bases = await viking_client.list_knowledge_bases(
-            ak=ak, sk=sk, endpoint=row.endpoint, project=row.project
+            ak=ak,
+            sk=sk,
+            endpoint=row.endpoint,
+            project=row.project,
+            region=row.region,
         )
     except viking_client.VikingError as exc:
         raise _connection_error(exc) from None
-    items = [
-        {
-            "collection_name": item.collection_name,
-            "description": item.description,
-            "resource_id": item.resource_id,
-            "project": item.project,
-            "version": item.version,
-            "data_type": item.data_type,
-        }
-        for item in bases
-    ]
+    items = _knowledge_base_items(bases)
     return ok({"items": items, "total": len(items)})
 
 

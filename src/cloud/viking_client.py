@@ -24,11 +24,16 @@ log = get_logger(__name__)
 
 DEFAULT_ENDPOINT = "api-knowledgebase.mlp.cn-beijing.volces.com"
 DEFAULT_REGION = "cn-beijing"
+# 知识库目前官方主要提供北京地域；保留映射，避免把“区域”写死成不可配置值。
+REGION_ENDPOINTS = {
+    "cn-beijing": DEFAULT_ENDPOINT,
+}
 SEARCH_PATH = "/api/knowledge/collection/search_knowledge"
 LIST_PATH = "/api/knowledge/collection/list"
 SIGN_SERVICE = "air"
 # 官方签名示例中该值固定为 cn-north-1，即使数据面 endpoint 位于北京。
 SIGN_REGION = "cn-north-1"
+SIGN_REGION_ALIASES = {"cn-beijing": SIGN_REGION}
 REQUEST_TIMEOUT_SEC = 15.0
 CONNECT_TIMEOUT_SEC = 5.0
 
@@ -101,6 +106,21 @@ def _endpoint_url(endpoint: str, path: str) -> str:
     if host.startswith(("https://", "http://")):
         return host.rstrip("/") + path
     return "https://" + host + path
+
+
+def endpoint_for_region(region: str) -> str:
+    """返回某地域的知识库外网 Endpoint；未知地域使用统一的 mlp 域名模板。"""
+
+    normalized = (region or DEFAULT_REGION).strip()
+    return REGION_ENDPOINTS.get(
+        normalized,
+        f"api-knowledgebase.mlp.{normalized}.volces.com",
+    )
+
+
+def sign_region_for_region(region: str) -> str:
+    normalized = (region or DEFAULT_REGION).strip()
+    return SIGN_REGION_ALIASES.get(normalized, normalized)
 
 
 def _safe_message(payload: dict[str, Any], fallback: str) -> str:
@@ -194,8 +214,8 @@ def _raise_for_payload(
     else:
         user_message = {
             "auth_failed": (
-                "Viking 知识库 API Key 鉴权失败：请使用「Viking 知识库 → API Key」"
-                "中绑定目标知识库的 Key；方舟推理 Key、TOS AK/SK 不能用于这里"
+                "Viking 知识库 API Key 未通过鉴权：请确认 Key 来自目标知识库，"
+                "并填写该库所属项目（project）；方舟推理 Key、TOS AK/SK 不能用于这里"
             ),
             "permission_denied": "当前 Viking 知识库 API Key 无权访问该知识库或项目",
             "invalid_request": f"Viking 拒绝了请求参数：{message}",
@@ -307,6 +327,57 @@ async def search_knowledge(
     )
 
 
+def _parse_knowledge_bases(payload: dict[str, Any]) -> list[KnowledgeBase]:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise VikingError("Viking 列库结果缺少 data", code="provider_error")
+    rows = data.get("collection_list")
+    out: list[KnowledgeBase] = []
+    if isinstance(rows, list):
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("collection_name") or "").strip()
+            if not name:
+                continue
+            out.append(
+                KnowledgeBase(
+                    collection_name=name,
+                    description=str(raw.get("description") or ""),
+                    resource_id=str(raw.get("resource_id") or ""),
+                    project=str(raw.get("project") or ""),
+                    version=_as_int(raw.get("version")),
+                    data_type=str(raw.get("data_type") or ""),
+                )
+            )
+    return out
+
+
+async def discover_knowledge_bases(
+    *,
+    api_key: str,
+    endpoint: str = DEFAULT_ENDPOINT,
+) -> list[KnowledgeBase]:
+    """用库级 API Key 查询它可见的知识库；通常只会返回 Key 绑定的库。
+
+    这不是账号级管理面列库。火山对库级 Key 返回的是其授权范围内的集合，
+    正好可以用于自动补齐用户容易漏填的 project。
+    """
+
+    if not api_key:
+        raise VikingError("尚未配置 Viking API Key", code="not_configured")
+    status_code, payload = await _post_json(
+        _endpoint_url(endpoint, LIST_PATH),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload={"brief": True},
+    )
+    _raise_for_payload(status_code, payload, auth_mode="api_key")
+    return _parse_knowledge_bases(payload)
+
+
 def _sha256_hex(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
@@ -322,6 +393,7 @@ def signed_headers(
     endpoint: str,
     path: str,
     body: bytes,
+    sign_region: str = SIGN_REGION,
     at: datetime | None = None,
 ) -> dict[str, str]:
     """火山知识库官方 HMAC-SHA256 签名，返回请求头。"""
@@ -342,7 +414,7 @@ def signed_headers(
     canonical_request = (
         f"POST\n{path}\n\n{canonical_headers}\n\n{signed_header_names}\n{content_sha}"
     )
-    scope = f"{short_date}/{SIGN_REGION}/{SIGN_SERVICE}/request"
+    scope = f"{short_date}/{sign_region}/{SIGN_SERVICE}/request"
     string_to_sign = (
         f"HMAC-SHA256\n{x_date}\n{scope}\n{_sha256_hex(canonical_request.encode('utf-8'))}"
     )
@@ -368,6 +440,7 @@ async def list_knowledge_bases(
     sk: str,
     endpoint: str = DEFAULT_ENDPOINT,
     project: str = "",
+    region: str = DEFAULT_REGION,
 ) -> list[KnowledgeBase]:
     """AK/SK 管理面列库；库级 API Key 不经过此路径。"""
 
@@ -383,30 +456,15 @@ async def list_knowledge_bases(
     host = endpoint.strip().strip("/")
     status_code, payload = await _post_json(
         _endpoint_url(host, LIST_PATH),
-        headers=signed_headers(ak=ak, sk=sk, endpoint=host, path=LIST_PATH, body=body),
+        headers=signed_headers(
+            ak=ak,
+            sk=sk,
+            endpoint=host,
+            path=LIST_PATH,
+            body=body,
+            sign_region=sign_region_for_region(region),
+        ),
         body=body,
     )
     _raise_for_payload(status_code, payload, auth_mode="management")
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        raise VikingError("Viking 列库结果缺少 data", code="provider_error")
-    rows = data.get("collection_list")
-    out: list[KnowledgeBase] = []
-    if isinstance(rows, list):
-        for raw in rows:
-            if not isinstance(raw, dict):
-                continue
-            name = str(raw.get("collection_name") or "").strip()
-            if not name:
-                continue
-            out.append(
-                KnowledgeBase(
-                    collection_name=name,
-                    description=str(raw.get("description") or ""),
-                    resource_id=str(raw.get("resource_id") or ""),
-                    project=str(raw.get("project") or ""),
-                    version=_as_int(raw.get("version")),
-                    data_type=str(raw.get("data_type") or ""),
-                )
-            )
-    return out
+    return _parse_knowledge_bases(payload)

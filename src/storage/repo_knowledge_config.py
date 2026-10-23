@@ -129,6 +129,17 @@ def update_preferences(
     )
 
 
+def set_project(project: str) -> None:
+    """自动识别项目后只更新目标字段，不碰凭据或连接状态。"""
+
+    from src.storage import db
+
+    db.execute(
+        "UPDATE knowledge_connector_config SET project=?, updated_at=? WHERE id=1",
+        (project, now_sec()),
+    )
+
+
 def set_test_status(status: str, *, error_code: str = "") -> None:
     from src.storage import db
 
@@ -167,6 +178,7 @@ def raw_view(row: KnowledgeConfigRow | None) -> dict[str, Any]:
         return {
             "collection_name": "",
             "region": "cn-beijing",
+            "endpoint": "api-knowledgebase.mlp.cn-beijing.volces.com",
             "project": "",
             "semantic_enabled": True,
             "rerank_enabled": True,
@@ -177,6 +189,7 @@ def raw_view(row: KnowledgeConfigRow | None) -> dict[str, Any]:
     return {
         "collection_name": row.collection_name,
         "region": row.region,
+        "endpoint": row.endpoint,
         "project": row.project,
         "semantic_enabled": bool(row.semantic_enabled),
         "rerank_enabled": bool(row.rerank_enabled),

@@ -1582,6 +1582,8 @@ function renderKnowledgeConfig(cfg) {
   knowledgeConfig = cfg || {};
   byId("kc-collection").value = cfg.collection_name || "";
   byId("kc-project").value = cfg.project || "";
+  byId("kc-region").value = cfg.region || "cn-beijing";
+  byId("kc-endpoint").value = cfg.endpoint || "";
   byId("kc-semantic").checked = cfg.semantic_enabled !== false;
   byId("kc-rerank").checked = cfg.rerank_enabled !== false;
   byId("kc-api-key").value = "";
@@ -1596,6 +1598,7 @@ function renderKnowledgeConfig(cfg) {
   syncKnowledgeLoadState();
   byId("btn-kc-clear-aksk").disabled = !cfg.has_management_credentials;
   byId("btn-kc-test").disabled = !cfg.configured;
+  byId("btn-kc-discover").disabled = !cfg.has_api_key;
 
   const status = knowledgeStatus(cfg);
   const host = byId("knowledge-config-status");
@@ -1637,6 +1640,8 @@ function knowledgeBody(extra = {}) {
   return {
     collection_name: byId("kc-collection").value.trim(),
     project: byId("kc-project").value.trim(),
+    region: byId("kc-region").value.trim() || "cn-beijing",
+    endpoint: byId("kc-endpoint").value.trim(),
     semantic_enabled: byId("kc-semantic").checked,
     rerank_enabled: byId("kc-rerank").checked,
     api_key: apiKey || null,
@@ -1691,6 +1696,9 @@ async function testKnowledgeConnection() {
     result.replaceChildren(
       el("span", { class: "tag ok", text: "连接成功" }),
       el("span", { class: "small", text: `延迟 ${r.latency_ms} ms · 返回 ${r.hit_count} 条` }),
+      r.auto_discovered_project
+        ? el("span", { class: "small", text: `已自动识别项目 ${r.auto_discovered_project}` })
+        : null,
       el("span", { class: "xs muted", text: r.request_id ? `request_id ${r.request_id}` : "" }),
     );
     toast("Viking 连接测试通过", "ok");
@@ -1709,6 +1717,57 @@ async function testKnowledgeConnection() {
   } finally {
     await loadKnowledgeConfig();
     btn.disabled = !knowledgeConfig?.configured;
+  }
+}
+
+async function discoverKnowledgeBases() {
+  const btn = byId("btn-kc-discover");
+  const host = byId("kc-discover-result");
+  btn.disabled = true;
+  host.textContent = "正在用 API Key 查询绑定库与项目…";
+  try {
+    const data = await VS.discoverKnowledgeBases();
+    if (!data.items.length) {
+      host.replaceChildren(el("p", {
+        class: "small muted",
+        text: "这个 API Key 没有返回可见知识库；请确认它来自目标知识库的访问控制页。",
+      }));
+      return;
+    }
+    const select = el("select", { id: "kc-discover-select", "aria-label": "选择 API Key 可见知识库" });
+    for (const item of data.items) {
+      select.appendChild(el("option", {
+        value: item.collection_name,
+        text: `${item.collection_name}${item.project ? ` · ${item.project}` : ""}`,
+      }));
+    }
+    const use = el("button", {
+      class: "btn primary sm", type: "button", text: "使用此库与项目",
+      onclick: async () => {
+        const item = data.items.find((x) => x.collection_name === select.value);
+        if (!item) return;
+        byId("kc-collection").value = item.collection_name;
+        byId("kc-project").value = item.project || "";
+        const cfg = await saveKnowledgeConfig(false);
+        if (cfg) {
+          byId("kc-result").textContent = "已填入库名与项目，请点击「测试已保存连接」。";
+          toast("已识别知识库与项目", "ok");
+        }
+      },
+    });
+    host.replaceChildren(
+      el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } }, [select, use]),
+      el("div", { class: "xs muted", style: { marginTop: "6px" },
+        text: `API Key 可见 ${data.total} 个知识库；选择后会同时填入项目。` }),
+    );
+  } catch (err) {
+    host.replaceChildren(el("p", {
+      class: "small", style: { color: "var(--bad)" },
+      text: err.message || "识别失败",
+    }));
+    toastError(err);
+  } finally {
+    btn.disabled = !knowledgeConfig?.has_api_key;
   }
 }
 
@@ -1786,7 +1845,15 @@ function wireKnowledgeConfig() {
     await testKnowledgeConnection();
   });
   byId("btn-kc-test").addEventListener("click", testKnowledgeConnection);
+  byId("btn-kc-discover").addEventListener("click", discoverKnowledgeBases);
   byId("btn-kc-load").addEventListener("click", loadKnowledgeBases);
+  byId("kc-region").addEventListener("input", () => {
+    const region = byId("kc-region").value.trim() || "cn-beijing";
+    const endpoint = byId("kc-endpoint");
+    if (!endpoint.value.trim() || endpoint.value.startsWith("api-knowledgebase.mlp.")) {
+      endpoint.value = `api-knowledgebase.mlp.${region}.volces.com`;
+    }
+  });
   byId("kc-ak").addEventListener("input", syncKnowledgeLoadState);
   byId("kc-sk").addEventListener("input", syncKnowledgeLoadState);
   byId("btn-kc-clear-aksk").addEventListener("click", async () => {

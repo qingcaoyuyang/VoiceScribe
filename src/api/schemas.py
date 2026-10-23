@@ -200,6 +200,8 @@ class KnowledgeConfigBody(BaseModel):
     clear_management_credentials: bool = False
     collection_name: str = Field(default="", max_length=128)
     project: str = Field(default="", max_length=128)
+    region: str = Field(default="", max_length=64)
+    endpoint: str = Field(default="", max_length=255)
     semantic_enabled: bool = True
     rerank_enabled: bool = True
 

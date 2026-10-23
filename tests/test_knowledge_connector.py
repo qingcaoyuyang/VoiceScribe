@@ -67,6 +67,8 @@ def _save(
     sk: str | None = None,
     collection: str = "voicescribe_knowledge",
     project: str = "",
+    region: str = "",
+    endpoint: str = "",
     semantic: bool = True,
 ) -> dict:
     response = api.put("/api/knowledge/config", json={
@@ -75,6 +77,8 @@ def _save(
         "sk": sk,
         "collection_name": collection,
         "project": project,
+        "region": region,
+        "endpoint": endpoint,
         "semantic_enabled": semantic,
         "rerank_enabled": True,
     })
@@ -302,6 +306,105 @@ def test_connection_test_records_success_and_auth_failure(
     assert changed["connection_status"] == "untested"
     assert changed["last_tested_at"] is None
     assert changed["last_error_code"] == ""
+
+
+def test_api_key_discovers_bound_project_and_retries_search(
+    client: TestClient,
+) -> None:
+    """用户只填 Key/库名时，自动从 Key 可见库补齐 project，避免 1000001。"""
+
+    _save(client)
+    bound_project = "volcengine_standalone_project_test_platform_"
+    search_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {API_KEY}"
+        if request.url.path == viking_client.LIST_PATH:
+            return httpx.Response(200, json={
+                "code": 0,
+                "request_id": "req-discover",
+                "data": {"collection_list": [{
+                    "collection_name": "voicescribe_knowledge",
+                    "resource_id": "kb-test-resource",
+                    "project": bound_project,
+                    "description": "for voicescribe",
+                }]},
+            })
+        assert request.url.path == viking_client.SEARCH_PATH
+        payload = json.loads(request.content)
+        search_payloads.append(payload)
+        if payload.get("project") != bound_project:
+            return httpx.Response(400, json={
+                "code": 1000001,
+                "message": "api key auth failed",
+                "request_id": "req-project",
+            })
+        return httpx.Response(200, json={
+            "code": 0,
+            "request_id": "req-project-ok",
+            "data": {"result_list": []},
+        })
+
+    viking_client.set_transport(httpx.MockTransport(handler))
+    result = _data(client.post("/api/knowledge/config/test"))
+    assert result["connection_status"] == "connected"
+    assert result["auto_discovered_project"] == bound_project
+    assert result["project"] == bound_project
+    assert search_payloads == [{
+        "name": "voicescribe_knowledge",
+        "query": "VoiceScribe 连接测试",
+        "limit": 1,
+        "pre_processing": {"return_token_usage": True},
+        "post_processing": {
+            "rerank_switch": False,
+            "rerank_model": "base-multilingual-rerank",
+            "retrieve_count": 1,
+            "chunk_group": False,
+        },
+        "project": bound_project,
+    }]
+    row = db.query_one("SELECT project FROM knowledge_connector_config WHERE id=1")
+    assert row is not None
+    assert row["project"] == bound_project
+
+
+def test_api_key_discovery_lists_bound_collection(client: TestClient) -> None:
+    _save(client)
+    viking_client.set_transport(httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "code": 0,
+            "request_id": "req-discover-only",
+            "data": {"collection_list": [{
+                "collection_name": "voicescribe_knowledge",
+                "project": "project-from-key",
+                "description": "bound collection",
+            }]},
+        }) if request.url.path == viking_client.LIST_PATH else httpx.Response(404)
+    ))
+    found = _data(client.post("/api/knowledge/config/discover"))
+    assert found["total"] == 1
+    assert found["items"][0]["collection_name"] == "voicescribe_knowledge"
+    assert found["items"][0]["project"] == "project-from-key"
+
+
+def test_region_and_endpoint_are_configurable(client: TestClient) -> None:
+    configured = _save(
+        client,
+        region="cn-shanghai",
+        endpoint="api-knowledgebase.mlp.cn-shanghai.volces.com",
+    )
+    assert configured["region"] == "cn-shanghai"
+    assert configured["endpoint"] == "api-knowledgebase.mlp.cn-shanghai.volces.com"
+    assert configured["connection_status"] == "untested"
+
+    invalid = client.put("/api/knowledge/config", json={
+        "api_key": None,
+        "collection_name": "voicescribe_knowledge",
+        "region": "cn-shanghai",
+        "endpoint": "https://example.com/steal",
+    })
+    assert invalid.status_code == 400
+    assert invalid.json()["error_code"] == "INVALID_REQUEST"
 
 
 def test_management_credentials_load_signed_collection_list(
