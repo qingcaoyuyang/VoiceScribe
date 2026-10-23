@@ -833,6 +833,7 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "VS.generateChapters" in project and "jumpToChapter" in project
     assert "VS.chapterEstimate" in project and "S.chapterReadiness" in project
     assert "chapter-timeline" in project and "chapter-stop" in project
+    assert "chapter-legacy-note" in project and "这是旧版章节" in project
     assert "points: points.value.split" in project
     assert "重新分段" not in project
     load_chapters = project.split("async function loadChapters", 1)[1]\
@@ -841,6 +842,7 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "VS.samples" in speakers and "VS.patchSample" in speakers
     assert "排除后立即参与中心重算" in speakers
     assert ".chapter-stop-body" in css and ".chapter-timeline-list" in css
+    assert ".chapter-legacy-note" in css
     assert ".rail-section-summary" in css and ".knowledge-hero" in css
 
 

@@ -363,6 +363,8 @@ function renderChapterTimeline() {
   const host = byId("chapter-timeline");
   if (!host) return;
   const chapters = S.chapters || [];
+  const legacy = chapters.some((ch) =>
+    !["llm-global-v1", "llm-map-reduce-v1"].includes(String(ch.method || "")));
   const meta = byId("chapters-meta");
   if (meta) meta.textContent = chapters.length
     ? chapters.length + " 章 · 点击定位"
@@ -384,6 +386,10 @@ function renderChapterTimeline() {
       onclick: () => confirmGenerateChapters(),
     }) : null,
   ]);
+  const legacyNote = legacy ? el("div", { class: "chapter-legacy-note", role: "status" }, [
+    el("strong", { text: "这是旧版章节" }),
+    el("span", { text: "旧版只按停顿切分，没有逐章明细。重新整理会通读全篇，成功后一次性覆盖。" }),
+  ]) : null;
   for (const ch of chapters) {
     const points = Array.isArray(ch.points) ? ch.points : [];
     const item = el("article", {
@@ -418,7 +424,7 @@ function renderChapterTimeline() {
     });
     list.appendChild(item);
   }
-  host.replaceChildren(toolbar, list);
+  host.replaceChildren(...[toolbar, legacyNote, list].filter(Boolean));
 }
 
 async function loadChapters({ auto = false } = {}) {
