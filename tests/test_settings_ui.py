@@ -21,9 +21,12 @@ from src.config import TUNABLE_KEYS
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
-PAGES = ["index.html", "project.html", "record.html", "speakers.html", "settings.html"]
-GROUPS = ["overview", "appearance", "speakers", "glossary", "llm", "profile", "cost",
-          "storage", "privacy"]
+PAGES = [
+    "index.html", "project.html", "record.html", "speakers.html", "settings.html",
+    "knowledge.html",
+]
+GROUPS = ["overview", "appearance", "speakers", "glossary", "knowledge", "llm",
+          "profile", "cost", "storage", "privacy"]
 
 
 @pytest.fixture
@@ -96,6 +99,7 @@ def test_settings_page_has_grouped_panes() -> None:
     v0.16.0 起多一个 `glossary`（术语表/热词）—— 它从工程页搬到了设置页，因为那张表
     **全系统共用一份**（见 src/storage/repo_glossary.py）。它没有可调参数，所以不在 GROUPS
     表单声明里，只在「左侧导航 + 分组块」这一层出现（顺序与 GROUPS 常量一致）。
+    v0.18.0 的知识库连接同理，是独立凭据与连接测试区块。
     """
 
     text = (WEB / "settings.html").read_text(encoding="utf-8")
@@ -107,7 +111,9 @@ def test_settings_page_has_grouped_panes() -> None:
         assert f'id="{form}"' in text, f"缺少表单容器 #{form}"
     assert 'id="settings-nav"' in text and 'id="settings-body"' in text
     assert 'id="btn-glossary-edit"' in text, "术语表要在设置页有编辑入口"
-    assert "js/settings.js?v=7" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
+    for field in ["kc-api-key", "kc-collection", "btn-kc-test", "btn-kc-load"]:
+        assert f'id="{field}"' in text, f"知识库连接缺少 #{field}"
+    assert "js/settings.js?v=8" in text, "改过设置页要抬版本号，否则用户 Chrome 拿到旧脚本"
 
 
 def test_settings_nav_direct_dom_nodes() -> None:

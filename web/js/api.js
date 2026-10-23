@@ -453,6 +453,11 @@ export const VS = {
   rebuildEntities: (projectId = null) =>
     api.post("/api/knowledge/entities/rebuild", projectId ? { project_id: projectId } : {}),
   askKnowledge: (body) => api.post("/api/knowledge/ask", body),
+  knowledgeConfig: () => api.get("/api/knowledge/config"),
+  putKnowledgeConfig: (body) => api.put("/api/knowledge/config", body),
+  testKnowledgeConfig: () => api.post("/api/knowledge/config/test", {}),
+  listKnowledgeBases: () => api.post("/api/knowledge/config/list-bases", {}),
+  deleteKnowledgeConfig: () => api.del("/api/knowledge/config"),
 };
 
 // ---------------- SSE（断线重连由 EventSource 自身负责，Last-Event-ID 自动带） ----------------

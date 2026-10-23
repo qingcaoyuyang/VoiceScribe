@@ -78,21 +78,35 @@
 
     <div class="knowledge-grid">
       <section class="card knowledge-ask">
-        <div class="knowledge-section-head">
-          <div>
-            <span class="eyebrow">带引用问答</span>
-            <h2>先找证据，再回答</h2>
+        <div class="knowledge-connector-gate locked" id="knowledge-ask-gate">
+          <div class="knowledge-gate-copy">
+            <span class="knowledge-connector-state" id="knowledge-connector-state">检查连接中</span>
+            <div>
+              <strong id="knowledge-connector-title">Viking 语义增强未检测</strong>
+              <span class="small muted" id="knowledge-connector-desc">正在读取知识库连接状态…</span>
+            </div>
+            <a class="btn ghost sm" id="knowledge-config-link" href="/settings.html#knowledge">
+              配置 Viking 连接 →
+            </a>
           </div>
-          <span class="tag">可能调用模型</span>
+          <div class="knowledge-gated-content" id="knowledge-gated-content">
+            <div class="knowledge-section-head">
+              <div>
+                <span class="eyebrow">语义召回 + 带引用问答</span>
+                <h2>先找证据，再回答</h2>
+              </div>
+              <span class="tag">可能调用模型</span>
+            </div>
+            <p class="small muted">Viking 语义召回补充“换一种说法也能命中”的知识，本地逐字稿负责原文回验与回链。每条结论都必须附可核验引用；引用校验不通过时整次回答作废。</p>
+            <textarea id="ask-input" rows="4" maxlength="500"
+              placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
+            <div class="knowledge-actions">
+              <span class="small muted">默认使用设置中的默认 Provider</span>
+              <button class="btn primary" id="btn-ask" type="button">引用问答</button>
+            </div>
+            <div id="ask-result" class="ask-result"></div>
+          </div>
         </div>
-        <p class="small muted">模型只能读本次检索到的逐字稿片段。每条结论都必须附原文引用；引用校验不通过时整次回答作废。</p>
-        <textarea id="ask-input" rows="4" maxlength="500"
-          placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
-        <div class="knowledge-actions">
-          <span class="small muted">默认使用设置中的默认 Provider</span>
-          <button class="btn primary" id="btn-ask" type="button">引用问答</button>
-        </div>
-        <div id="ask-result" class="ask-result"></div>
       </section>
 
       <aside class="card knowledge-entity-panel">
@@ -123,6 +137,6 @@
     </section>
   </main>
 
-  <script type="module" src="/js/knowledge.js"></script>
+  <script type="module" src="/js/knowledge.js?v=2"></script>
 </body>
 </html>

@@ -432,3 +432,24 @@ CREATE INDEX IF NOT EXISTS idx_utt_entities_entity
   ON utterance_entities(entity_id, project_id);
 CREATE INDEX IF NOT EXISTS idx_utt_entities_project
   ON utterance_entities(project_id, entity_id);
+
+-- 知识库连接器（v0.18）：只保存 AES-GCM 密文与可公开的接入元数据。
+-- 库级 API Key 只能访问绑定知识库；AK/SK 仅用于需要列库的管理场景。
+-- 单例表（id=1），避免多套互相矛盾的连接配置。
+CREATE TABLE IF NOT EXISTS knowledge_connector_config (
+  id                 INTEGER PRIMARY KEY CHECK (id = 1),
+  api_key_enc        BLOB,
+  ak_enc             BLOB,
+  sk_enc             BLOB,
+  region             TEXT NOT NULL DEFAULT 'cn-beijing',
+  endpoint           TEXT NOT NULL DEFAULT 'api-knowledgebase.mlp.cn-beijing.volces.com',
+  collection_name    TEXT NOT NULL DEFAULT 'voicescribe_knowledge',
+  project            TEXT NOT NULL DEFAULT '',
+  semantic_enabled   INTEGER NOT NULL DEFAULT 1,
+  rerank_enabled     INTEGER NOT NULL DEFAULT 1,
+  connection_status  TEXT NOT NULL DEFAULT 'not_configured',
+  last_tested_at     INTEGER,
+  last_error_code    TEXT NOT NULL DEFAULT '',
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);

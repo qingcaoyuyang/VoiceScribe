@@ -186,6 +186,23 @@ class EntityRebuildBody(BaseModel):
     project_id: str | None = None
 
 
+class KnowledgeConfigBody(BaseModel):
+    """Viking 连接配置。
+
+    `api_key` / `ak` / `sk` 留空表示保留已保存的密文；首次保存必须提供 API Key。
+    `clear_management_credentials=true` 会明确移除 AK/SK，不影响库级 API Key。
+    """
+
+    api_key: str | None = Field(default=None, max_length=2048)
+    ak: str | None = Field(default=None, max_length=1024)
+    sk: str | None = Field(default=None, max_length=2048)
+    clear_management_credentials: bool = False
+    collection_name: str = Field(default="voicescribe_knowledge", min_length=1, max_length=128)
+    project: str = Field(default="", max_length=128)
+    semantic_enabled: bool = True
+    rerank_enabled: bool = True
+
+
 class SamplePatchBody(BaseModel):
     """多样本治理：撤销或恢复一条样本参与中心重算。"""
 

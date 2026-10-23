@@ -326,6 +326,24 @@ class TranslationFailed(VoiceScribeError):
     status_code = 502
 
 
+class KnowledgeNotConfigured(VoiceScribeError):
+    error_code = ErrorCode.KNOWLEDGE_NOT_CONFIGURED
+    retryable = False
+    status_code = 400
+
+
+class KnowledgeAuthFailed(VoiceScribeError):
+    error_code = ErrorCode.KNOWLEDGE_AUTH_FAILED
+    retryable = False
+    status_code = 401
+
+
+class KnowledgeUnavailable(VoiceScribeError):
+    error_code = ErrorCode.KNOWLEDGE_UNAVAILABLE
+    retryable = True
+    status_code = 502
+
+
 class ConsentRequired(VoiceScribeError):
     """S6：建档/录样本前必须勾选知情同意。"""
 

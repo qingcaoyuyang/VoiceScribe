@@ -4,7 +4,7 @@
   1. 文件齐全 + ES module 语法过关（有 node 才跑，没有则跳过语法层）；
   2. JS 里引用的 DOM id 必须真实存在于对应 HTML（wireToolbar 的映射也算引用）；
   3. 全部前端资源同源：不允许出现任何外部 http(s)/CDN 引用（离线可用，H7）。
-再用 TestClient 验证 FastAPI 静态挂载真的把 5 个页面 + /js + /css /vendor 挂上了。
+再用 TestClient 验证 FastAPI 静态挂载真的把 6 个页面 + /js + /css /vendor 挂上了。
 """
 
 from __future__ import annotations
@@ -808,6 +808,11 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "VS.knowledgeEntities" in knowledge and "cooccurrence" in knowledge
     assert "解决什么问题" in knowledge_html and "追溯结论依据" in knowledge_html
     assert "会议记忆" in knowledge_html
+    assert 'id="knowledge-ask-gate"' in knowledge_html
+    assert 'href="/settings.html#knowledge"' in knowledge_html
+    assert "VS.knowledgeConfig" in knowledge and "configured" in knowledge
+    assert "semantic-trace" in knowledge
+    assert "Viking 语义召回" in knowledge_html
     assert 'id="chapter-strip"' in project_html
     assert "VS.generateChapters" in project and "jumpToChapter" in project
     assert "VS.samples" in speakers and "VS.patchSample" in speakers

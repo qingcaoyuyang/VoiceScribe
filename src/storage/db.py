@@ -51,6 +51,7 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "entities",
     "utterance_entities",
     "utterance_fts",
+    "knowledge_connector_config",
 )
 
 
@@ -292,6 +293,19 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "M-27e",
         "CREATE INDEX IF NOT EXISTS idx_utt_entities_project "
         "ON utterance_entities(project_id, entity_id)",
+    ),
+    (
+        "M-28a",
+        "CREATE TABLE IF NOT EXISTS knowledge_connector_config ("
+        "id INTEGER PRIMARY KEY CHECK (id=1), api_key_enc BLOB, ak_enc BLOB, sk_enc BLOB, "
+        "region TEXT NOT NULL DEFAULT 'cn-beijing', "
+        "endpoint TEXT NOT NULL DEFAULT 'api-knowledgebase.mlp.cn-beijing.volces.com', "
+        "collection_name TEXT NOT NULL DEFAULT 'voicescribe_knowledge', "
+        "project TEXT NOT NULL DEFAULT '', semantic_enabled INTEGER NOT NULL DEFAULT 1, "
+        "rerank_enabled INTEGER NOT NULL DEFAULT 1, "
+        "connection_status TEXT NOT NULL DEFAULT 'not_configured', last_tested_at INTEGER, "
+        "last_error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, "
+        "updated_at INTEGER NOT NULL)",
     ),
 )
 

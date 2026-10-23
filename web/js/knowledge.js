@@ -17,6 +17,7 @@ const state = {
   kind: "all",
   selectedEntity: null,
   searchTerms: [],
+  knowledgeConfig: null,
 };
 
 function projectName(pid) {
@@ -120,14 +121,91 @@ function renderCitations(answer, citations) {
       continue;
     }
     const c = byIdMap.get(m[1]);
-    host.append(el("a", {
-      class: "citation-marker", href: jumpUrl(c), title: c.quote, text: `[${m[1]}]`,
-    }));
+    if (c.source_kind === "viking" || !c.project_id) {
+      host.append(el("span", {
+        class: "citation-marker", title: c.quote, text: `[${m[1]}]`,
+      }));
+    } else {
+      host.append(el("a", {
+        class: "citation-marker", href: jumpUrl(c), title: c.quote, text: `[${m[1]}]`,
+      }));
+    }
   }
   return host;
 }
 
+function citationCard(c) {
+  const isViking = c.source_kind === "viking" || !c.project_id;
+  const title = isViking
+    ? `Viking 文档 · ${c.doc_name || c.project_name || "知识库切片"}`
+    : `《${c.project_name}》第 ${c.seq + 1} 句 · ${c.speaker} · ${fmtClock(c.start_ms)}`;
+  const children = [
+    el("span", { class: "tag auto", text: c.evidence_id }),
+    el("div", {}, [
+      el("div", { class: "small", text: title }),
+      c.chunk_title ? el("div", { class: "xs muted", text: c.chunk_title }) : null,
+      el("div", { class: "xs muted", text: "“" + c.quote + "”" }),
+    ]),
+  ].filter(Boolean);
+  return isViking
+    ? el("div", { class: "citation-card" }, children)
+    : el("a", { class: "citation-card", href: jumpUrl(c) }, children);
+}
+
+function renderRetrieval(host, retrieval) {
+  if (!host || !retrieval) return;
+  const semantic = retrieval.semantic || {};
+  const meta = {
+    used: ["语义召回已使用", "ok"],
+    disabled: ["语义召回已关闭", "auto"],
+    not_configured: ["语义召回未配置", "failed"],
+    degraded: ["语义召回降级，本次仅用本地证据", "failed"],
+  }[semantic.status] || ["语义召回状态未知", ""];
+  host.replaceChildren(
+    el("span", { class: "tag", text: `本地证据 ${retrieval.local_count || 0} 条` }),
+    el("span", { class: "tag " + meta[1], text: `${meta[0]} · ${retrieval.semantic_count || 0} 条` }),
+    semantic.error_code
+      ? el("span", { class: "xs muted", text: `原因：${semantic.error_code}` })
+      : null,
+  );
+}
+
+function applyKnowledgeConfig(cfg) {
+  state.knowledgeConfig = cfg || null;
+  const configured = !!cfg?.configured;
+  const gate = byId("knowledge-ask-gate");
+  gate.classList.toggle("locked", !configured);
+  const badge = byId("knowledge-connector-state");
+  badge.classList.toggle("on", configured);
+  badge.textContent = configured
+    ? (cfg.connection_status === "connected" ? "Viking 已连接" : "Viking 已配置")
+    : "未配置 API Key";
+  byId("knowledge-connector-title").textContent = configured
+    ? `语义检索 · ${cfg.collection_name || "知识库"}`
+    : "配置 Viking API Key 后启用语义问答";
+  byId("knowledge-connector-desc").textContent = configured
+    ? "Viking 负责语义召回；回答仍要回到本地原文或知识库切片做引用校验。"
+    : "本地全文检索与实体图谱仍可使用。语义召回和引用问答需要先保存 API Key 与知识库名称。";
+  byId("knowledge-config-link").textContent = configured
+    ? "管理 Viking 连接 →"
+    : "去设置填写 API Key →";
+}
+
+async function loadKnowledgeConfig() {
+  try {
+    applyKnowledgeConfig(await VS.knowledgeConfig());
+  } catch (err) {
+    applyKnowledgeConfig(null);
+    byId("knowledge-connector-title").textContent = "知识库连接状态读取失败";
+    byId("knowledge-connector-desc").textContent = err.message || "请检查服务状态后重试";
+  }
+}
+
 async function ask(confirmNow = false) {
+  if (!state.knowledgeConfig?.configured) {
+    toast("请先在设置中配置 Viking API Key 与知识库名称", "error");
+    return;
+  }
   const question = byId("ask-input").value.trim();
   if (!question) { toast("请先输入问题", "error"); byId("ask-input").focus(); return; }
   const projectId = byId("knowledge-project").value;
@@ -175,23 +253,21 @@ async function ask(confirmNow = false) {
         el("p", { text: data.answer }),
         data.invalid?.length ? el("div", { class: "xs muted", text: "校验问题：" + data.invalid.join("；") }) : null,
       ]));
+      const trace = el("div", { class: "semantic-trace" });
+      renderRetrieval(trace, data.retrieval);
+      host.appendChild(trace);
       return;
     }
+    const trace = el("div", { class: "semantic-trace" });
     host.replaceChildren(
       renderCitations(data.answer, data.citations || []),
       el("div", { class: "citation-list" }, [
         el("div", { class: "small muted", style: { marginBottom: "6px" }, text: "引用来源" }),
-        ...(data.citations || []).map((c) => el("a", {
-          class: "citation-card", href: jumpUrl(c),
-        }, [
-          el("span", { class: "tag auto", text: c.evidence_id }),
-          el("div", {}, [
-            el("div", { class: "small", text: `《${c.project_name}》第 ${c.seq + 1} 句 · ${c.speaker} · ${fmtClock(c.start_ms)}` }),
-            el("div", { class: "xs muted", text: "“" + c.quote + "”" }),
-          ]),
-        ])),
+        ...(data.citations || []).map(citationCard),
       ]),
+      trace,
     );
+    renderRetrieval(trace, data.retrieval);
   } catch (err) {
     host.replaceChildren();
     toastError(err);
@@ -314,6 +390,7 @@ async function rebuildEntities() {
 
 async function main() {
   initChrome();
+  await loadKnowledgeConfig();
   try {
     await loadProjects();
   } catch (err) {

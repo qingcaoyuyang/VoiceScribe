@@ -227,14 +227,14 @@ function wireSearch() {
 const GROUP_LABEL = {
   overview: "概览与状态", appearance: "外观与界面", speakers: "声纹与认名", llm: "纪要与大模型",
   profile: "人物画像", cost: "成本与预算", storage: "存储与清理", privacy: "隐私与合规",
-  glossary: "术语表（热词）",
+  glossary: "术语表（热词）", knowledge: "知识库连接",
 };
 const GROUP_HINT = {
   overview: "服务状态、凭据配没配全", appearance: "深色 / 浅色",
   speakers: "认名松紧、待确认阈值", llm: "Provider、模型、纪要提示词",
   profile: "画像什么时候自动重算", cost: "预算与 AI 交互记录",
   storage: "磁盘占用与清理", privacy: "数据在哪、怎么删",
-  glossary: "全系统共用的人名 / 专名词表",
+  glossary: "全系统共用的人名 / 专名词表", knowledge: "Viking 语义检索与列库",
 };
 
 // ---------------- 表单渲染 ----------------
@@ -1555,6 +1555,207 @@ function wireGlossary() {
   byId("btn-glossary-at-project").addEventListener("click", () => { location.href = "/"; });
 }
 
+// ---------------- ③c Viking 知识库连接 ----------------
+
+let knowledgeConfig = null;
+
+const KC_STATUS = {
+  not_configured: ["未配置", ""],
+  untested: ["待测试", "auto"],
+  connected: ["已连接", "ok"],
+  testing: ["测试中", "auto"],
+  auth_failed: ["鉴权失败", "failed"],
+  permission_denied: ["权限不足", "failed"],
+  collection_not_found: ["知识库不存在", "failed"],
+  invalid_request: ["参数错误", "failed"],
+  network_timeout: ["连接超时", "failed"],
+  network_error: ["网络不可用", "failed"],
+  provider_error: ["服务暂不可用", "failed"],
+};
+
+function knowledgeStatus(cfg) {
+  const key = cfg?.configured ? (cfg.connection_status || "untested") : "not_configured";
+  return { key, ...(KC_STATUS[key] || [key, "failed"]) };
+}
+
+function renderKnowledgeConfig(cfg) {
+  knowledgeConfig = cfg || {};
+  byId("kc-collection").value = cfg.collection_name || "voicescribe_knowledge";
+  byId("kc-project").value = cfg.project || "";
+  byId("kc-semantic").checked = cfg.semantic_enabled !== false;
+  byId("kc-rerank").checked = cfg.rerank_enabled !== false;
+  byId("kc-api-key").value = "";
+  byId("kc-sk").value = "";
+  byId("kc-api-key").placeholder = cfg.has_api_key
+    ? `已保存 ${cfg.api_key_masked || ""}；留空不修改`
+    : "首次填写 Viking API Key";
+  byId("kc-ak").placeholder = cfg.has_management_credentials
+    ? `已保存 ${cfg.management_key_masked || ""}；留空不修改`
+    : "需要自动列库时填写";
+  byId("btn-kc-load").disabled = !cfg.has_management_credentials;
+  byId("btn-kc-clear-aksk").disabled = !cfg.has_management_credentials;
+  byId("btn-kc-test").disabled = !cfg.configured;
+
+  const status = knowledgeStatus(cfg);
+  const host = byId("knowledge-config-status");
+  const tested = cfg.last_tested_at ? ` · 最近测试 ${fmtDate(cfg.last_tested_at)}` : "";
+  host.replaceChildren(
+    el("span", { class: "tag " + status[1], text: status[0] }),
+    el("span", { class: "small", text: `知识库：${cfg.collection_name || "未填写"}` }),
+    el("span", { class: "xs muted", text: `区域 ${cfg.region || "cn-beijing"}${tested}` }),
+    cfg.configuration_error
+      ? el("span", { class: "xs", style: { color: "var(--bad)" }, text: cfg.configuration_error })
+      : null,
+  );
+  if (!cfg.has_management_credentials) {
+    byId("kc-base-list").replaceChildren(el("p", {
+      class: "xs muted",
+      text: "当前使用「API Key + 知识库名称」模式。库级 Key 不能列库；如需从清单选择，请保存有权限的 AK/SK 后再加载。",
+    }));
+  }
+}
+
+function knowledgeBody(extra = {}) {
+  const apiKey = byId("kc-api-key").value.trim();
+  const ak = byId("kc-ak").value.trim();
+  const sk = byId("kc-sk").value.trim();
+  return {
+    collection_name: byId("kc-collection").value.trim(),
+    project: byId("kc-project").value.trim(),
+    semantic_enabled: byId("kc-semantic").checked,
+    rerank_enabled: byId("kc-rerank").checked,
+    api_key: apiKey || null,
+    ak: ak || null,
+    sk: sk || null,
+    ...extra,
+  };
+}
+
+async function loadKnowledgeConfig() {
+  try {
+    renderKnowledgeConfig(await VS.knowledgeConfig());
+  } catch (err) {
+    byId("knowledge-config-status").replaceChildren(
+      el("span", { class: "tag failed", text: "读取失败" }),
+      el("span", { class: "small muted", text: err.message || "请稍后重试" }),
+    );
+  }
+}
+
+async function saveKnowledgeConfig(showToast = true) {
+  const btn = byId("btn-kc-save");
+  btn.disabled = true;
+  const result = byId("kc-result");
+  result.textContent = "正在加密保存…";
+  try {
+    const cfg = await VS.putKnowledgeConfig(knowledgeBody());
+    renderKnowledgeConfig(cfg);
+    result.textContent = "连接配置已保存。测试连接会向 Viking 发起一次最小检索，不调用大模型。";
+    if (showToast) toast("知识库连接已保存", "ok");
+    return cfg;
+  } catch (err) {
+    result.replaceChildren(el("span", { style: { color: "var(--bad)" }, text: err.message || "保存失败" }));
+    toastError(err);
+    return null;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testKnowledgeConnection() {
+  const btn = byId("btn-kc-test");
+  const result = byId("kc-result");
+  btn.disabled = true;
+  result.textContent = "正在连接 Viking 并做最小检索…";
+  try {
+    const r = await VS.testKnowledgeConfig();
+    result.replaceChildren(
+      el("span", { class: "tag ok", text: "连接成功" }),
+      el("span", { class: "small", text: `延迟 ${r.latency_ms} ms · 返回 ${r.hit_count} 条` }),
+      el("span", { class: "xs muted", text: r.request_id ? `request_id ${r.request_id}` : "" }),
+    );
+    toast("Viking 连接测试通过", "ok");
+  } catch (err) {
+    result.replaceChildren(el("span", { style: { color: "var(--bad)" }, text: err.message || "连接失败" }));
+    toastError(err);
+  } finally {
+    await loadKnowledgeConfig();
+    btn.disabled = !knowledgeConfig?.configured;
+  }
+}
+
+async function loadKnowledgeBases() {
+  const btn = byId("btn-kc-load");
+  const host = byId("kc-base-list");
+  btn.disabled = true;
+  host.textContent = "正在通过 AK/SK 加载知识库…";
+  try {
+    const data = await VS.listKnowledgeBases();
+    if (!data.items.length) {
+      host.replaceChildren(el("p", { class: "small muted", text: "账号下没有可访问的知识库。" }));
+      return;
+    }
+    const select = el("select", { id: "kc-base-select", "aria-label": "选择知识库" });
+    for (const item of data.items) {
+      select.appendChild(el("option", {
+        value: item.collection_name,
+        text: item.collection_name + (item.description ? ` — ${item.description}` : ""),
+      }));
+    }
+    const use = el("button", {
+      class: "btn primary sm", type: "button", text: "使用所选知识库",
+      onclick: async () => {
+        byId("kc-collection").value = select.value;
+        const cfg = await saveKnowledgeConfig(false);
+        if (cfg) toast("已切换到 " + select.value + "，请测试连接", "ok");
+      },
+    });
+    host.replaceChildren(
+      el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } }, [select, use]),
+      el("div", { class: "xs muted", style: { marginTop: "6px" },
+        text: `已加载 ${data.total} 个知识库；切换后请重新测试连接。` }),
+    );
+  } catch (err) {
+    host.replaceChildren(el("p", { class: "small", style: { color: "var(--bad)" }, text: err.message || "加载失败" }));
+    toastError(err);
+  } finally {
+    btn.disabled = !knowledgeConfig?.has_management_credentials;
+  }
+}
+
+function wireKnowledgeConfig() {
+  byId("btn-kc-save").addEventListener("click", () => saveKnowledgeConfig(true));
+  byId("btn-kc-save-test").addEventListener("click", async () => {
+    const cfg = await saveKnowledgeConfig(false);
+    if (cfg) await testKnowledgeConnection();
+  });
+  byId("btn-kc-test").addEventListener("click", testKnowledgeConnection);
+  byId("btn-kc-load").addEventListener("click", loadKnowledgeBases);
+  byId("btn-kc-clear-aksk").addEventListener("click", async () => {
+    if (!confirm("移除已保存的 AK/SK？库级 API Key、知识库名称与现有检索配置不会受影响。")) return;
+    const cfg = await saveKnowledgeConfig(false);
+    if (!cfg) return;
+    try {
+      const next = await VS.putKnowledgeConfig(knowledgeBody({ clear_management_credentials: true }));
+      renderKnowledgeConfig(next);
+      toast("AK/SK 已移除；API Key 与知识库配置仍在", "ok");
+    } catch (err) {
+      toastError(err);
+    }
+  });
+  byId("btn-kc-delete").addEventListener("click", async () => {
+    if (!confirm("移除完整知识库连接？本地逐字稿、实体索引和全文检索不会被删除。")) return;
+    try {
+      await VS.deleteKnowledgeConfig();
+      await loadKnowledgeConfig();
+      byId("kc-result").textContent = "连接已移除；知识库页的语义问答会回到未启用状态。";
+      toast("知识库连接已移除", "ok");
+    } catch (err) {
+      toastError(err);
+    }
+  });
+}
+
 // ---------------- ④ TOS 清理 ----------------
 
 function wireCleanup() {
@@ -1597,6 +1798,7 @@ async function main() {
   wireCleanup();
   wireShrink();
   wireGlossary();
+  wireKnowledgeConfig();
   // Provider 编辑弹窗：新增 / 三种模板一键填充（T-124）
   byId("btn-provider-new").addEventListener("click", () => openProviderDialog(null));
   for (const [id, key] of [["btn-preset-ark", "ark"], ["btn-preset-deepseek", "deepseek"],
@@ -1610,7 +1812,7 @@ async function main() {
   byId("btn-audit-2").addEventListener("click", () => openAuditDialog());
   byId("btn-goto-speakers").addEventListener("click", () => { location.href = "/speakers.html"; });
   await Promise.all([loadSettings(), loadOverview(), loadProviders(), loadCosts(), loadDisk(),
-                     loadGlossary()]);
+                     loadGlossary(), loadKnowledgeConfig()]);
 }
 
 main().catch((err) => {
