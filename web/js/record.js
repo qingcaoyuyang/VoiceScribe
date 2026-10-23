@@ -63,49 +63,114 @@ const REC_STORE = "sessions";
 const CHUNK_STORE = "chunks";
 const CHUNK_MEMORY_WARN = 32 * 1024 * 1024;   // 约 16 分钟；仅 IndexedDB 降级时提示
 
+function recordingDbNeedsRepair(db) {
+  if (!db.objectStoreNames.contains(REC_STORE) || !db.objectStoreNames.contains(CHUNK_STORE)) {
+    return true;
+  }
+  try {
+    const tx = db.transaction(CHUNK_STORE, "readonly");
+    return !tx.objectStore(CHUNK_STORE).indexNames.contains("sessionId");
+  } catch (e) {
+    return true;
+  }
+}
+
+function ensureRecordingStores(db, tx) {
+  if (!db.objectStoreNames.contains(REC_STORE)) {
+    db.createObjectStore(REC_STORE, { keyPath: "sessionId" });
+  }
+  let chunkStore;
+  if (!db.objectStoreNames.contains(CHUNK_STORE)) {
+    chunkStore = db.createObjectStore(CHUNK_STORE, { keyPath: "key" });
+  } else {
+    chunkStore = tx.objectStore(CHUNK_STORE);
+  }
+  if (!chunkStore.indexNames.contains("sessionId")) {
+    chunkStore.createIndex("sessionId", "sessionId", { unique: false });
+  }
+  // v1 把全部分块塞在一个数组里；升级时拆成独立记录，避免旧会话继续触发 O(n²) 重写。
+  const sessions = tx.objectStore(REC_STORE);
+  sessions.openCursor().onsuccess = (ev) => {
+    const cursor = ev.target.result;
+    if (!cursor) return;
+    const session = cursor.value;
+    if (Array.isArray(session.chunks) && session.chunks.length) {
+      session.chunks.forEach((pcm, seq) => {
+        chunkStore.put({
+          key: session.sessionId + ":" + String(seq).padStart(10, "0"),
+          sessionId: session.sessionId,
+          seq,
+          pcm,
+        });
+      });
+      session.chunkCount = session.chunks.length;
+    }
+    delete session.chunks;
+    cursor.update(session);
+    cursor.continue();
+  };
+}
+
+function recordingDbErrorMessage(err) {
+  const raw = String((err && err.message) || err || "未知错误");
+  if (/object store was not found|NotFoundError/i.test(raw)) {
+    return "录音缓存库结构异常，自动修复仍未完成。请关闭其他 VoiceScribe 标签页后刷新页面再试。";
+  }
+  if (/blocked|占用|version/i.test(raw)) {
+    return "录音缓存库正在被其他 VoiceScribe 标签页占用。关闭其他页面后刷新即可继续。";
+  }
+  return raw;
+}
+
 function openRecordingDb() {
   return new Promise((resolve, reject) => {
     if (!window.indexedDB) {
       reject(new Error("浏览器不支持 IndexedDB"));
       return;
     }
-    const req = indexedDB.open(REC_DB, 2);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(REC_STORE)) {
-        db.createObjectStore(REC_STORE, { keyPath: "sessionId" });
+    let settled = false;
+    let repairAttempts = 0;
+    const succeed = (db) => {
+      if (settled) {
+        db.close();
+        return;
       }
-      let chunkStore;
-      if (!db.objectStoreNames.contains(CHUNK_STORE)) {
-        chunkStore = db.createObjectStore(CHUNK_STORE, { keyPath: "key" });
-        chunkStore.createIndex("sessionId", "sessionId", { unique: false });
-      } else {
-        chunkStore = req.transaction.objectStore(CHUNK_STORE);
-      }
-      // v1 把全部分块塞在一个数组里；升级时拆成独立记录，避免旧会话继续触发 O(n²) 重写。
-      const sessions = req.transaction.objectStore(REC_STORE);
-      sessions.openCursor().onsuccess = (ev) => {
-        const cursor = ev.target.result;
-        if (!cursor) return;
-        const session = cursor.value;
-        if (Array.isArray(session.chunks) && session.chunks.length) {
-          session.chunks.forEach((pcm, seq) => {
-            chunkStore.put({
-              key: session.sessionId + ":" + String(seq).padStart(10, "0"),
-              sessionId: session.sessionId,
-              seq,
-              pcm,
-            });
-          });
-          session.chunkCount = session.chunks.length;
+      settled = true;
+      resolve(db);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const open = (version) => {
+      const req = version ? indexedDB.open(REC_DB, version) : indexedDB.open(REC_DB);
+      req.onupgradeneeded = () => ensureRecordingStores(req.result, req.transaction);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!recordingDbNeedsRepair(db)) {
+          succeed(db);
+          return;
         }
-        delete session.chunks;
-        cursor.update(session);
-        cursor.continue();
+        // 某些浏览器会留下“版本号已经是 2，但升级事务没完成”的半成品库。
+        // 仅按固定版本打开会永远跳过 onupgradeneeded，于是每次录音都在这里降级到内存。
+        const nextVersion = db.version + 1;
+        db.close();
+        if (repairAttempts >= 1) {
+          fail(new Error("录音缓存库结构修复失败，请关闭其他 VoiceScribe 标签页后刷新"));
+          return;
+        }
+        repairAttempts += 1;
+        open(nextVersion);
+      };
+      req.onerror = () => fail(req.error || new Error("IndexedDB 打开失败"));
+      req.onblocked = () => {
+        setTimeout(() => {
+          fail(new Error("录音缓存库正在被其他标签页占用，请关闭其他 VoiceScribe 页面后重试"));
+        }, 5000);
       };
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("IndexedDB 打开失败"));
+    open(0);
   });
 }
 
@@ -615,8 +680,8 @@ async function begin() {
   } catch (err) {
     S.db = null;
     S.sessionId = S.sessionId || (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
-    S.persistError = String((err && err.message) || err);
-    toast("本机录音持久化不可用，本次只保存在内存：" + S.persistError, "error", 7000);
+    S.persistError = recordingDbErrorMessage(err);
+    toast("本机录音持久化不可用，本次只保存在内存：" + S.persistError, "error", 8000);
   }
   try {
     await startCapture();

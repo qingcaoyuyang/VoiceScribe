@@ -568,7 +568,7 @@ def test_record_target_chunk_recovery_and_save_retry_contract() -> None:
     assert 'proj.source_kind === "empty"' in load_target
     assert 'S.pid = ""' in load_target
 
-    assert 'indexedDB.open(REC_DB, 2)' in record
+    assert "indexedDB.open(REC_DB)" in record
     assert 'const CHUNK_STORE = "chunks"' in record
     assert "async function appendChunks(chunks)" in record
     assert "const rows = (req.result || []).sort((a, b) => Number(a.seq) - Number(b.seq))" in record
@@ -588,6 +588,18 @@ def test_record_target_chunk_recovery_and_save_retry_contract() -> None:
     assert panel_body.count("resumeSession();") == 1, (
         "保存面板只能归档一次实时文本；连续调用会把同一段字重复拼进 baseText"
     )
+
+
+def test_recording_db_self_heals_missing_object_stores() -> None:
+    """旧版本/中断升级可能留下 v2 库但缺 sessions/chunks，不能每次录音都降级到内存。"""
+
+    record = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    assert "function recordingDbNeedsRepair" in record
+    assert "function ensureRecordingStores" in record
+    assert "db.version + 1" in record
+    assert "indexedDB.open(REC_DB)" in record
+    assert "function recordingDbErrorMessage" in record
+    assert "关闭其他 VoiceScribe 标签页后刷新页面再试" in record
 
 
 def test_project_list_paginates_and_poll_preserves_loaded_rows() -> None:
@@ -812,12 +824,26 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert 'href="/settings.html#knowledge"' in knowledge_html
     assert "VS.knowledgeConfig" in knowledge and "configured" in knowledge
     assert "semantic-trace" in knowledge
-    assert "Viking 语义召回" in knowledge_html
+    assert "Viking 语义增强" in knowledge_html
     assert 'id="chapter-strip"' in project_html
     assert "VS.generateChapters" in project and "jumpToChapter" in project
     assert "VS.samples" in speakers and "VS.patchSample" in speakers
     assert "排除后立即参与中心重算" in speakers
     assert ".chapter-strip" in css and ".knowledge-hero" in css
+
+
+def test_knowledge_local_qa_does_not_require_viking() -> None:
+    """Viking 是可选语义增强；未配置时本地检索与引用问答仍必须可用。"""
+
+    html = (WEB / "knowledge.html").read_text(encoding="utf-8")
+    js = (WEB / "js" / "knowledge.js").read_text(encoding="utf-8")
+
+    assert "不会自动上传本机逐字稿" in html
+    assert "空库的语义召回结果为 0" in html
+    assert "本地检索与引用问答已可用" in js
+    assert 'gate.classList.remove("locked")' in js
+    assert 'gate.classList.toggle("locked", !configured)' not in js
+    assert "请先在设置中配置 Viking API Key 与知识库名称" not in js
 
 
 def test_knowledge_connector_requires_explicit_collection_and_guides_key_type() -> None:

@@ -174,21 +174,29 @@ function applyKnowledgeConfig(cfg) {
   state.knowledgeConfig = cfg || null;
   const configured = !!cfg?.configured;
   const gate = byId("knowledge-ask-gate");
-  gate.classList.toggle("locked", !configured);
+  // 本地 FTS5、实体和引用问答不依赖 Viking；未配置只表示“少一层可选语义召回”，
+  // 不能把整个问答区灰掉，否则用户会误以为必须先有一个外部知识库才能使用。
+  gate.classList.remove("locked");
   const badge = byId("knowledge-connector-state");
   badge.classList.toggle("on", configured);
-  badge.textContent = configured
-    ? (cfg.connection_status === "connected" ? "Viking 已连接" : "Viking 已配置")
-    : "未配置 API Key";
+  if (!configured) {
+    badge.textContent = "仅本地知识";
+  } else if (cfg.connection_status === "connected") {
+    badge.textContent = "Viking 已连接";
+  } else if (cfg.connection_status === "auth_failed" || cfg.connection_status === "permission_denied") {
+    badge.textContent = "Viking 连接异常";
+  } else {
+    badge.textContent = "Viking 已配置";
+  }
   byId("knowledge-connector-title").textContent = configured
-    ? `语义检索 · ${cfg.collection_name || "知识库"}`
-    : "配置 Viking API Key 后启用语义问答";
+    ? `语义增强 · ${cfg.collection_name || "知识库"}`
+    : "本地检索与引用问答已可用";
   byId("knowledge-connector-desc").textContent = configured
-    ? "Viking 负责语义召回；回答仍要回到本地原文或知识库切片做引用校验。"
-    : "本地全文检索与实体图谱仍可使用。语义召回和引用问答需要先保存 API Key 与知识库名称。";
+    ? "Viking 只补充语义召回，不会自动上传本机逐字稿；回答仍要回到本地原文或知识库切片做引用校验。"
+    : "Viking 是可选增强项，不配置也能使用本地全文检索、实体和引用问答；它不会自动上传逐字稿。";
   byId("knowledge-config-link").textContent = configured
-    ? "管理 Viking 连接 →"
-    : "去设置填写 API Key →";
+    ? "管理语义增强 →"
+    : "配置 Viking 语义增强（可选）→";
 }
 
 async function loadKnowledgeConfig() {
@@ -202,10 +210,6 @@ async function loadKnowledgeConfig() {
 }
 
 async function ask(confirmNow = false) {
-  if (!state.knowledgeConfig?.configured) {
-    toast("请先在设置中配置 Viking API Key 与知识库名称", "error");
-    return;
-  }
   const question = byId("ask-input").value.trim();
   if (!question) { toast("请先输入问题", "error"); byId("ask-input").focus(); return; }
   const projectId = byId("knowledge-project").value;
@@ -214,9 +218,9 @@ async function ask(confirmNow = false) {
       type: "checkbox", style: { marginRight: "6px" },
     });
     const body = el("div", {}, [
-      el("p", { text: "引用问答会先检索逐字稿，然后调用一次大模型归纳。" }),
+      el("p", { text: "引用问答会先检索本地逐字稿；配置 Viking 时会额外尝试语义召回，然后调用一次大模型归纳。" }),
       el("p", { class: "small muted",
-        text: "模型只能看到检索到的证据；每条结论必须附原文引用。引用无效时整次回答会被拒绝。" }),
+        text: "模型只能看到检索到的证据；每条结论必须附原文引用。引用无效时整次回答会被拒绝。未配置 Viking 也可以直接使用。" }),
       el("label", { class: "chip", style: { marginTop: "10px" } }, [
         confirmCheck,
         document.createTextNode("我确认会产生一次模型调用"),

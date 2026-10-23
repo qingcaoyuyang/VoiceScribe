@@ -4,6 +4,22 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.18.3] - 2026-10-23
+
+澄清本地问答与 Viking 语义增强边界，并修复实时录音 IndexedDB 缓存自愈
+
+### 本次改动
+
+```
+ 9 files changed, 224 insertions(+), 80 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.18.3`（与本次 Release 对应）
+
+
 ## [0.18.2] - 2026-10-23
 
 修复 Viking 知识库 API Key 鉴权失败：自动识别绑定项目，并支持配置地域与 Endpoint

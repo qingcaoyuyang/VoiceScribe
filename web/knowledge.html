@@ -78,26 +78,41 @@
 
     <div class="knowledge-grid">
       <section class="card knowledge-ask">
-        <div class="knowledge-connector-gate locked" id="knowledge-ask-gate">
+        <div class="knowledge-connector-gate" id="knowledge-ask-gate">
           <div class="knowledge-gate-copy">
-            <span class="knowledge-connector-state" id="knowledge-connector-state">检查连接中</span>
+            <span class="knowledge-connector-state" id="knowledge-connector-state">检查本地能力</span>
             <div>
-              <strong id="knowledge-connector-title">Viking 语义增强未检测</strong>
-              <span class="small muted" id="knowledge-connector-desc">正在读取知识库连接状态…</span>
+              <strong id="knowledge-connector-title">本地检索与引用问答已可用</strong>
+              <span class="small muted" id="knowledge-connector-desc">
+                正在读取 Viking 语义增强状态；不配置它也不影响本地问答。
+              </span>
             </div>
             <a class="btn ghost sm" id="knowledge-config-link" href="/settings.html#knowledge">
-              配置 Viking 连接 →
+              配置语义增强（可选）→
             </a>
+          </div>
+          <div class="knowledge-mode-guide" aria-label="本地检索与 Viking 语义增强的区别">
+            <div>
+              <b>本地会议记忆 · 始终可用</b>
+              <span>直接检索所有已转写工程，引用问答回到原句、时间点和工程；不需要外部知识库。</span>
+            </div>
+            <div>
+              <b>Viking 语义增强 · 可选</b>
+              <span>只检索你已放入该知识库的文档；“换一种说法”更容易命中。它不会自动上传本机逐字稿，空库的语义召回结果为 0。</span>
+            </div>
           </div>
           <div class="knowledge-gated-content" id="knowledge-gated-content">
             <div class="knowledge-section-head">
               <div>
-                <span class="eyebrow">语义召回 + 带引用问答</span>
+                <span class="eyebrow">本地证据 + 可选语义召回</span>
                 <h2>先找证据，再回答</h2>
               </div>
               <span class="tag">可能调用模型</span>
             </div>
-            <p class="small muted">Viking 语义召回补充“换一种说法也能命中”的知识，本地逐字稿负责原文回验与回链。每条结论都必须附可核验引用；引用校验不通过时整次回答作废。</p>
+            <p class="small muted">
+              问答会先用本地逐字稿检索；配置 Viking 后，再把它作为可选的语义召回补充。
+              每条结论都必须附可核验引用；引用校验不通过时整次回答作废。
+            </p>
             <textarea id="ask-input" rows="4" maxlength="500"
               placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
             <div class="knowledge-actions">
