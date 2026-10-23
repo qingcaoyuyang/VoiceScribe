@@ -145,9 +145,12 @@ def list_entities(
 
     where: list[str] = []
     params: list[Any] = []
-    join = ""
+    # 「全部工程」也必须连上 mention 表：COUNT 用的是 ue.utterance_id。
+    # 旧实现只在指定 project_id 时才 JOIN，导致知识库首次打开必然报
+    # `no such column: ue.utterance_id`。
+    join = " LEFT JOIN utterance_entities ue ON ue.entity_id=e.id"
     if project_id:
-        join = " JOIN utterance_entities ue ON ue.entity_id=e.id AND ue.project_id=?"
+        join += " AND ue.project_id=?"
         params.append(project_id)
     if q.strip():
         where.append("e.name LIKE ?")
@@ -159,7 +162,10 @@ def list_entities(
     )
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " GROUP BY e.id ORDER BY mention_count DESC, e.name LIMIT ?"
+    sql += (
+        " GROUP BY e.id HAVING COUNT(DISTINCT ue.utterance_id)>0"
+        " ORDER BY mention_count DESC, e.name LIMIT ?"
+    )
     params.append(max(1, min(limit, 300)))
     return [EntityRow.from_row(r) for r in db.query(sql, tuple(params))]
 

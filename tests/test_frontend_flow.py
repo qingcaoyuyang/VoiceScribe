@@ -806,6 +806,8 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert 'id="knowledge-search"' in knowledge_html
     assert "VS.askKnowledge" in knowledge and "citation-marker" in knowledge
     assert "VS.knowledgeEntities" in knowledge and "cooccurrence" in knowledge
+    assert "解决什么问题" in knowledge_html and "追溯结论依据" in knowledge_html
+    assert "会议记忆" in knowledge_html
     assert 'id="chapter-strip"' in project_html
     assert "VS.generateChapters" in project and "jumpToChapter" in project
     assert "VS.samples" in speakers and "VS.patchSample" in speakers

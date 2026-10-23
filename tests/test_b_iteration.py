@@ -157,6 +157,15 @@ def test_chapters_are_generated_editable_and_index_entities(
         assert any("绝味公司" in name for name in names)
         assert any("三十万元" in name for name in names)
 
+        # 首次打开知识库走的是「全部工程」，也必须能查询；旧 SQL 在这里会因
+        # 未 JOIN mention 表而报 no such column: ue.utterance_id。
+        all_entities = api.get("/api/knowledge/entities")
+        assert all_entities.status_code == 200, all_entities.text
+        assert any(
+            "绝味公司" in item["name"]
+            for item in all_entities.json()["data"]["items"]
+        )
+
 
 def _mock_chat(text: str) -> httpx.MockTransport:
     def handler(req: httpx.Request) -> httpx.Response:
