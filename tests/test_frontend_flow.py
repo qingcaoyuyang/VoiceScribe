@@ -34,7 +34,7 @@ JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speak
 
 
 def test_web_files_exist() -> None:
-    """5 个页面 + 全部自研 JS + CSS + vendor 全部在位（交付完整性）。"""
+    """6 个页面 + 全部自研 JS + CSS + vendor 全部在位（交付完整性）。"""
 
     for page in PAGES:
         p = WEB / page
@@ -698,7 +698,7 @@ def test_project_header_is_exactly_two_lines() -> None:
     assert "z-index: 60" in css, "下拉面板要盖在播放器面板之上"
 
     # ⑥ 筛选行：标签 / 搜索框 / 批量改派 必须一行（放不下让标签区横向滚，不折行）
-    assert 'class="filter-row"' in html, "筛选行要用 filter-row 容器"
+    assert 'class="filter-row player-filter-row"' in html, "筛选行要用 filter-row 容器"
     range_btn = html.split('id="btn-range-assign"', 1)[1].split("</button>", 1)[0]
     assert "批量改派" in range_btn, "按钮文案要收短成「批量改派」"
     assert "按编码区间" not in range_btn, "按钮上不该再留旧长文案"
@@ -774,7 +774,7 @@ def test_background_job_progress_contract() -> None:
     assert 'id="project-jobs"' in project_html
     assert 'id="profile-jobs"' in speakers_html
     assert "createJobStack" in project and "createJobStack" in speakers
-    assert 'kinds: ["translation", "notes"]' in project
+    assert 'kinds: ["translation", "notes", "chapters"]' in project
     assert 'kinds: ["profile"]' in speakers
     assert "translation: {" in progress and "cancellable: false" in progress
     assert "function animate()" in progress and "requestAnimationFrame(animate)" in progress
@@ -787,6 +787,7 @@ def test_background_job_progress_contract() -> None:
     assert "waitTask(r.task_id, 1800)" not in project, "翻译过程中不得轮询后反复刷新页面"
     assert "onBackgroundJobComplete" in project and '"translation"' in project
     assert ".job-card" in css and "@keyframes job-in" in css
+    assert "chapters: {" in progress and "105: \"chapters\"" in progress
 
 
 def test_global_task_dock_is_visible_on_every_page() -> None:
@@ -825,11 +826,43 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "VS.knowledgeConfig" in knowledge and "configured" in knowledge
     assert "semantic-trace" in knowledge
     assert "Viking 语义增强" in knowledge_html
-    assert 'id="chapter-strip"' in project_html
+    assert 'id="chapter-timeline"' in project_html
+    assert 'id="rail-chapters"' in project_html and 'id="rail-speakers"' in project_html
+    assert 'id="spk-search"' in project_html
+    assert 'id="chapter-strip"' not in project_html
     assert "VS.generateChapters" in project and "jumpToChapter" in project
+    assert "VS.chapterEstimate" in project and "S.chapterReadiness" in project
+    assert "chapter-timeline" in project and "chapter-stop" in project
+    assert "points: points.value.split" in project
+    assert "重新分段" not in project
+    load_chapters = project.split("async function loadChapters", 1)[1]\
+        .split("function libSpeakers", 1)[0]
+    assert "VS.generateChapters" not in load_chapters, "打开工程不能自动生成章节并产生费用"
     assert "VS.samples" in speakers and "VS.patchSample" in speakers
     assert "排除后立即参与中心重算" in speakers
-    assert ".chapter-strip" in css and ".knowledge-hero" in css
+    assert ".chapter-stop-body" in css and ".chapter-timeline-list" in css
+    assert ".rail-section-summary" in css and ".knowledge-hero" in css
+
+
+def test_project_toolbar_is_fixed_and_transcript_height_follows_viewport() -> None:
+    """筛选器跟随播放器固定；章节在右栏；逐字稿高度随窗口而不是写死 70vh。"""
+
+    html = (WEB / "project.html").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    player_at = html.index('id="player-panel"')
+    filter_at = html.index('class="filter-row player-filter-row"')
+    transcript_card_at = html.index('<section class="card" style="margin-top:14px;">')
+    assert player_at < filter_at < transcript_card_at, "筛选行必须在播放器内、逐字稿卡片之前"
+    assert 'id="filters"' in html[player_at:transcript_card_at]
+    assert 'id="q"' in html[player_at:transcript_card_at]
+    assert "player-panel { position: sticky" in css
+    assert ".player-filter-row" in css
+    assert "function fitTranscriptHeight()" in project
+    assert "window.innerHeight - Math.max(0, topInDoc) - 28" in project
+    assert "new ResizeObserver(() => fitTranscriptHeight())" in project
+    assert "height: min(70vh, 900px)" not in css
 
 
 def test_knowledge_local_qa_does_not_require_viking() -> None:

@@ -259,6 +259,13 @@ const JOB_META = {
     failed: "复核失败",
     cancellable: true,
   },
+  chapters: {
+    title: "整理章节",
+    running: "正在理解整篇会议",
+    done: "章节已整理",
+    failed: "章节整理失败",
+    cancellable: true,
+  },
 };
 
 const JOB_STAGE_KIND = {
@@ -266,6 +273,7 @@ const JOB_STAGE_KIND = {
   102: "recheck",
   103: "profile",
   104: "translation",
+  105: "chapters",
 };
 
 function jobKindOf(task) {
@@ -295,6 +303,14 @@ function jobDetailText(kind, detail) {
     if (d.stage === "retry") return "模型输出不合格，正在自动重试";
   }
   if (kind === "recheck") return "逐句比对组内声纹，不改动任何结论";
+  if (kind === "chapters") {
+    if (d.stage === "prepare") return `通读 ${d.sentences || "?"} 句，规划章节结构`;
+    if (d.stage === "map") return `理解分段 ${d.part || "?"} / ${d.total || "?"}`;
+    if (d.stage === "map_done") return `分段 ${d.part || "?"} / ${d.total || "?"} 已归纳`;
+    if (d.stage === "reduce") return "全篇归纳阶段与议题边界";
+    if (d.stage === "retry") return "结构校验未通过，正在自动重答";
+    if (d.stage === "save") return `已生成 ${d.chapters || 0} 个章节`;
+  }
   return "后台任务正在运行";
 }
 

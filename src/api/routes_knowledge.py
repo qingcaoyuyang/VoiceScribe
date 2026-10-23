@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
 
 from src.api.schemas import (
+    ChapterGenerateBody,
     ChapterPatchBody,
     EntityRebuildBody,
     KnowledgeAskBody,
@@ -19,9 +20,12 @@ from src.api.schemas import (
     ok,
     vs,
 )
+from src.chapters import runner as chapters_runner
 from src.cloud import viking_client
+from src.constants import ProjectStatus, TaskKind, TaskStatus
 from src.llm import client as llm_client
 from src.llm import registry
+from src.llm.cost import compute_cost_yuan
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
     InvalidRequest,
@@ -37,6 +41,7 @@ from src.storage import (
     repo_knowledge,
     repo_knowledge_config,
     repo_projects,
+    repo_utterances,
 )
 from src.util.crypto import CryptoError, get_box
 from src.util.secret import mask
@@ -415,6 +420,7 @@ def _chapter_view(row: repo_chapters.ChapterRow) -> dict[str, Any]:
         "idx": row.idx,
         "title": row.title,
         "summary": row.summary,
+        "points": row.points,
         "start_seq": row.start_seq,
         "end_seq": row.end_seq,
         "start_ms": row.start_ms,
@@ -426,24 +432,149 @@ def _chapter_view(row: repo_chapters.ChapterRow) -> dict[str, Any]:
     }
 
 
+def _chapter_readiness(pid: str) -> dict[str, Any]:
+    project = repo_projects.get_project(pid)
+    if project is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    counts = repo_utterances.match_state_counts(pid)
+    pending = int(counts.get("candidate", 0)) + int(counts.get("new", 0))
+    if project.status == ProjectStatus.FINALIZED.value:
+        return {
+            "can_generate": True,
+            "status": project.status,
+            "pending": pending,
+            "reason": "会议已定稿，可以按整篇语义整理章节",
+        }
+    if project.status == ProjectStatus.COMPLETED_NAMED.value:
+        return {
+            "can_generate": True,
+            "status": project.status,
+            "pending": pending,
+            "reason": "逐字稿与说话人已完成，可以按整篇语义整理章节",
+        }
+    if project.status == ProjectStatus.COMPLETED_NEED_REVIEW.value:
+        reason = (
+            f"还有 {pending} 句说话人待确认。完成定稿后再整理章节，"
+            "避免把人员与议题边界建立在未确认的逐字稿上"
+        )
+    elif project.status in {
+        ProjectStatus.PROCESSING.value,
+        ProjectStatus.CREATED.value,
+    }:
+        reason = "会议仍在处理中。逐字稿完成并确认说话人后，才能理解整篇并划分章节"
+    elif project.status == ProjectStatus.FAILED.value:
+        reason = "工程处理失败或未完成，暂不能整理章节"
+    else:
+        reason = "工程尚未完成，暂不能整理章节"
+    return {
+        "can_generate": False,
+        "status": project.status,
+        "pending": pending,
+        "reason": reason,
+    }
+
+
+def _chapter_estimate(pid: str, provider: Any, chunk_size: int) -> dict[str, Any]:
+    rows = repo_utterances.all_by_project(pid)
+    chars = sum(len(row.text) for row in rows)
+    min_calls, max_calls = chapters_runner.estimate_calls(chars, chunk_size)
+    prompt_tokens = max(1, int(chars / 1.6))
+    lo = compute_cost_yuan(
+        prompt_tokens=prompt_tokens + 900 * min_calls,
+        completion_tokens=1600 * min_calls,
+        price_in=provider.price_in,
+        price_out=provider.price_out,
+    )
+    hi = compute_cost_yuan(
+        prompt_tokens=int(prompt_tokens * 1.12) + 1200 * max_calls,
+        completion_tokens=2200 * max_calls,
+        price_in=provider.price_in,
+        price_out=provider.price_out,
+    )
+    return {
+        "chars": chars,
+        "sentences": len(rows),
+        "min_calls": min_calls,
+        "max_calls": max_calls,
+        "min_yuan": lo,
+        "max_yuan": max(lo, hi),
+        "priced": bool(provider.price_in or provider.price_out),
+        "basis": (
+            "章节会先理解分段、再做全篇归纳；金额按字符量与 Provider 单价估算，"
+            "实际以 AI 交互记录为准"
+        ),
+    }
+
+
 @router.get("/api/projects/{pid}/chapters")
 async def list_chapters(request: Request, pid: str) -> dict[str, Any]:
-    if repo_projects.get_project(pid) is None:
-        raise ProjectNotFound(f"工程不存在：{pid}")
+    readiness = _chapter_readiness(pid)
     items = repo_chapters.list_chapters(pid)
-    return ok({"items": [_chapter_view(c) for c in items], "total": len(items)})
+    return ok({
+        "items": [_chapter_view(c) for c in items],
+        "total": len(items),
+        "readiness": readiness,
+    })
+
+
+@router.get("/api/projects/{pid}/chapters/estimate")
+async def estimate_chapters(
+    request: Request, pid: str, provider_id: str | None = None
+) -> dict[str, Any]:
+    readiness = _chapter_readiness(pid)
+    if not readiness["can_generate"]:
+        raise InvalidRequest(str(readiness["reason"]))
+    st = vs(request)
+    provider = registry.resolve(st.settings, provider_id)
+    chunk_size = chapters_runner.chunk_chars(st.settings)
+    estimate = _chapter_estimate(pid, provider, chunk_size)
+    estimate["chunk_chars"] = chunk_size
+    return ok({
+        "provider": {
+            "id": provider.id,
+            "name": provider.name,
+            "model": provider.model,
+        },
+        "cost_estimate": estimate,
+        "readiness": readiness,
+    })
 
 
 @router.post("/api/projects/{pid}/chapters/generate")
-async def generate_chapters(request: Request, pid: str) -> dict[str, Any]:
-    """本地确定性分段，零模型调用、零费用；重复调用会覆盖旧章节。"""
+async def generate_chapters(
+    request: Request, pid: str, body: ChapterGenerateBody | None = None
+) -> dict[str, Any]:
+    """把整篇章节整理挂到后台任务；成功后才原子覆盖旧章节。"""
 
-    if repo_projects.get_project(pid) is None:
-        raise ProjectNotFound(f"工程不存在：{pid}")
-    items = repo_chapters.regenerate(pid)
-    repo_knowledge.rebuild_project(pid)
-    repo_audit.record("chapters_generate", target=pid, project_id=pid, detail=f"{len(items)} 章")
-    return ok({"items": [_chapter_view(c) for c in items], "total": len(items)})
+    st = vs(request)
+    b = body or ChapterGenerateBody()
+    readiness = _chapter_readiness(pid)
+    if not readiness["can_generate"]:
+        raise InvalidRequest(str(readiness["reason"]))
+    if not b.confirm:
+        raise InvalidRequest("整理章节会调用大模型并产生费用，请确认后再开始")
+    running = repo_projects.latest_task_of_kind(pid, TaskKind.CHAPTERS.value)
+    if running is not None and running.status == TaskStatus.RUNNING.value:
+        raise InvalidRequest("正在整理章节，请等待当前任务完成")
+    provider = registry.resolve(st.settings, b.provider_id)
+    tid = await st.orchestrator.enqueue(
+        pid, kind=TaskKind.CHAPTERS.value, ref_id=provider.id
+    )
+    repo_audit.record(
+        "chapters_generate",
+        target=pid,
+        project_id=pid,
+        detail=f"task={tid}; provider={provider.name}/{provider.model}",
+    )
+    return ok({
+        "task_id": tid,
+        "provider": {
+            "id": provider.id,
+            "name": provider.name,
+            "model": provider.model,
+        },
+        "readiness": readiness,
+    })
 
 
 @router.patch("/api/projects/{pid}/chapters/{chapter_id}")
@@ -455,7 +586,9 @@ async def patch_chapter(
     row = repo_chapters.get_chapter(chapter_id)
     if row is None or row.project_id != pid:
         raise InvalidRequest(f"章节不存在：{chapter_id}")
-    fresh = repo_chapters.update_chapter(chapter_id, title=body.title, summary=body.summary)
+    fresh = repo_chapters.update_chapter(
+        chapter_id, title=body.title, summary=body.summary, points=body.points
+    )
     if fresh is None:
         raise InvalidRequest(f"章节不存在：{chapter_id}")
     repo_audit.record("chapter_update", target=chapter_id, project_id=pid)

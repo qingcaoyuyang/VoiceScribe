@@ -326,6 +326,14 @@ class TranslationFailed(VoiceScribeError):
     status_code = 502
 
 
+class ChaptersFailed(VoiceScribeError):
+    """整篇章节整理失败；不影响逐字稿与既有章节。"""
+
+    error_code = ErrorCode.CHAPTERS_FAILED
+    retryable = True
+    status_code = 502
+
+
 class KnowledgeNotConfigured(VoiceScribeError):
     error_code = ErrorCode.KNOWLEDGE_NOT_CONFIGURED
     retryable = False

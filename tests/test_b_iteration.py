@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -12,9 +13,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
+from src.chapters import prompts as chapter_prompts
+from src.chapters import runner as chapter_runner
 from src.config import Settings
 from src.constants import EMBED_DIM, MatchState, TaskKind, TaskStatus
 from src.llm import client as llm_client
+from src.pipeline.errors import LlmBadJson
 from src.storage import (
     db,
     repo_llm,
@@ -135,21 +139,66 @@ def test_chapters_are_generated_editable_and_index_entities(
         _utt("c3", 2, "休息之后进入预算议题，绝味公司申请三十万元", 120_000),
         _utt("c4", 3, "结论是下周提交正式预算表，再由财务复核", 126_000),
     ])
+    repo_projects.set_status("b-project", "completed_named")
+    repo_llm.create_provider(
+        name="章节测试模型", protocol="openai_compatible",
+        base_url="http://127.0.0.1:9/v1", model="mock", is_default=1,
+    )
     with TestClient(create_app(_settings(tmp_path))) as api:
-        r = api.post("/api/projects/b-project/chapters/generate")
+        llm_client.set_transport(_mock_chat(json.dumps({
+            "chapters": [
+                {
+                    "start_seq": 0, "title": "产能爬坡与交付计划",
+                    "summary": "确认九月切换产线并提升产能。",
+                    "points": ["九月切换新产线", "目标提升百分之三十"],
+                },
+                {
+                    "start_seq": 2, "title": "预算申请与复核",
+                    "summary": "明确预算金额和后续复核动作。",
+                    "points": ["申请三十万元", "下周提交预算表"],
+                },
+            ],
+        }, ensure_ascii=False)))
+        estimate = api.get("/api/projects/b-project/chapters/estimate")
+        assert estimate.status_code == 200, estimate.text
+        assert estimate.json()["data"]["readiness"]["can_generate"] is True
+
+        r = api.post(
+            "/api/projects/b-project/chapters/generate",
+            json={"confirm": True},
+        )
         assert r.status_code == 200, r.text
-        items = r.json()["data"]["items"]
+        task_id = r.json()["data"]["task_id"]
+        deadline = time.time() + 5
+        task = {}
+        while time.time() < deadline:
+            task = api.get(f"/api/tasks/{task_id}").json()["data"]
+            if task["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert task["status"] == "succeeded", task
+
+        listed = api.get("/api/projects/b-project/chapters")
+        assert listed.status_code == 200, listed.text
+        items = listed.json()["data"]["items"]
         assert len(items) == 2
         assert items[0]["start_utterance_id"] == "c1"
         assert items[0]["summary"]
+        assert items[0]["points"] == ["九月切换新产线", "目标提升百分之三十"]
+        assert items[1]["end_seq"] == 3
         assert items[1]["start_utterance_id"] == "c3"
 
         patch = api.patch(
             f"/api/projects/b-project/chapters/{items[0]['id']}",
-            json={"title": "产能与交付", "summary": "确认九月切换产线"},
+            json={
+                "title": "产能与交付",
+                "summary": "确认九月切换产线",
+                "points": ["确认切换时间", "补充交付里程碑"],
+            },
         )
         assert patch.status_code == 200
         assert patch.json()["data"]["title"] == "产能与交付"
+        assert patch.json()["data"]["points"] == ["确认切换时间", "补充交付里程碑"]
 
         entities = api.get("/api/knowledge/entities", params={"project_id": "b-project"})
         assert entities.status_code == 200, entities.text
@@ -165,6 +214,124 @@ def test_chapters_are_generated_editable_and_index_entities(
             "绝味公司" in item["name"]
             for item in all_entities.json()["data"]["items"]
         )
+
+
+def test_chapters_require_a_completed_or_finalized_project(
+    clean_db: Path, tmp_path: Path
+) -> None:
+    _project()
+    repo_utterances.bulk_upsert([
+        _utt("u1", 0, "还有一句说话人没有确认", 0),
+    ])
+    repo_projects.set_status("b-project", "completed_need_review")
+    with TestClient(create_app(_settings(tmp_path))) as api:
+        listed = api.get("/api/projects/b-project/chapters")
+        assert listed.status_code == 200, listed.text
+        readiness = listed.json()["data"]["readiness"]
+        assert readiness["can_generate"] is False
+        assert "待确认" in readiness["reason"]
+
+        rejected = api.post(
+            "/api/projects/b-project/chapters/generate",
+            json={"confirm": True},
+        )
+        assert rejected.status_code == 400
+        assert "待确认" in rejected.json()["message"]
+
+
+def test_chapter_materialization_covers_every_sentence(
+    clean_db: Path,
+) -> None:
+    """模型漏开场时本地补齐；seq 有缺号时也按真实句子位置连续覆盖。"""
+
+    rows = [
+        _utt("m1", 10, "开场介绍今天的会议目标", 0),
+        _utt("m2", 11, "先讨论产能问题", 5_000),
+        _utt("m3", 20, "结论是九月切换产线", 10_000),
+        _utt("m4", 21, "最后确认预算和交付时间", 15_000),
+    ]
+    got = chapter_runner._materialize([
+        {
+            "start_seq": 20, "title": "预算与交付",
+            "summary": "确认预算和交付时间。",
+            "points": ["确认预算", "确认交付时间"],
+        },
+    ], rows)
+    assert [item["start_seq"] for item in got] == [10, 20]
+    assert [item["end_seq"] for item in got] == [11, 21]
+    assert got[0]["start_utterance_id"] == "m1"
+    assert got[1]["start_utterance_id"] == "m3"
+
+
+def test_chapter_failure_keeps_existing_chapters(
+    clean_db: Path, tmp_path: Path
+) -> None:
+    """模型输出连续失败时只让任务失败，不能删除上一次成功生成的章节。"""
+
+    from src.storage import repo_chapters
+
+    _project()
+    repo_utterances.bulk_upsert([
+        _utt("f1", 0, "开场确认今天讨论交付和预算", 0),
+        _utt("f2", 1, "决定下周提交预算表", 5_000),
+    ])
+    repo_projects.set_status("b-project", "completed_named")
+    repo_chapters.replace_chapters("b-project", [{
+        "start_seq": 0,
+        "end_seq": 1,
+        "title": "上一版章节",
+        "summary": "保留这次成功生成的结果。",
+        "points": ["保留旧结果", "失败不删除"],
+        "start_ms": 0,
+        "end_ms": 9_000,
+        "start_utterance_id": "f1",
+    }], method="test-old")
+    repo_llm.create_provider(
+        name="章节失败测试模型", protocol="openai_compatible",
+        base_url="http://127.0.0.1:9/v1", model="mock", is_default=1,
+    )
+    with TestClient(create_app(_settings(tmp_path))) as api:
+        llm_client.set_transport(_mock_chat('{"chapters":[]}'))
+        r = api.post(
+            "/api/projects/b-project/chapters/generate",
+            json={"confirm": True},
+        )
+        assert r.status_code == 200, r.text
+        task_id = r.json()["data"]["task_id"]
+        deadline = time.time() + 5
+        task = {}
+        while time.time() < deadline:
+            task = api.get(f"/api/tasks/{task_id}").json()["data"]
+            if task["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert task["status"] == "failed", task
+        assert task["error_code"] == "CHAPTERS_FAILED"
+
+        listed = api.get("/api/projects/b-project/chapters").json()["data"]["items"]
+        assert len(listed) == 1
+        assert listed[0]["title"] == "上一版章节"
+
+
+def test_chapter_prompt_rejects_invented_sequences_and_thin_sections() -> None:
+    with pytest.raises(LlmBadJson, match="可用章节"):
+        chapter_prompts.parse_chapters(json.dumps({
+            "chapters": [{
+                "start_seq": 999,
+                "title": "不存在的章节",
+                "summary": "不应通过",
+                "points": ["假事项一", "假事项二"],
+            }],
+        }, ensure_ascii=False), {0, 1, 2})
+    with pytest.raises(LlmBadJson, match="可用章节"):
+        chapter_prompts.parse_chapters(json.dumps({
+            "chapters": [{
+                "start_seq": 0,
+                "title": "只有一条明细",
+                "summary": "不应通过",
+                "points": ["单独一条"],
+            }],
+        }, ensure_ascii=False), {0, 1, 2})
 
 
 def _mock_chat(text: str) -> httpx.MockTransport:

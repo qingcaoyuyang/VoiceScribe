@@ -155,13 +155,14 @@ CREATE INDEX IF NOT EXISTS idx_translations_project
   ON utterance_translations(project_id, lang, status);
 
 -- B2：章节是逐字稿之上的可重建派生层。起止时间与句子 id 都保留，点击章节可
--- 直接定位播放；标题/摘要可由本地确定性算法生成，也允许用户编辑。
+-- 直接定位播放；标题、概述和明细由整篇语义整理生成，也允许用户人工修订。
 CREATE TABLE IF NOT EXISTS project_chapters (
   id                 TEXT PRIMARY KEY,
   project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   idx                INTEGER NOT NULL,
   title              TEXT NOT NULL,
   summary            TEXT NOT NULL DEFAULT '',
+  points_json        TEXT NOT NULL DEFAULT '[]',
   start_seq          INTEGER NOT NULL,
   end_seq            INTEGER NOT NULL,
   start_ms           INTEGER NOT NULL,

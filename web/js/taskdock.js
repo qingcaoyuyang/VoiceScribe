@@ -16,6 +16,7 @@ const KIND_LABEL = {
   notes: "会议纪要",
   profile: "人物画像",
   recheck: "分离复核",
+  chapters: "整理章节",
 };
 const KIND_ICON = {
   pipeline: "◉",
@@ -23,6 +24,7 @@ const KIND_ICON = {
   notes: "记",
   profile: "人",
   recheck: "检",
+  chapters: "章",
 };
 
 let mounted = null;

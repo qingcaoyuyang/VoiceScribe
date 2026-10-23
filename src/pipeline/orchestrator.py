@@ -17,6 +17,7 @@ from typing import Any
 from src.config import Settings, apply_scene
 from src.constants import (
     ASR_PRICE_YUAN_PER_HOUR,
+    STAGE_CHAPTERS,
     STAGE_NOTES,
     STAGE_PROFILE,
     STAGE_RECHECK,
@@ -293,6 +294,7 @@ class TaskOrchestrator:
                 TaskKind.NOTES.value,
                 TaskKind.PROFILE.value,
                 TaskKind.RECHECK.value,
+                TaskKind.CHAPTERS.value,
             )
             if (job := repo_projects.latest_task_of_kind(project_id, kind)) is not None
         }
@@ -574,10 +576,17 @@ class TaskOrchestrator:
             from src.translation import runner as translation_runner
 
             job_run = translation_runner.run
+        elif kind == TaskKind.CHAPTERS.value:
+            stage = STAGE_CHAPTERS
+            from src.chapters import runner as chapters_runner
+
+            job_run = chapters_runner.run
         else:
             self._job_failed(
                 ctx,
-                STAGE_PROFILE if kind == TaskKind.PROFILE.value else STAGE_NOTES,
+                STAGE_CHAPTERS if kind == TaskKind.CHAPTERS.value
+                else STAGE_PROFILE if kind == TaskKind.PROFILE.value
+                else STAGE_NOTES,
                 VoiceScribeError(f"暂不支持的作业类型：{kind}（本期未实现）"),
             )
             return

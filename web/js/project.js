@@ -40,12 +40,32 @@ function setRailOpen(on) {
   if (d) d.classList.toggle("rail-hidden", !on);
   const btn = byId("btn-toggle-rail");
   if (btn) {
-    btn.textContent = on ? "收起说话人" : "展开说话人";
-    btn.title = on ? "收起右侧说话人面板，把版面全留给逐字稿" : "展开右侧说话人面板";
+    btn.textContent = on ? "收起侧栏" : "展开侧栏";
+    btn.title = on ? "收起右侧会议导航，把版面全留给逐字稿" : "展开右侧会议导航";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
   try { localStorage.setItem(RAIL_KEY, on ? "1" : "0"); } catch { /* 存不下只在本次会话生效 */ }
   // 面板宽度变了 → 虚拟列表要按新宽度重算每行占几行文字，否则行高会整体偏一格
   if (S.list) setTimeout(() => S.list.resize(), 30);
+  fitTranscriptHeight();
+}
+
+/** 逐字稿不再使用固定 70vh：量它距文档顶部的实际位置，把窗口剩余高度交给列表。
+ *  这样窗口变大/变小、筛选条换高或播放器展开时，内层滚动区域都会同步调整。 */
+let fitTranscriptRaf = 0;
+function fitTranscriptHeight() {
+  if (fitTranscriptRaf) cancelAnimationFrame(fitTranscriptRaf);
+  fitTranscriptRaf = requestAnimationFrame(() => {
+    fitTranscriptRaf = 0;
+    const scroller = byId("scroller");
+    if (!scroller || !S.transcript) return;
+    const rect = scroller.getBoundingClientRect();
+    const topInDoc = rect.top + window.scrollY;
+    const available = window.innerHeight - Math.max(0, topInDoc) - 28;
+    const height = Math.max(320, Math.min(1100, available));
+    scroller.style.height = height + "px";
+    if (S.list) S.list.resize();
+  });
 }
 
 /** 触发浏览器下载（导出逐字稿/纪要/工程包共用）。 */
@@ -72,6 +92,8 @@ const S = {
   jobStack: null,
   chapters: [],
   chaptersLoaded: false,
+  chapterReadiness: null,
+  speakerQuery: "",
   notesOpen: false,
   undo: null,            // 撤销/重做（T-103）：四类改认名/改文字动作的写库回退
   costs: null,           // 成本看板（T-143）：本月 AI 花费与预算，用于顶部超预算提示
@@ -179,6 +201,7 @@ async function loadAll({ keepScroll = false } = {}) {
     if (host) host.replaceChildren();
   }
   if (keepScroll && S.list) byId("scroller").scrollTop = prev;
+  fitTranscriptHeight();
 }
 
 function renderRows() {
@@ -217,7 +240,7 @@ function renderRows() {
     (tr.degraded ? "（仅已加载部分）" : "");
 }
 
-// ---------------- B2：章节导航 ----------------
+// ---------------- 章节：整篇语义时间线 ----------------
 
 function jumpToChapter(ch) {
   setFilter({ kind: "all", value: null });
@@ -227,23 +250,30 @@ function jumpToChapter(ch) {
 
 function editChapter(ch) {
   const title = el("input", { type: "text", value: ch.title || "" });
-  const summary = el("textarea", { rows: "5", style: { width: "100%" },
-    value: ch.summary || "", placeholder: "章节摘要（可留空）" });
+  const summary = el("textarea", { rows: "4", style: { width: "100%" },
+    value: ch.summary || "", placeholder: "用一句话概括这一章的核心议题、目标和结论" });
+  const points = el("textarea", { rows: "7", style: { width: "100%" },
+    value: (ch.points || []).join("\n"), placeholder: "每行一条具体事项、决定、数字或下一步" });
   const body = el("div", {}, [
     el("label", { class: "field-label", text: "章节标题" }),
     title,
-    el("label", { class: "field-label", style: { marginTop: "12px" }, text: "章节摘要" }),
+    el("label", { class: "field-label", style: { marginTop: "12px" }, text: "整章概述" }),
     summary,
+    el("label", { class: "field-label", style: { marginTop: "12px" }, text: "明细事项" }),
+    points,
     el("div", { class: "small muted", style: { marginTop: "8px" },
-      text: "只改章节标题与摘要，不改逐字稿、时间轴或说话人。" }),
+      text: "每行一条，建议 2–5 条。只改章节内容，不改逐字稿、时间轴或说话人。" }),
   ]);
   const d = dialog("编辑章节", body, {
+    wide: true,
     footer: [
       el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
       el("button", { class: "btn primary", text: "保存", onclick: async () => {
         try {
           await VS.patchChapter(PID, ch.id, {
-            title: title.value.trim(), summary: summary.value.trim(),
+            title: title.value.trim(),
+            summary: summary.value.trim(),
+            points: points.value.split("\n").map((s) => s.trim()).filter(Boolean),
           });
           d.close();
           await loadChapters({ auto: false });
@@ -254,72 +284,158 @@ function editChapter(ch) {
   });
 }
 
-function renderChapterStrip() {
-  const host = byId("chapter-strip");
-  if (!host) return;
-  const chapters = S.chapters || [];
-  host.classList.toggle("hidden", !chapters.length);
-  if (!chapters.length) {
-    host.replaceChildren();
+async function confirmGenerateChapters() {
+  let estimate;
+  try {
+    estimate = await VS.chapterEstimate(PID);
+  } catch (err) {
+    toastError(err);
     return;
   }
-  const list = el("div", { class: "chapter-list" });
-  for (const ch of chapters) {
-    const chip = el("div", { class: "chapter-chip", role: "button", tabindex: "0",
-      title: ch.summary || "点击从这一章开始播放" }, [
-      el("span", { class: "chapter-index", text: String(ch.idx + 1).padStart(2, "0") }),
-      el("span", { class: "chapter-main" }, [
-        el("strong", { text: ch.title }),
-        el("span", { class: "xs muted", text: fmtClock(ch.start_ms) + " · " + ch.summary }),
-      ]),
-      el("button", { class: "chapter-edit", type: "button", text: "✎",
-        title: "编辑标题与摘要", onclick: (e) => { e.stopPropagation(); editChapter(ch); } }),
-    ]);
-    chip.addEventListener("click", () => jumpToChapter(ch));
-    chip.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToChapter(ch); }
-    });
-    list.appendChild(chip);
-  }
-  const regen = el("button", { class: "btn xs ghost chapter-regen", type: "button",
-    text: "重新分段", title: "按停顿、说话人变化与最大时长重新切分（本地运行，不花钱）" });
-  regen.addEventListener("click", async () => {
-    regen.disabled = true;
-    try {
-      const r = await VS.generateChapters(PID);
-      S.chapters = r.items || [];
-      renderChapterStrip();
-      toast("已生成 " + S.chapters.length + " 个章节", "ok");
-    } catch (err) { toastError(err); } finally { regen.disabled = false; }
-  });
-  host.replaceChildren(
-    el("div", { class: "chapter-head" }, [
-      el("strong", { text: "章节" }),
-      el("span", { class: "small muted", text: chapters.length + " 段 · 点击定位播放" }),
-      el("span", { style: { flex: "1" } }),
-      regen,
+  const cost = estimate.cost_estimate || {};
+  const provider = estimate.provider || {};
+  const range = cost.priced
+    ? "¥" + Number(cost.min_yuan || 0).toFixed(3) + "–" + Number(cost.max_yuan || 0).toFixed(3)
+    : "Provider 未配置单价，无法预估金额";
+  let d;
+  const start = el("button", { class: "btn primary", text: "开始整理章节",
+    onclick: async () => {
+      start.disabled = true;
+      start.textContent = "正在入队…";
+      try {
+        await VS.generateChapters(PID, {
+          provider_id: provider.id || undefined,
+          confirm: true,
+        });
+        d.close();
+        S.jobStack?.refresh();
+        toast("章节整理已开始，可在顶部「后台任务」持续查看进度", "ok", 6000);
+      } catch (err) {
+        toastError(err);
+        start.disabled = false;
+        start.textContent = "开始整理章节";
+      }
+    } });
+  d = dialog("按整篇语义整理章节", el("div", {}, [
+    el("p", { class: "small", style: { margin: "0 0 10px" },
+      text: "系统会先理解全文的分段议题，再从整场会议视角划分章节、提炼标题与明细。"
+        + "生成期间旧章节保持可用；成功后一次性覆盖，失败不会破坏已有章节。" }),
+    el("dl", { class: "kv" }, [
+      el("dt", { text: "模型" }),
+      el("dd", { text: (provider.name || "默认 Provider") + " / " + (provider.model || "—") }),
+      el("dt", { text: "逐字稿" }),
+      el("dd", { text: Number(cost.sentences || 0).toLocaleString() + " 句 · " +
+        Number(cost.chars || 0).toLocaleString() + " 字" }),
+      el("dt", { text: "预计调用" }),
+      el("dd", { text: Number(cost.min_calls || 0) + "–" + Number(cost.max_calls || 0) + " 次" }),
+      el("dt", { text: "预计费用" }),
+      el("dd", { text: range }),
     ]),
-    list,
-  );
+    el("p", { class: "xs muted", style: { marginBottom: 0 }, text: cost.basis || "" }),
+  ]), {
+    footer: [
+      el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
+      start,
+    ],
+  });
 }
 
-async function loadChapters({ auto = true } = {}) {
-  if (S.chaptersLoaded && !auto && S.chapters.length) return;
+function chapterEmpty(host) {
+  const ready = Boolean(S.chapterReadiness && S.chapterReadiness.can_generate);
+  const reason = (S.chapterReadiness && S.chapterReadiness.reason) || "章节尚未生成";
+  const body = el("div", { class: "chapter-empty" }, [
+    el("span", { class: "chapter-empty-mark", text: ready ? "章" : "锁" }),
+    el("strong", { text: ready ? "还没有章节" : "暂时不能整理章节" }),
+    el("p", { text: ready
+      ? "会议完成后，AI 会通读整篇逐字稿，按真实议题与阶段整理章节。"
+      : reason }),
+  ]);
+  if (ready) {
+    body.appendChild(el("button", {
+      class: "btn primary sm", type: "button", text: "整理章节",
+      onclick: () => confirmGenerateChapters(),
+    }));
+  }
+  host.replaceChildren(body);
+}
+
+function renderChapterTimeline() {
+  const host = byId("chapter-timeline");
+  if (!host) return;
+  const chapters = S.chapters || [];
+  const meta = byId("chapters-meta");
+  if (meta) meta.textContent = chapters.length
+    ? chapters.length + " 章 · 点击定位"
+    : ((S.chapterReadiness && S.chapterReadiness.can_generate) ? "可开始整理" : "完成会议后可用");
+  if (!chapters.length) {
+    chapterEmpty(host);
+    return;
+  }
+  const list = el("div", { class: "chapter-timeline-list" });
+  const canGenerate = Boolean(S.chapterReadiness && S.chapterReadiness.can_generate);
+  const toolbar = el("div", { class: "chapter-timeline-toolbar" }, [
+    el("div", {}, [
+      el("strong", { text: "会议脉络" }),
+      el("span", { class: "small muted", text: chapters.length + " 个阶段" }),
+    ]),
+    canGenerate ? el("button", {
+      class: "btn xs ghost", type: "button", text: "重新整理",
+      title: "重新通读整篇逐字稿并覆盖当前章节；失败时保留现有章节",
+      onclick: () => confirmGenerateChapters(),
+    }) : null,
+  ]);
+  for (const ch of chapters) {
+    const points = Array.isArray(ch.points) ? ch.points : [];
+    const item = el("article", {
+      class: "chapter-stop", role: "button", tabindex: "0",
+      "data-chapter-id": ch.id,
+      title: "点击从 " + fmtClock(ch.start_ms) + " 开始播放",
+    }, [
+      el("div", { class: "chapter-stop-axis", "aria-hidden": "true" }, [
+        el("span", { class: "chapter-stop-index", text: String(ch.idx + 1).padStart(2, "0") }),
+        el("i", { class: "chapter-stop-arrow", text: "↓" }),
+      ]),
+      el("div", { class: "chapter-stop-body" }, [
+        el("div", { class: "chapter-stop-meta" }, [
+          el("span", { class: "chapter-time", text: fmtClock(ch.start_ms) + " – " + fmtClock(ch.end_ms) }),
+          el("span", { class: "chapter-seq", text: "#" + (Number(ch.start_seq) + 1) +
+            " – #" + (Number(ch.end_seq) + 1) }),
+          el("span", { style: { flex: "1" } }),
+          el("button", { class: "chapter-edit", type: "button", text: "✎",
+            title: "编辑标题、概述与明细",
+            onclick: (e) => { e.stopPropagation(); editChapter(ch); } }),
+        ]),
+        el("h3", { class: "chapter-title", text: ch.title }),
+        ch.summary ? el("p", { class: "chapter-summary", text: ch.summary }) : null,
+        points.length ? el("ul", { class: "chapter-points" },
+          points.map((point) => el("li", { text: point }))) : null,
+        el("span", { class: "chapter-play-hint", text: "▶ 从此章开始播放" }),
+      ]),
+    ]);
+    item.addEventListener("click", () => jumpToChapter(ch));
+    item.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToChapter(ch); }
+    });
+    list.appendChild(item);
+  }
+  host.replaceChildren(toolbar, list);
+}
+
+async function loadChapters({ auto = false } = {}) {
   try {
-    let data = await VS.chapters(PID);
-    let items = data.items || [];
-    if (!items.length && auto && (S.transcript?.utterances || []).length) {
-      data = await VS.generateChapters(PID);
-      items = data.items || [];
-    }
-    S.chapters = items;
+    const data = await VS.chapters(PID);
+    S.chapters = data.items || [];
+    S.chapterReadiness = data.readiness || null;
     S.chaptersLoaded = true;
-    renderChapterStrip();
-  } catch {
+    renderChapterTimeline();
+  } catch (err) {
     // 章节是增强层：失败时保留逐字稿主流程，不弹错打断用户。
     S.chapters = [];
-    renderChapterStrip();
+    S.chapterReadiness = null;
+    renderChapterTimeline();
+    console.warn("章节加载失败", err);
   }
+  fitTranscriptHeight();
 }
 
 function libSpeakers() {
@@ -872,6 +988,11 @@ async function onBackgroundJobComplete(kind) {
     await reload();
     return;
   }
+  if (kind === "chapters") {
+    toast("章节已按整篇语义整理完成", "ok", 5000);
+    await loadChapters({ auto: true });
+    return;
+  }
   // 纪要弹窗自己会刷新当前版；弹窗没开时重拉工程页，让下次打开直接看到新版本。
   if (kind === "notes" && !S.notesOpen) await reload();
 }
@@ -1020,19 +1141,25 @@ function renderSpeakerPanel() {
   if (unl) parts.push(unl + " 组内有未认名句");
   byId("spk-pending").textContent = parts.length ? "(" + parts.join(" · ") + ")" : "";
   const cards = (spk && spk.cards) || [];
-  if (!cards.length) {
-    host.replaceChildren(el("div", { class: "empty small", text: "还没有说话人数据" }));
+  const needle = S.speakerQuery.trim().toLowerCase();
+  const visibleCards = needle ? cards.filter((c) => {
+    const label = String(c.name || ("说话人 " + c.speaker_raw)).toLowerCase();
+    return label.includes(needle) || String(c.speaker_raw) === needle;
+  }) : cards;
+  if (!visibleCards.length) {
+    host.replaceChildren(el("div", { class: "empty small",
+      text: cards.length ? "没有匹配「" + S.speakerQuery.trim() + "」的说话人" : "还没有说话人数据" }));
   } else {
     // v0.16.8：还有「没认给任何人」的句子时，把这几张卡**成组提到栏顶**。
     // 反复反馈「撤销认名后右侧找不到说话人 2」的最后一环：卡片一直都在，但排在 12 张卡的
     // 第 3 位往后，而右栏只有一屏高 —— 用户得从 12 张里翻出它。现在它们就在最前面。
     // ⚠️ 上浮的是**整个编号**（代表卡 + 「说话人 N」卡按原顺序一起走）：只上浮 unnamed 卡
     // 的话，它会跟顶着这个人名字的代表卡被拆到栏两头，用户反而看不出这两张卡是同一个编号。
-    const raws = new Set([...cards]
+    const raws = new Set([...visibleCards]
       .filter((c) => Number(c.unnamed_count || 0) > 0 || isUnnamedCard(c))
       .map((c) => String(c.speaker_raw)));
-    const hot = cards.filter((c) => raws.has(String(c.speaker_raw)));
-    const cold = cards.filter((c) => !raws.has(String(c.speaker_raw)));
+    const hot = visibleCards.filter((c) => raws.has(String(c.speaker_raw)));
+    const cold = visibleCards.filter((c) => !raws.has(String(c.speaker_raw)));
     host.replaceChildren(...[...hot, ...cold].map((c) => speakerCard(c)));
   }
   // v0.16.10：栏顶摘要（待确认段数 + 有未认名句子的组数）写在标题下、卡片列表**之外** ——
@@ -2236,6 +2363,28 @@ function wireSearch() {
   });
 }
 
+function wireSpeakerSearch() {
+  const q = byId("spk-search");
+  if (!q) return;
+  let timer = 0;
+  q.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      S.speakerQuery = q.value;
+      const box = byId("rail-speakers");
+      if (box) box.open = true;
+      renderSpeakerPanel();
+    }, 100);
+  });
+  q.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      q.value = "";
+      S.speakerQuery = "";
+      renderSpeakerPanel();
+    }
+  });
+}
+
 // ---------------- 纪要（S3 T-129/T-131）----------------
 
 const NOTE_STATUS = { queued: "排队中", running: "生成中", ok: "成稿",
@@ -2823,7 +2972,12 @@ async function main() {
   wireBulk();
   wireShortcuts();
   wireSearch();
-  window.addEventListener("resize", () => { if (S.list) S.list.resize(); });
+  wireSpeakerSearch();
+  window.addEventListener("resize", fitTranscriptHeight);
+  const playerPanel = byId("player-panel");
+  if (playerPanel && window.ResizeObserver) {
+    new ResizeObserver(() => fitTranscriptHeight()).observe(playerPanel);
+  }
   // v0.16.8：切回这个标签时静默重拉一次数据。用户常同时开着同一工程的多个标签
   // （已实测到 6 个），在 A 标签里撤销了认名、回到 B 标签却还是旧数据 —— 那会让人
   // 以为「改了没生效」或者「右侧没有说话人 2」。只在人离开过一会儿、并且没有正在
@@ -2841,7 +2995,7 @@ async function main() {
     await loadAll();
     await loadChapters();
     S.jobStack = createJobStack(byId("project-jobs"), PID, {
-      kinds: ["translation", "notes"],
+      kinds: ["translation", "notes", "chapters"],
       onComplete: onBackgroundJobComplete,
     });
     await S.jobStack.start();

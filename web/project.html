@@ -151,27 +151,22 @@
               <option value="2">2×</option>
             </select>
             <button class="btn ghost sm" id="btn-toggle-rail" type="button"
-              title="收起/展开右侧说话人面板，把版面全留给逐字稿">说话人面板</button>
+              title="收起/展开右侧会议导航，把版面全留给逐字稿">会议侧栏</button>
           </div>
-        </section>
-
-        <section class="card" style="margin-top:14px;">
-          <!-- B2：章节导航。切章是纯本地确定性算法，不调用模型；点击直接定位播放。 -->
-          <div id="chapter-strip" class="chapter-strip hidden" aria-label="章节导航"></div>
-          <!-- v0.14.2：搜索框与「按编码区间改派」并入筛选标签同一行，省掉一整行高度。
-               标签多到换行时，工具区整块会自己落到下一行（flex-wrap）。 -->
-          <div class="filter-row">
+          <!-- v0.19：筛选、搜索、批量改派属于「怎么看逐字稿」的控制器，跟随 sticky
+               播放器固定；逐字稿再长也不把它们滚出视野。 -->
+          <div class="filter-row player-filter-row">
             <div class="filters" id="filters"></div>
             <div class="filter-tools">
               <input type="text" id="q" placeholder="搜索逐字稿内容…" />
               <span class="small muted" id="q-info"></span>
-              <!-- T-201：按编码区间批量改派。说话人认错常成片（AB 被切成同一个人），
-                   逐句勾选很痛苦 —— 直接说「第 12 到第 40 句改成某人」即可。
-                   v0.16.0：按钮文案从「# 按编码区间改派」收短成「批量改派」（用户：名称太长）。 -->
               <button class="btn sm" id="btn-range-assign"
                 title="按行编码区间（逐字稿左侧的 #N）批量改成同一个人">批量改派</button>
             </div>
           </div>
+        </section>
+
+        <section class="card" style="margin-top:14px;">
           <!-- 多选批量条（T-104）：只在真正勾了句子时出现，没选中就不占地方 -->
           <div class="row hidden" id="bulk-bar" style="margin-bottom:10px;gap:6px;">
             <span class="small" id="sel-count">已选 0 句</span>
@@ -194,18 +189,49 @@
         <div class="hidden" id="p-info"></div>
       </div>
 
-      <!-- 右：说话人卡片（可整栏收起，见 #btn-toggle-rail） -->
-      <aside class="detail-rail">
-        <section class="card">
-          <h2 style="margin-top:0;">说话人 <span class="muted small" id="spk-pending"></span>
+      <!-- 右：会议导航。说话人与章节各自可折叠；整栏也可收起。 -->
+      <aside class="detail-rail" id="detail-rail">
+        <section class="card rail-shell">
+          <div class="rail-topbar">
+            <div>
+              <strong>会议导航</strong>
+              <span class="small muted">说话人 · 章节</span>
+            </div>
             <button class="btn xs ghost rail-collapse" id="btn-rail-hide" type="button"
               title="收起这一栏，把版面全留给逐字稿">收起 ⨯</button>
-          </h2>
-          <!-- v0.16.10：栏顶的计数摘要 —— 待确认总数与「有未认名句子的组数」点一下就跳过去，
-               不必再让那排按钮吃掉五行高度（它是这一栏唯一「一眼看出还差什么」的地方）。 -->
-          <div id="spk-summary"></div>
-          <div class="spk-list" id="spk-list"></div>
-          <div id="merge-hints" style="margin-top:12px;"></div>
+          </div>
+
+          <details class="rail-section" id="rail-speakers" open>
+            <summary class="rail-section-summary">
+              <span class="rail-section-kicker">01</span>
+              <span class="rail-section-title">说话人</span>
+              <span class="muted small" id="spk-pending"></span>
+              <span class="rail-section-chevron" aria-hidden="true">⌄</span>
+            </summary>
+            <div class="rail-section-body">
+              <label class="rail-search" for="spk-search">
+                <span aria-hidden="true">⌕</span>
+                <input id="spk-search" type="search" placeholder="搜索姓名或说话人编号…"
+                  autocomplete="off" />
+              </label>
+              <!-- 栏顶的一行待办摘要，不占用卡片列表位置。 -->
+              <div id="spk-summary"></div>
+              <div class="spk-list" id="spk-list"></div>
+              <div id="merge-hints" style="margin-top:12px;"></div>
+            </div>
+          </details>
+
+          <details class="rail-section" id="rail-chapters" open>
+            <summary class="rail-section-summary">
+              <span class="rail-section-kicker">02</span>
+              <span class="rail-section-title">章节</span>
+              <span class="muted small" id="chapters-meta">按整篇语义整理</span>
+              <span class="rail-section-chevron" aria-hidden="true">⌄</span>
+            </summary>
+            <div class="rail-section-body">
+              <div id="chapter-timeline" class="chapter-timeline" aria-label="会议章节"></div>
+            </div>
+          </details>
         </section>
       </aside>
     </div>

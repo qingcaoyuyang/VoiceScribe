@@ -60,6 +60,7 @@ class TaskKind(StrEnum):
     NOTES = "notes"         # 纪要生成（调大模型，S3）
     PROFILE = "profile"     # 人物画像（S7-new：本地统计 + 大模型归纳）
     TRANSLATION = "translation"  # 双语逐字稿（A2：只补 missing/stale/failed）
+    CHAPTERS = "chapters"   # 整篇语义章节（定稿后由用户触发，可重建）
 
 
 # 非流水线作业的阶段号。**不能扩 Stage 枚举**：STAGE_PROGRESS / STAGE_LABELS 与
@@ -69,6 +70,7 @@ STAGE_NOTES: Final[int] = 101
 STAGE_RECHECK: Final[int] = 102
 STAGE_PROFILE: Final[int] = 103
 STAGE_TRANSLATION: Final[int] = 104
+STAGE_CHAPTERS: Final[int] = 105
 
 
 # 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
@@ -96,6 +98,7 @@ STAGE_LABELS: Final[dict[int, str]] = {
     STAGE_RECHECK: "分离复核",
     STAGE_PROFILE: "生成画像",
     STAGE_TRANSLATION: "翻译逐字稿",
+    STAGE_CHAPTERS: "整理章节",
 }
 
 # 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果
@@ -169,6 +172,7 @@ class ErrorCode(StrEnum):
     CRYPTO_UNAVAILABLE = "CRYPTO_UNAVAILABLE"
     PROFILE_FAILED = "PROFILE_FAILED"
     TRANSLATION_FAILED = "TRANSLATION_FAILED"
+    CHAPTERS_FAILED = "CHAPTERS_FAILED"
     KNOWLEDGE_NOT_CONFIGURED = "KNOWLEDGE_NOT_CONFIGURED"
     KNOWLEDGE_AUTH_FAILED = "KNOWLEDGE_AUTH_FAILED"
     KNOWLEDGE_UNAVAILABLE = "KNOWLEDGE_UNAVAILABLE"

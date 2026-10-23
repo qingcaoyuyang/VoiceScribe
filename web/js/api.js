@@ -439,7 +439,12 @@ export const VS = {
     return api.get(`/api/search?${p}`);
   },
   chapters: (pid) => api.get(`/api/projects/${pid}/chapters`),
-  generateChapters: (pid) => api.post(`/api/projects/${pid}/chapters/generate`, {}),
+  chapterEstimate: (pid, providerId = "") => {
+    const q = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : "";
+    return api.get(`/api/projects/${pid}/chapters/estimate${q}`);
+  },
+  generateChapters: (pid, body = {}) =>
+    api.post(`/api/projects/${pid}/chapters/generate`, body),
   patchChapter: (pid, cid, body) =>
     api.patch(`/api/projects/${pid}/chapters/${cid}`, body),
   knowledgeEntities: (params = {}) => {

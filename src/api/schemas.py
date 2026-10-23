@@ -161,10 +161,18 @@ class MergeHintResolveBody(BaseModel):
 
 
 class ChapterPatchBody(BaseModel):
-    """章节标题/摘要的人工修订。空字段表示不改。"""
+    """章节标题、概述与明细事项的人工修订。空字段表示不改。"""
 
     title: str | None = None
     summary: str | None = None
+    points: list[str] | None = Field(default=None, max_length=8)
+
+
+class ChapterGenerateBody(BaseModel):
+    """付费确认后才整理章节；provider_id 不传则使用默认大模型。"""
+
+    provider_id: str | None = None
+    confirm: bool = False
 
 
 class KnowledgeAskBody(BaseModel):

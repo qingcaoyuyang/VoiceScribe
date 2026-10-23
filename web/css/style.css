@@ -316,6 +316,11 @@ h2 { font-size: 16px; margin: 22px 0 10px; }
   .wave-toolbar { gap: 6px; }
   .wave-toolbar .time-now { min-width: 92px; }
   .card { padding: 12px; }
+  .rail-shell { padding: 0; }
+  .chapter-stop { grid-template-columns: 34px minmax(0, 1fr); gap: 6px; }
+  .chapter-stop-body { padding: 8px 9px 9px; }
+  .chapter-stop-meta { flex-wrap: wrap; }
+  .chapter-time, .chapter-seq { font-size: 10px; }
 }
 
 .grid { display: grid; gap: 14px; }
@@ -512,7 +517,7 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 /* ---------- 工程详情布局 ---------- */
-.detail { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
+.detail { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 14px; align-items: start; }
 @media (max-width: 1180px) { .detail { grid-template-columns: minmax(0, 1fr); } }
 /* 说话人栏收起：整栏不占位置，逐字稿直接吃满宽度（#btn-toggle-rail / #btn-rail-hide）。
    记忆在 localStorage，用户不用每次进来都收一遍。 */
@@ -546,9 +551,42 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .detail-rail > .card::-webkit-scrollbar-thumb {
   background: var(--line); border-radius: 4px;
 }
-/* 栏内一旦滚动，标题（含「收起 ⨯」出口和待办计数）会跟着滚走；钉在栏顶。 */
-.detail-rail > .card > h2 { position: sticky; top: 0; z-index: 6; margin: 0 0 8px; padding: 4px 0;
-  background: var(--panel); }
+.rail-shell { padding: 0; }
+.rail-topbar {
+  position: sticky; top: 0; z-index: 8;
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 13px 10px; background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.rail-topbar > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.rail-topbar strong { font-size: 13.5px; letter-spacing: 0.02em; }
+.rail-section + .rail-section { border-top: 1px solid var(--line); }
+.rail-section-summary {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 13px; cursor: pointer; list-style: none;
+  user-select: none; background: color-mix(in srgb, var(--bg-soft) 44%, var(--panel));
+}
+.rail-section-summary::-webkit-details-marker { display: none; }
+.rail-section-summary:hover { background: var(--hover-soft); }
+.rail-section-kicker {
+  font: 700 10px/1 ui-monospace, monospace; color: var(--muted);
+  padding: 3px 5px; border: 1px solid var(--line); border-radius: 5px;
+}
+.rail-section-title { font-weight: 700; font-size: 13px; }
+.rail-section-chevron { margin-left: auto; color: var(--muted); transition: transform 0.16s ease; }
+.rail-section[open] .rail-section-chevron { transform: rotate(180deg); }
+.rail-section-body { padding: 10px 12px 13px; }
+.rail-search {
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px 9px; margin-bottom: 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg-soft);
+  color: var(--muted);
+}
+.rail-search:focus-within { border-color: var(--accent); }
+.rail-search input {
+  width: 100%; min-width: 0; padding: 0; border: 0; outline: 0;
+  background: transparent; color: var(--text); font: inherit; font-size: 12.5px;
+}
 .rail-collapse { margin-left: auto; }
 /* 栏顶一行摘要：待确认段数 + 有未认名句子的组数，点一下即跳。省下的是栏内最宝贵的一屏高度。 */
 .spk-summary { display: block; width: 100%; text-align: left; cursor: pointer; font: inherit;
@@ -576,6 +614,10 @@ table.list td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .time-now { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); min-width: 108px; }
 .time-now b { color: var(--text); font-weight: 600; }
 .rate { font-size: 12.5px; color: var(--muted); }
+.player-filter-row {
+  margin: 9px 0 0; padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
 
 /* ---------- 筛选条 ---------- */
 /* T-233：工程列表页的三条筛选（标签 / 状态 / 视图）并成**一行**，由 .list-toolbar 承载
@@ -669,7 +711,7 @@ button.chip { font-family: inherit; }
 
 /* ---------- 逐字稿（虚拟滚动） ---------- */
 .scroller {
-  height: min(70vh, 900px);
+  height: clamp(320px, calc(100dvh - 430px), 1100px);
   overflow-y: auto;
   position: relative;
   background: var(--bg-soft);
@@ -1178,41 +1220,103 @@ textarea.prompt-editor {
   font-size: 18px; margin-bottom: 4px;
 }
 
-/* ---------- 工程章节导航（B2） ---------- */
-.chapter-strip {
-  margin: -2px 0 12px; padding: 10px 11px 11px;
-  border: 1px solid var(--line); border-radius: 11px;
-  background:
-    linear-gradient(135deg, color-mix(in srgb, var(--warn) 7%, transparent), transparent 44%),
-    var(--bg-soft);
+/* ---------- 会议章节：右侧纵向脉络（v0.19） ---------- */
+.chapter-timeline-toolbar {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
 }
-.chapter-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.chapter-list {
-  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px;
-  scrollbar-width: thin; scroll-snap-type: x proximity;
+.chapter-timeline-toolbar > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.chapter-timeline-toolbar .btn { margin-left: auto; }
+.chapter-timeline-list { display: flex; flex-direction: column; gap: 12px; }
+.chapter-stop {
+  display: grid; grid-template-columns: 38px minmax(0, 1fr);
+  gap: 8px; min-width: 0; cursor: pointer;
 }
-.chapter-chip {
-  flex: 0 0 min(300px, 83vw); display: flex; align-items: center; gap: 9px;
-  padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px;
-  background: var(--panel); cursor: pointer; scroll-snap-align: start;
-  transition: border-color 0.16s ease, transform 0.16s ease;
+.chapter-stop:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 9px; }
+.chapter-stop-axis {
+  position: relative; display: flex; justify-content: center; align-items: flex-start;
 }
-.chapter-chip:hover { border-color: var(--wash-accent-line); transform: translateY(-1px); }
-.chapter-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chapter-index {
-  flex: none; font: 700 11px/1 ui-monospace, monospace; color: var(--warn);
-  width: 24px; height: 24px; display: grid; place-items: center;
-  border-radius: 7px; background: color-mix(in srgb, var(--warn) 11%, transparent);
+.chapter-stop-axis::after {
+  content: ""; position: absolute; top: 34px; bottom: -20px; left: 50%;
+  width: 1px; transform: translateX(-50%);
+  background: linear-gradient(var(--accent), color-mix(in srgb, var(--accent) 18%, var(--line)));
 }
-.chapter-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.chapter-main strong, .chapter-main span {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.chapter-stop:last-child .chapter-stop-axis::after,
+.chapter-stop:last-child .chapter-stop-arrow { display: none; }
+.chapter-stop-index {
+  position: relative; z-index: 1;
+  width: 31px; height: 31px; display: grid; place-items: center;
+  border-radius: 50%; border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--panel); color: var(--accent);
+  font: 750 10.5px/1 ui-monospace, monospace;
+  box-shadow: 0 0 0 4px var(--panel);
 }
+.chapter-stop-arrow {
+  position: absolute; z-index: 2; bottom: -25px; left: 50%; transform: translateX(-50%);
+  color: var(--accent); font-style: normal; font-size: 11px;
+  background: var(--panel); padding: 1px 2px;
+}
+.chapter-stop-body {
+  min-width: 0; padding: 9px 10px 10px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-soft) 70%, var(--panel));
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+}
+.chapter-stop:hover .chapter-stop-body {
+  border-color: var(--wash-accent-line); background: var(--panel);
+  transform: translateY(-1px);
+}
+.chapter-stop-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.chapter-time, .chapter-seq {
+  font: 10.5px/1.5 ui-monospace, monospace; color: var(--muted);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.chapter-seq { opacity: 0.72; }
 .chapter-edit {
-  flex: none; margin-left: auto; appearance: none; border: 0; background: transparent;
-  color: var(--muted); cursor: pointer; padding: 4px;
+  flex: none; appearance: none; border: 0; background: transparent;
+  color: var(--muted); cursor: pointer; padding: 2px 4px; border-radius: 4px;
 }
-.chapter-edit:hover { color: var(--text); }
+.chapter-edit:hover { color: var(--text); background: var(--press); }
+.chapter-title {
+  margin: 5px 0 4px; font-size: 13px; line-height: 1.42;
+  letter-spacing: 0.01em; color: var(--text);
+}
+.chapter-summary {
+  margin: 0 0 7px; font-size: 11.5px; line-height: 1.55; color: var(--muted);
+}
+.chapter-points {
+  margin: 0; padding: 0; list-style: none;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.chapter-points li {
+  position: relative; padding-left: 12px;
+  font-size: 11.5px; line-height: 1.52; color: var(--text);
+}
+.chapter-points li::before {
+  content: ""; position: absolute; left: 2px; top: 0.62em;
+  width: 4px; height: 4px; border-radius: 50%;
+  background: var(--accent); opacity: 0.72;
+}
+.chapter-play-hint {
+  display: block; margin-top: 7px; font-size: 10.5px; color: var(--accent);
+  opacity: 0; transform: translateY(2px); transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.chapter-stop:hover .chapter-play-hint, .chapter-stop:focus-visible .chapter-play-hint {
+  opacity: 1; transform: translateY(0);
+}
+.chapter-empty {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 7px;
+  padding: 14px 12px; border: 1px dashed var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-soft) 65%, transparent);
+}
+.chapter-empty-mark {
+  width: 29px; height: 29px; display: grid; place-items: center;
+  border-radius: 8px; background: var(--wash-accent-faint); color: var(--accent);
+  border: 1px solid var(--wash-accent-line); font-size: 12px; font-weight: 700;
+}
+.chapter-empty p {
+  margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.6;
+}
+.chapter-empty .btn { margin-top: 3px; }
 
 /* ---------- 知识库 ---------- */
 .knowledge-page { display: flex; flex-direction: column; gap: 14px; }
@@ -1464,6 +1568,6 @@ textarea.prompt-editor {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .taskdock, .taskdock-card, .chapter-chip, .taskdock-progress > i,
+  .taskdock, .taskdock-card, .chapter-stop-body, .taskdock-progress > i,
   .taskdock-meter > i { animation: none !important; transition: none !important; }
 }

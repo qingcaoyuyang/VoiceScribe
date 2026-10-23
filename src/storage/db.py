@@ -307,6 +307,12 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "last_error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, "
         "updated_at INTEGER NOT NULL)",
     ),
+    # v0.19：章节从「本地停顿切分」升级为「整篇语义整理」。明细事项单独落 JSON，
+    # 标题/概述仍走文本列，点击章节定位所需的时间与句号字段保持原样。
+    (
+        "M-29a",
+        "ALTER TABLE project_chapters ADD COLUMN points_json TEXT NOT NULL DEFAULT '[]'",
+    ),
 )
 
 
