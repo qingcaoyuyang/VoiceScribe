@@ -83,7 +83,17 @@
       <!-- ③c 知识库连接：语义检索与引用问答的外部能力入口。 -->
       <section class="card settings-pane" data-group="knowledge" id="pane-knowledge" hidden>
         <h2 class="pane-title">知识库连接</h2>
-        <p class="small muted">Viking 负责语义召回，VoiceScribe 仍用本地逐字稿校验引用。库级 API Key 只能访问与它绑定的知识库，因此这里默认采用「API Key + 知识库名称」；只有填写有列表权限的 AK/SK 时，才会出现真实的「加载知识库」下拉。</p>
+        <p class="small muted">VoiceScribe 用本地逐字稿校验引用，Viking 只补充「换一种说法也能命中」的语义证据。先确认你手里是哪一种凭据：</p>
+        <div class="knowledge-mode-guide">
+          <div>
+            <b>已有「知识库 API Key」</b>
+            <span>直接填写 Key 和它绑定的知识库名称即可。Key 不能列库，因此名称必须与创建 Key 时选择的知识库一致。</span>
+          </div>
+          <div>
+            <b>只有火山账号 AK/SK</b>
+            <span>先用 AK/SK 加载账号下的知识库并选择；之后仍需创建并填写绑定该库的 API Key，才能做语义检索。</span>
+          </div>
+        </div>
 
         <div id="knowledge-config-status" class="knowledge-connector-status">
           <span class="tag">读取中…</span>
@@ -94,13 +104,25 @@
             <span class="field-name">Viking API Key</span>
             <input id="kc-api-key" type="password" autocomplete="new-password"
                    placeholder="首次填写；已保存时留空表示不修改" spellcheck="false" />
-            <span class="xs muted">加密落库（AES-GCM）。GET 接口只返回前缀打码，不返回明文。</span>
+            <span class="xs muted">
+              不是方舟推理 Key，也不是 AK/SK。请到
+              <a href="/api/help/viking/api-key"
+                 target="_blank" rel="noopener noreferrer">Viking 知识库 API Key</a>
+              创建并绑定目标知识库。凭据加密落库，GET 接口不回显明文。
+            </span>
           </label>
           <label class="field-block">
-            <span class="field-name">知识库名称</span>
-            <input id="kc-collection" type="text" value="voicescribe_knowledge"
+            <span class="field-name">知识库名称（必填）</span>
+            <input id="kc-collection" type="text" value=""
+                   placeholder="填写 Key 绑定的真实名称，如 voicescribe_knowledge"
                    autocomplete="off" spellcheck="false" />
-            <span class="xs muted">在 VikingDB 控制台创建的知识库名称，不是资源 ID。</span>
+            <span class="xs muted">没有固定名称，也不是资源 ID；以 Viking 控制台里的知识库名称为准。</span>
+          </label>
+          <label class="field-block knowledge-project-field">
+            <span class="field-name">项目（可选）</span>
+            <input id="kc-project" type="text" autocomplete="off"
+                   placeholder="留空 = 默认项目；知识库不在默认项目时填写项目标识" />
+            <span class="xs muted">列库与检索使用同一个项目标识，避免同名知识库定位错误。</span>
           </label>
         </div>
 
@@ -119,8 +141,8 @@
         <div id="kc-result" class="knowledge-config-result" aria-live="polite"></div>
 
         <details class="subsection knowledge-management">
-          <summary class="small"><b>自动加载知识库（可选，需要 AK/SK）</b></summary>
-          <p class="small muted">Viking API Key 是库级凭据，不能枚举账号下的全部知识库。只有需要从清单选择库时，才填写具备 Viking 列表权限的 AK/SK；它们与语音 TOS 的 AK/SK 不是同一权限范围。</p>
+          <summary class="small"><b>不知道库名？用 AK/SK 加载知识库列表</b></summary>
+          <p class="small muted">知识库 API Key 是库级凭据，不能枚举账号下的知识库。这里的 AK/SK 用于管理面列库，需具备 Viking 知识库列表权限；它们与语音 TOS 的 AK/SK 不是同一权限范围。可先只保存 AK/SK，选出库名后再填写绑定该库的 API Key。</p>
           <div class="knowledge-config-grid">
             <label class="field-block">
               <span class="field-name">Access Key ID（AK）</span>
@@ -133,20 +155,22 @@
                      placeholder="必须与 AK 同时填写" spellcheck="false" />
             </label>
           </div>
-          <label class="field-block">
-            <span class="field-name">项目（可选）</span>
-            <input id="kc-project" type="text" autocomplete="off"
-                   placeholder="留空 = 查询当前账号可见的所有项目" />
-            <span class="xs muted">若账号下项目很多，填写 Viking 控制台里的项目标识可缩小列库范围。</span>
-          </label>
           <div class="row" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
             <button class="btn ghost sm" id="btn-kc-load" type="button" disabled>加载知识库</button>
             <button class="btn ghost sm" id="btn-kc-clear-aksk" type="button">移除 AK/SK</button>
+            <a class="btn ghost sm"
+               href="/api/help/viking/aksk"
+               target="_blank" rel="noopener noreferrer">管理火山 AK/SK →</a>
           </div>
           <div id="kc-base-list" class="knowledge-base-list"></div>
         </details>
 
-        <p class="xs muted knowledge-config-footnote">云端调用只把检索问题与知识库内容发送给火山 Viking；API Key、AK、SK 不会写入日志或 GET 响应。知识库内容的导入、更新与计费以 VikingDB 控制台为准。</p>
+        <p class="xs muted knowledge-config-footnote">
+          云端调用只把检索问题与知识库内容发送给火山 Viking；API Key、AK、SK 不会写入日志或 GET 响应。
+          知识库内容的导入、更新与计费以 VikingDB 控制台为准。
+          <a href="/api/help/viking/search-docs"
+             target="_blank" rel="noopener noreferrer">查看检索 API 文档</a>
+        </p>
       </section>
 
       <!-- ④ 纪要与大模型 -->

@@ -189,7 +189,8 @@ class EntityRebuildBody(BaseModel):
 class KnowledgeConfigBody(BaseModel):
     """Viking 连接配置。
 
-    `api_key` / `ak` / `sk` 留空表示保留已保存的密文；首次保存必须提供 API Key。
+    `api_key` / `ak` / `sk` 留空表示保留已保存的密文。首次保存可以提供
+    库级 API Key + 真实库名，也可以只提供 AK/SK 先加载知识库列表。
     `clear_management_credentials=true` 会明确移除 AK/SK，不影响库级 API Key。
     """
 
@@ -197,7 +198,7 @@ class KnowledgeConfigBody(BaseModel):
     ak: str | None = Field(default=None, max_length=1024)
     sk: str | None = Field(default=None, max_length=2048)
     clear_management_credentials: bool = False
-    collection_name: str = Field(default="voicescribe_knowledge", min_length=1, max_length=128)
+    collection_name: str = Field(default="", max_length=128)
     project: str = Field(default="", max_length=128)
     semantic_enabled: bool = True
     rerank_enabled: bool = True

@@ -165,7 +165,7 @@ def raw_view(row: KnowledgeConfigRow | None) -> dict[str, Any]:
 
     if row is None:
         return {
-            "collection_name": "voicescribe_knowledge",
+            "collection_name": "",
             "region": "cn-beijing",
             "project": "",
             "semantic_enabled": True,

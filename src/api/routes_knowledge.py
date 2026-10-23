@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import RedirectResponse
 
 from src.api.schemas import (
     ChapterPatchBody,
@@ -43,6 +44,27 @@ log = get_logger(__name__)
 router = APIRouter(tags=["knowledge"])
 
 _COLLECTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_VIKING_HELP_URLS = {
+    "api-key": (
+        "https://console.volcengine.com/vikingdb/knowledge/"
+        "region:vdb-knowledge+cn-beijing/apiKey"
+    ),
+    "aksk": "https://console.volcengine.com/iam/keymanage",
+    "search-docs": (
+        "https://docs.volcengine.com/docs/"
+        "vector_database_vikingdb/search_knowledgeNew?lang=zh"
+    ),
+}
+
+
+@router.get("/api/help/viking/{topic}")
+async def viking_help(topic: str) -> RedirectResponse:
+    """前端保持同源、离线可扫描；帮助链接由后端静态白名单跳转。"""
+
+    url = _VIKING_HELP_URLS.get(topic)
+    if url is None:
+        raise InvalidRequest("未知的 Viking 帮助主题")
+    return RedirectResponse(url, status_code=307)
 
 
 def _decrypt(settings: Any, blob: bytes | None, label: str) -> str:
@@ -109,6 +131,8 @@ def _connection_error(exc: viking_client.VikingError) -> Exception:
         "connection_status": exc.code,
         "request_id": exc.request_id,
         "retryable": exc.retryable,
+        "provider_code": exc.provider_code,
+        "http_status": exc.http_status,
     }
     if exc.code in {"auth_failed", "permission_denied"}:
         return KnowledgeAuthFailed(exc.message, detail=detail)
@@ -131,7 +155,7 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
     settings = st.settings
     existing = repo_knowledge_config.get_config()
     collection_name = body.collection_name.strip()
-    if not _COLLECTION_RE.fullmatch(collection_name):
+    if collection_name and not _COLLECTION_RE.fullmatch(collection_name):
         raise InvalidRequest("知识库名称只能包含字母、数字、下划线和短横线，且必须以字母或数字开头")
     api_key_enc = existing.api_key_enc if existing else None
     if body.api_key is not None and body.api_key.strip():
@@ -139,8 +163,6 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
     elif api_key_enc:
         # 密文损坏时不能把旧 blob 原样保存并继续显示“已配置”。
         _decrypt(settings, api_key_enc, "Viking API Key ")
-    if not api_key_enc:
-        raise InvalidRequest("首次启用语义检索需要填写 Viking API Key")
 
     ak_enc = existing.ak_enc if existing else None
     sk_enc = existing.sk_enc if existing else None
@@ -154,18 +176,36 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
             sk_enc = _encrypt(settings, body.sk)
     if bool(ak_enc) != bool(sk_enc):
         raise InvalidRequest("AK 与 SK 必须同时填写；只填一个无法完成火山签名")
+    has_management_credentials = bool(ak_enc and sk_enc)
+    clearing_only_management = (
+        body.clear_management_credentials
+        and not api_key_enc
+        and not collection_name
+    )
+    if not api_key_enc and not has_management_credentials and not clearing_only_management:
+        raise InvalidRequest(
+            "请填写绑定目标知识库的 Viking API Key；"
+            "如需先加载知识库列表，也可以先填写有权限的 AK/SK"
+        )
+    if api_key_enc and not collection_name:
+        raise InvalidRequest("请填写 Viking 知识库 API Key 绑定的真实知识库名称")
 
-    changed_credentials = (
-        existing is None
-        or (body.api_key is not None and bool(body.api_key.strip()))
-        or body.clear_management_credentials
+    changed_api_key = existing is None or (
+        body.api_key is not None and bool(body.api_key.strip())
+    )
+    changed_management = (
+        body.clear_management_credentials
         or (body.ak is not None and bool(body.ak.strip()))
         or (body.sk is not None and bool(body.sk.strip()))
     )
     changed_collection = existing is None or existing.collection_name != collection_name
-    status = "untested" if changed_credentials or changed_collection else (
-        existing.connection_status if existing else "untested"
-    )
+    semantic_configured = bool(api_key_enc and collection_name)
+    if not semantic_configured:
+        status = "not_configured"
+    elif changed_api_key or changed_collection:
+        status = "untested"
+    else:
+        status = existing.connection_status if existing else "untested"
     row = repo_knowledge_config.save_config(
         api_key_enc=api_key_enc,
         ak_enc=ak_enc,
@@ -178,15 +218,16 @@ async def put_knowledge_config(request: Request, body: KnowledgeConfigBody) -> d
         rerank_enabled=body.rerank_enabled,
         connection_status=status,
     )
-    if changed_credentials or changed_collection:
+    if changed_api_key or changed_collection:
         repo_knowledge_config.reset_test_state(status)
         row = repo_knowledge_config.get_config() or row
     repo_audit.record(
         "knowledge_config_update",
         target=collection_name,
         detail=(
-            f"api_key={'updated' if changed_credentials else 'unchanged'}; "
+            f"api_key={'updated' if changed_api_key else 'unchanged'}; "
             f"aksk={'configured' if ak_enc and sk_enc else 'none'}; "
+            f"management_changed={changed_management}; "
             f"semantic={body.semantic_enabled}; rerank={body.rerank_enabled}"
         ),
     )
@@ -215,6 +256,7 @@ async def test_knowledge_config(request: Request) -> dict[str, Any]:
             api_key=api_key,
             collection_name=row.collection_name,
             endpoint=row.endpoint,
+            project=row.project,
             query="VoiceScribe 连接测试",
             limit=1,
             rerank=False,
@@ -427,6 +469,7 @@ async def _semantic_evidence(
             api_key=api_key,
             collection_name=row.collection_name,
             endpoint=row.endpoint,
+            project=row.project,
             query=question,
             limit=8,
             rerank=bool(row.rerank_enabled),

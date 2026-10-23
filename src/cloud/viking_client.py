@@ -52,12 +52,16 @@ class VikingError(RuntimeError):
         code: str = "provider_error",
         retryable: bool = False,
         request_id: str = "",
+        provider_code: str = "",
+        http_status: int = 0,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.retryable = retryable
         self.request_id = request_id
+        self.provider_code = provider_code
+        self.http_status = http_status
 
 
 @dataclass
@@ -161,7 +165,12 @@ async def _post_json(
     return response.status_code, data
 
 
-def _raise_for_payload(status_code: int, payload: dict[str, Any]) -> None:
+def _raise_for_payload(
+    status_code: int,
+    payload: dict[str, Any],
+    *,
+    auth_mode: str = "api_key",
+) -> None:
     try:
         api_code = int(payload.get("code", -1))
     except (TypeError, ValueError):
@@ -171,18 +180,35 @@ def _raise_for_payload(status_code: int, payload: dict[str, Any]) -> None:
     code = _error_code(api_code, status_code)
     request_id = str(payload.get("request_id") or "")
     message = _safe_message(payload, f"Viking 请求失败（HTTP {status_code}）")
-    user_message = {
-        "auth_failed": "Viking API Key 鉴权失败，请确认 Key 有效且与目标知识库绑定",
-        "permission_denied": "当前凭据没有访问该知识库的权限",
-        "invalid_request": f"Viking 拒绝了请求参数：{message}",
-        "collection_not_found": "找不到目标知识库，请核对知识库名称",
-        "provider_error": f"Viking 服务暂时不可用：{message}",
-    }.get(code, message)
+    if auth_mode == "management":
+        user_message = {
+            "auth_failed": (
+                "Viking AK/SK 签名鉴权失败：请确认 AK/SK 属于当前火山账号，"
+                "且具备知识库列表与访问权限"
+            ),
+            "permission_denied": "当前 AK/SK 没有知识库列表或访问权限",
+            "invalid_request": f"Viking 拒绝了列库请求参数：{message}",
+            "collection_not_found": "找不到目标知识库，请核对知识库名称和所属项目",
+            "provider_error": f"Viking 服务暂时不可用：{message}",
+        }.get(code, message)
+    else:
+        user_message = {
+            "auth_failed": (
+                "Viking 知识库 API Key 鉴权失败：请使用「Viking 知识库 → API Key」"
+                "中绑定目标知识库的 Key；方舟推理 Key、TOS AK/SK 不能用于这里"
+            ),
+            "permission_denied": "当前 Viking 知识库 API Key 无权访问该知识库或项目",
+            "invalid_request": f"Viking 拒绝了请求参数：{message}",
+            "collection_not_found": "找不到目标知识库，请核对知识库名称和所属项目",
+            "provider_error": f"Viking 服务暂时不可用：{message}",
+        }.get(code, message)
     raise VikingError(
         user_message,
         code=code,
         retryable=status_code >= 500 or status_code == 429,
         request_id=request_id,
+        provider_code=str(api_code),
+        http_status=status_code,
     )
 
 
@@ -206,6 +232,7 @@ async def search_knowledge(
     collection_name: str,
     query: str,
     endpoint: str = DEFAULT_ENDPOINT,
+    project: str = "",
     limit: int = 8,
     rerank: bool = True,
 ) -> SearchResult:
@@ -228,6 +255,8 @@ async def search_knowledge(
             "chunk_group": bool(rerank),
         },
     }
+    if project.strip():
+        payload["project"] = project.strip()
     status_code, body = await _post_json(
         _endpoint_url(endpoint, SEARCH_PATH),
         headers={
@@ -236,7 +265,7 @@ async def search_knowledge(
         },
         payload=payload,
     )
-    _raise_for_payload(status_code, body)
+    _raise_for_payload(status_code, body, auth_mode="api_key")
     data = body.get("data")
     if not isinstance(data, dict):
         raise VikingError("Viking 检索结果缺少 data", code="provider_error")
@@ -357,7 +386,7 @@ async def list_knowledge_bases(
         headers=signed_headers(ak=ak, sk=sk, endpoint=host, path=LIST_PATH, body=body),
         body=body,
     )
-    _raise_for_payload(status_code, payload)
+    _raise_for_payload(status_code, payload, auth_mode="management")
     data = payload.get("data")
     if not isinstance(data, dict):
         raise VikingError("Viking 列库结果缺少 data", code="provider_error")

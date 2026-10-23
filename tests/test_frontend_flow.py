@@ -820,6 +820,22 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert ".chapter-strip" in css and ".knowledge-hero" in css
 
 
+def test_knowledge_connector_requires_explicit_collection_and_guides_key_type() -> None:
+    """库名不是产品常量；Key 类型与两条配置路径必须在界面里说清楚。"""
+
+    html = (WEB / "settings.html").read_text(encoding="utf-8")
+    js = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+
+    assert 'id="kc-collection" type="text" value=""' in html
+    assert "没有固定名称" in html
+    assert "不是方舟推理 Key，也不是 AK/SK" in html
+    assert "/api/help/viking/api-key" in html
+    assert "可先只保存 AK/SK" in html
+    assert 'cfg.collection_name || "voicescribe_knowledge"' not in js
+    assert "syncKnowledgeLoadState" in js
+    assert "正在保存 AK/SK…" in js
+
+
 def test_raw_group_color_is_single_source_of_truth() -> None:
     """bug1：逐字稿行色与右侧说话人卡片色必须同源，不许再各写一份「10 色循环」。
 

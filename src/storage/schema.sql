@@ -443,7 +443,7 @@ CREATE TABLE IF NOT EXISTS knowledge_connector_config (
   sk_enc             BLOB,
   region             TEXT NOT NULL DEFAULT 'cn-beijing',
   endpoint           TEXT NOT NULL DEFAULT 'api-knowledgebase.mlp.cn-beijing.volces.com',
-  collection_name    TEXT NOT NULL DEFAULT 'voicescribe_knowledge',
+  collection_name    TEXT NOT NULL DEFAULT '',
   project            TEXT NOT NULL DEFAULT '',
   semantic_enabled   INTEGER NOT NULL DEFAULT 1,
   rerank_enabled     INTEGER NOT NULL DEFAULT 1,

@@ -4,6 +4,22 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.18.1] - 2026-10-23
+
+修正 Viking 知识库鉴权诊断与配置流程：不再写死库名，支持先列库后填 Key，并区分 API Key 与 AK/SK 错误
+
+### 本次改动
+
+```
+ 16 files changed, 411 insertions(+), 80 deletions(-)
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.18.1`（与本次 Release 对应）
+
+
 ## [0.18.0] - 2026-10-23
 
 接入火山 Viking 知识库连接、测试与语义检索

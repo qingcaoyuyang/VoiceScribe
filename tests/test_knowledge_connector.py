@@ -66,6 +66,7 @@ def _save(
     ak: str | None = None,
     sk: str | None = None,
     collection: str = "voicescribe_knowledge",
+    project: str = "",
     semantic: bool = True,
 ) -> dict:
     response = api.put("/api/knowledge/config", json={
@@ -73,7 +74,7 @@ def _save(
         "ak": ak,
         "sk": sk,
         "collection_name": collection,
-        "project": "",
+        "project": project,
         "semantic_enabled": semantic,
         "rerank_enabled": True,
     })
@@ -85,6 +86,7 @@ def test_config_is_encrypted_masked_and_blank_fields_preserve_secrets(
 ) -> None:
     initial = _data(client.get("/api/knowledge/config"))
     assert initial["configured"] is False
+    assert initial["collection_name"] == ""
     assert initial["connection_status"] == "not_configured"
     assert initial["has_api_key"] is False
 
@@ -117,15 +119,122 @@ def test_config_is_encrypted_masked_and_blank_fields_preserve_secrets(
     assert API_KEY not in client.get("/api/knowledge/config").text
 
 
+def test_viking_help_redirects_are_allowlisted(client: TestClient) -> None:
+    redirected = client.get("/api/help/viking/api-key", follow_redirects=False)
+    assert redirected.status_code == 307
+    assert redirected.headers["location"].startswith(
+        "https://console.volcengine.com/vikingdb/knowledge/"
+    )
+    unknown = client.get("/api/help/viking/open-redirect", follow_redirects=False)
+    assert unknown.status_code == 400
+    assert unknown.json()["error_code"] == "INVALID_REQUEST"
+
+
+def test_collection_name_is_not_hard_coded_and_aksk_can_stage_setup(
+    client: TestClient,
+) -> None:
+    """先列库再填 Key 是合法流程；库名必须来自用户选择，而不是固定默认值。"""
+
+    no_credentials = client.put("/api/knowledge/config", json={
+        "collection_name": "",
+        "api_key": None,
+        "ak": None,
+        "sk": None,
+    })
+    assert no_credentials.status_code == 400
+
+    staged = _data(client.put("/api/knowledge/config", json={
+        "collection_name": "",
+        "api_key": None,
+        "ak": AK,
+        "sk": SK,
+        "project": "",
+        "semantic_enabled": True,
+        "rerank_enabled": True,
+    }))
+    assert staged["configured"] is False
+    assert staged["has_management_credentials"] is True
+    assert staged["collection_name"] == ""
+    assert staged["connection_status"] == "not_configured"
+
+    viking_client.set_transport(httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={
+            "code": 0,
+            "data": {"collection_list": [{
+                "collection_name": "actual_team_knowledge",
+                "description": "用户实际选择的知识库",
+                "project": "default",
+            }]},
+        })
+    ))
+    listed = _data(client.post("/api/knowledge/config/list-bases"))
+    assert listed["items"][0]["collection_name"] == "actual_team_knowledge"
+
+    selected = _data(client.put("/api/knowledge/config", json={
+        "collection_name": "actual_team_knowledge",
+        "api_key": None,
+        "ak": None,
+        "sk": None,
+        "project": "default",
+        "semantic_enabled": True,
+        "rerank_enabled": True,
+    }))
+    assert selected["collection_name"] == "actual_team_knowledge"
+    assert selected["has_management_credentials"] is True
+    assert selected["configured"] is False
+    assert selected["connection_status"] == "not_configured"
+
+    missing_collection = client.put("/api/knowledge/config", json={
+        "collection_name": "",
+        "api_key": "replacement-key-789",
+        "ak": None,
+        "sk": None,
+    })
+    assert missing_collection.status_code == 400
+    assert "真实知识库名称" in missing_collection.json()["message"]
+
+
+def test_management_auth_failure_is_not_reported_as_an_api_key_error(
+    client: TestClient,
+) -> None:
+    _data(client.put("/api/knowledge/config", json={
+        "collection_name": "",
+        "api_key": None,
+        "ak": AK,
+        "sk": SK,
+        "project": "",
+        "semantic_enabled": True,
+        "rerank_enabled": True,
+    }))
+    viking_client.set_transport(httpx.MockTransport(
+        lambda _request: httpx.Response(400, json={
+            "code": 1000001,
+            "message": "signature auth failed",
+            "request_id": "req-list-auth",
+        })
+    ))
+
+    failed = client.post("/api/knowledge/config/list-bases")
+    assert failed.status_code == 401
+    body = failed.json()
+    assert body["error_code"] == "KNOWLEDGE_AUTH_FAILED"
+    assert "AK/SK" in body["message"]
+    assert "Viking 知识库 API Key" not in body["message"]
+    assert body["detail"]["provider_code"] == "1000001"
+    assert body["detail"]["http_status"] == 400
+
+
 def test_connection_test_records_success_and_auth_failure(
     client: TestClient,
 ) -> None:
-    _save(client)
+    _save(client, project="proj-knowledge")
     state = {"auth_ok": True}
+    captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == viking_client.SEARCH_PATH
         assert request.headers["authorization"] == f"Bearer {API_KEY}"
+        captured.update(json.loads(request.content))
         if state["auth_ok"]:
             return httpx.Response(200, json={
                 "code": 0,
@@ -150,6 +259,7 @@ def test_connection_test_records_success_and_auth_failure(
     first = _data(client.post("/api/knowledge/config/test"))
     assert first["connection_status"] == "connected"
     assert first["hit_count"] == 1
+    assert captured["project"] == "proj-knowledge"
     row = db.query_one(
         "SELECT connection_status,last_tested_at,last_error_code "
         "FROM knowledge_connector_config WHERE id=1"
@@ -159,11 +269,26 @@ def test_connection_test_records_success_and_auth_failure(
     assert row["last_tested_at"]
     assert row["last_error_code"] == ""
 
+    # 管理面 AK/SK 只影响列库，不应把已验证的语义检索连接打回“待测试”。
+    with_management = _save(
+        client,
+        api_key=None,
+        ak=AK,
+        sk=SK,
+        project="proj-knowledge",
+    )
+    assert with_management["connection_status"] == "connected"
+    assert with_management["has_management_credentials"] is True
+
     state["auth_ok"] = False
     failed = client.post("/api/knowledge/config/test")
     assert failed.status_code == 401
     assert failed.json()["error_code"] == "KNOWLEDGE_AUTH_FAILED"
-    assert "API Key" in failed.json()["message"]
+    assert "Viking 知识库 API Key" in failed.json()["message"]
+    assert "方舟推理 Key" in failed.json()["message"]
+    assert failed.json()["detail"]["provider_code"] == "1000001"
+    assert failed.json()["detail"]["http_status"] == 401
+    assert failed.json()["detail"]["request_id"] == "req-denied"
     row = db.query_one(
         "SELECT connection_status,last_error_code "
         "FROM knowledge_connector_config WHERE id=1"
@@ -188,7 +313,7 @@ def test_management_credentials_load_signed_collection_list(
     assert no_management.json()["error_code"] == "KNOWLEDGE_NOT_CONFIGURED"
     assert "不能枚举" in no_management.json()["message"]
 
-    configured = _save(client, api_key=None, ak=AK, sk=SK)
+    configured = _save(client, api_key=None, ak=AK, sk=SK, project="proj-knowledge")
     assert configured["has_management_credentials"] is True
     assert configured["capabilities"]["load_collections"] is True
 
@@ -217,7 +342,7 @@ def test_management_credentials_load_signed_collection_list(
     assert listed["total"] == 1
     assert listed["items"][0]["collection_name"] == "voicescribe_knowledge"
     body = bytes(captured["body"])
-    assert json.loads(body) == {"brief": True}
+    assert json.loads(body) == {"brief": True, "project": "proj-knowledge"}
     headers = captured["headers"]
     assert isinstance(headers, dict)
     assert headers["x-content-sha256"] == hashlib.sha256(body).hexdigest()

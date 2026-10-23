@@ -1580,29 +1580,31 @@ function knowledgeStatus(cfg) {
 
 function renderKnowledgeConfig(cfg) {
   knowledgeConfig = cfg || {};
-  byId("kc-collection").value = cfg.collection_name || "voicescribe_knowledge";
+  byId("kc-collection").value = cfg.collection_name || "";
   byId("kc-project").value = cfg.project || "";
   byId("kc-semantic").checked = cfg.semantic_enabled !== false;
   byId("kc-rerank").checked = cfg.rerank_enabled !== false;
   byId("kc-api-key").value = "";
+  byId("kc-ak").value = "";
   byId("kc-sk").value = "";
   byId("kc-api-key").placeholder = cfg.has_api_key
     ? `已保存 ${cfg.api_key_masked || ""}；留空不修改`
-    : "首次填写 Viking API Key";
+    : "填写 Viking 知识库 API Key";
   byId("kc-ak").placeholder = cfg.has_management_credentials
     ? `已保存 ${cfg.management_key_masked || ""}；留空不修改`
     : "需要自动列库时填写";
-  byId("btn-kc-load").disabled = !cfg.has_management_credentials;
+  syncKnowledgeLoadState();
   byId("btn-kc-clear-aksk").disabled = !cfg.has_management_credentials;
   byId("btn-kc-test").disabled = !cfg.configured;
 
   const status = knowledgeStatus(cfg);
   const host = byId("knowledge-config-status");
   const tested = cfg.last_tested_at ? ` · 最近测试 ${fmtDate(cfg.last_tested_at)}` : "";
+  const project = cfg.project ? ` · 项目 ${cfg.project}` : "";
   host.replaceChildren(
     el("span", { class: "tag " + status[1], text: status[0] }),
-    el("span", { class: "small", text: `知识库：${cfg.collection_name || "未填写"}` }),
-    el("span", { class: "xs muted", text: `区域 ${cfg.region || "cn-beijing"}${tested}` }),
+    el("span", { class: "small", text: `知识库：${cfg.collection_name || "未选择"}` }),
+    el("span", { class: "xs muted", text: `区域 ${cfg.region || "cn-beijing"}${project}${tested}` }),
     cfg.configuration_error
       ? el("span", { class: "xs", style: { color: "var(--bad)" }, text: cfg.configuration_error })
       : null,
@@ -1615,10 +1617,23 @@ function renderKnowledgeConfig(cfg) {
   }
 }
 
+function managementInput() {
+  return {
+    ak: byId("kc-ak").value.trim(),
+    sk: byId("kc-sk").value.trim(),
+  };
+}
+
+function syncKnowledgeLoadState() {
+  const input = managementInput();
+  byId("btn-kc-load").disabled = !(
+    knowledgeConfig?.has_management_credentials || (input.ak && input.sk)
+  );
+}
+
 function knowledgeBody(extra = {}) {
   const apiKey = byId("kc-api-key").value.trim();
-  const ak = byId("kc-ak").value.trim();
-  const sk = byId("kc-sk").value.trim();
+  const { ak, sk } = managementInput();
   return {
     collection_name: byId("kc-collection").value.trim(),
     project: byId("kc-project").value.trim(),
@@ -1650,7 +1665,11 @@ async function saveKnowledgeConfig(showToast = true) {
   try {
     const cfg = await VS.putKnowledgeConfig(knowledgeBody());
     renderKnowledgeConfig(cfg);
-    result.textContent = "连接配置已保存。测试连接会向 Viking 发起一次最小检索，不调用大模型。";
+    result.textContent = cfg.configured
+      ? "连接配置已保存。测试连接会向 Viking 发起一次最小检索，不调用大模型。"
+      : cfg.has_management_credentials
+        ? "AK/SK 已保存。请加载并选择知识库，再填写绑定该库的 Viking 知识库 API Key。"
+        : "配置已保存，但尚未完成语义检索设置。";
     if (showToast) toast("知识库连接已保存", "ok");
     return cfg;
   } catch (err) {
@@ -1676,7 +1695,16 @@ async function testKnowledgeConnection() {
     );
     toast("Viking 连接测试通过", "ok");
   } catch (err) {
-    result.replaceChildren(el("span", { style: { color: "var(--bad)" }, text: err.message || "连接失败" }));
+    const detail = err?.detail || {};
+    const meta = [
+      detail.http_status ? `HTTP ${detail.http_status}` : "",
+      detail.provider_code ? `火山错误码 ${detail.provider_code}` : "",
+      detail.request_id ? `request_id ${detail.request_id}` : "",
+    ].filter(Boolean).join(" · ");
+    result.replaceChildren(
+      el("span", { style: { color: "var(--bad)" }, text: err.message || "连接失败" }),
+      meta ? el("span", { class: "xs muted", text: meta }) : null,
+    );
     toastError(err);
   } finally {
     await loadKnowledgeConfig();
@@ -1688,6 +1716,21 @@ async function loadKnowledgeBases() {
   const btn = byId("btn-kc-load");
   const host = byId("kc-base-list");
   btn.disabled = true;
+  const input = managementInput();
+  if (input.ak || input.sk) {
+    if (!(input.ak && input.sk)) {
+      host.replaceChildren(el("p", {
+        class: "small", style: { color: "var(--bad)" }, text: "AK 与 SK 必须同时填写。",
+      }));
+      btn.disabled = false;
+      return;
+    }
+    host.textContent = "正在保存 AK/SK…";
+    if (!(await saveKnowledgeConfig(false))) {
+      btn.disabled = false;
+      return;
+    }
+  }
   host.textContent = "正在通过 AK/SK 加载知识库…";
   try {
     const data = await VS.listKnowledgeBases();
@@ -1707,7 +1750,14 @@ async function loadKnowledgeBases() {
       onclick: async () => {
         byId("kc-collection").value = select.value;
         const cfg = await saveKnowledgeConfig(false);
-        if (cfg) toast("已切换到 " + select.value + "，请测试连接", "ok");
+        if (cfg) {
+          toast(
+            cfg.configured
+              ? "已切换到 " + select.value + "，请测试连接"
+              : "已选择 " + select.value + "，请填写绑定该库的 API Key",
+            "ok",
+          );
+        }
       },
     });
     host.replaceChildren(
@@ -1719,7 +1769,7 @@ async function loadKnowledgeBases() {
     host.replaceChildren(el("p", { class: "small", style: { color: "var(--bad)" }, text: err.message || "加载失败" }));
     toastError(err);
   } finally {
-    btn.disabled = !knowledgeConfig?.has_management_credentials;
+    syncKnowledgeLoadState();
   }
 }
 
@@ -1727,14 +1777,20 @@ function wireKnowledgeConfig() {
   byId("btn-kc-save").addEventListener("click", () => saveKnowledgeConfig(true));
   byId("btn-kc-save-test").addEventListener("click", async () => {
     const cfg = await saveKnowledgeConfig(false);
-    if (cfg) await testKnowledgeConnection();
+    if (!cfg) return;
+    if (!cfg.configured) {
+      byId("kc-result").textContent =
+        "AK/SK 已保存。请先加载并选择知识库，再填写绑定该库的 API Key 后测试。";
+      return;
+    }
+    await testKnowledgeConnection();
   });
   byId("btn-kc-test").addEventListener("click", testKnowledgeConnection);
   byId("btn-kc-load").addEventListener("click", loadKnowledgeBases);
+  byId("kc-ak").addEventListener("input", syncKnowledgeLoadState);
+  byId("kc-sk").addEventListener("input", syncKnowledgeLoadState);
   byId("btn-kc-clear-aksk").addEventListener("click", async () => {
     if (!confirm("移除已保存的 AK/SK？库级 API Key、知识库名称与现有检索配置不会受影响。")) return;
-    const cfg = await saveKnowledgeConfig(false);
-    if (!cfg) return;
     try {
       const next = await VS.putKnowledgeConfig(knowledgeBody({ clear_management_credentials: true }));
       renderKnowledgeConfig(next);
