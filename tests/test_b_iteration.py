@@ -128,6 +128,22 @@ def test_active_tasks_endpoint_lists_cross_project_progress(
         assert by_kind["notes"]["status"] == "failed"
         assert by_kind["notes"]["error"] == "模型超时"
 
+        # 统一任务坞必须是一份可回看的历史，而不是成功后 12 秒就消失。
+        old = repo_projects.create_task(
+            tid="task-old-chapters", project_id="b-project", kind=TaskKind.CHAPTERS,
+            stage=105, stage_label="整理章节",
+        )
+        repo_projects.finish_task(old.id, TaskStatus.SUCCEEDED)
+        old_ts = int(time.time()) - 3_600
+        repo_projects.update_task(
+            old.id, started_at=old_ts - 120, finished_at=old_ts, progress=1.0
+        )
+        history = api.get("/api/tasks/active").json()["data"]["items"]
+        old_view = next(item for item in history if item["id"] == old.id)
+        assert old_view["status"] == "succeeded"
+        assert old_view["kind"] == "chapters"
+        assert old_view["kind_label"] == "整理章节"
+
 
 def test_chapters_are_generated_editable_and_index_entities(
     clean_db: Path, tmp_path: Path
@@ -177,6 +193,7 @@ def test_chapters_are_generated_editable_and_index_entities(
                 break
             time.sleep(0.05)
         assert task["status"] == "succeeded", task
+        assert task_id not in api.get("/api/health").json()["queue"]["running"].values()
 
         listed = api.get("/api/projects/b-project/chapters")
         assert listed.status_code == 200, listed.text

@@ -2,8 +2,8 @@
  * taskdock.js —— 全站后台任务坞。
  *
  * 任何页面只要调用 initChrome() 就会自动挂载。所有任务（流水线、翻译、纪要、画像、
- * 复核）共用 /api/tasks/active；2.5 秒轮询 + CSS 平滑推进，不依赖用户恰好待在
- * 「任务所属页面」才能看见进度。
+ * 复核、章节）共用 /api/tasks/active；2.5 秒轮询 + CSS 平滑推进，并保留最近任务
+ * 历史，不依赖用户恰好待在「任务所属页面」或恰好在任务完成前打开任务坞。
  */
 "use strict";
 
@@ -39,6 +39,8 @@ function targetUrl(task) {
 function statusLine(task) {
   if (task.status === "failed") return "任务失败";
   if (task.status === "succeeded") return "已完成";
+  if (task.status === "cancelled") return "已取消";
+  if (task.status === "interrupted") return "已中断";
   if (task.execution_state === "queued") return "排队中";
   return task.stage_label || "执行中";
 }
@@ -84,7 +86,7 @@ export function initTaskDock() {
     el("div", { class: "taskdock-head" }, [
       el("div", null, [
         el("strong", { text: "后台任务" }),
-        el("div", { class: "small muted", text: "所有工程共用一份实时进度" }),
+        el("div", { class: "small muted", text: "所有工程 · 运行中与最近记录" }),
       ]),
       el("span", { class: "spacer", style: { flex: "1" } }),
       count,
@@ -121,9 +123,8 @@ export function initTaskDock() {
 
   function paintButton(items) {
     const running = items.filter((t) => t.status === "running");
-    const active = running.length ? running : items;
-    const pct = active.length
-      ? Math.round(active.reduce((sum, t) => sum + Number(t.progress || 0), 0) / active.length * 100)
+    const pct = running.length
+      ? Math.round(running.reduce((sum, t) => sum + Number(t.progress || 0), 0) / running.length * 100)
       : 0;
     const failed = items.filter((t) => t.status === "failed").length;
     button.querySelector(".taskdock-button-text").textContent = running.length
@@ -131,7 +132,7 @@ export function initTaskDock() {
       : failed
         ? `后台任务 · ${failed} 项失败`
         : items.length
-          ? "后台任务 · 刚完成"
+          ? `任务记录 · ${items.length} 项`
           : "后台任务 · 空闲";
     button.querySelector(".taskdock-meter > i").style.width = `${pct}%`;
     button.title = running.length
@@ -139,7 +140,7 @@ export function initTaskDock() {
       : failed
         ? `${failed} 项后台任务失败。点击查看错误与重试`
         : items.length
-          ? "后台任务刚结束。点击查看结果"
+          ? "查看最近的后台任务记录"
           : "查看所有工程的后台任务";
     button.classList.toggle("meter-active", running.length > 0);
     button.classList.toggle("idle", items.length === 0);
@@ -204,7 +205,8 @@ export function initTaskDock() {
       : [task.target_label || task.project_name, statusLine(task)].filter(Boolean).join(" · ");
     return el("section", {
       class: "taskdock-card" + (task.status === "failed" ? " failed"
-        : task.status === "succeeded" ? " done" : ""),
+        : task.status === "succeeded" ? " done"
+        : task.status === "cancelled" || task.status === "interrupted" ? " stopped" : ""),
       "data-task-id": task.id,
     }, [
       el("div", { class: "taskdock-card-head" }, [
@@ -231,11 +233,11 @@ export function initTaskDock() {
     button.classList.toggle("running", items.some((t) => t.status === "running"));
     const running = items.filter((t) => t.status === "running");
     if (!items.length) {
-      summary.textContent = "暂无运行中的任务";
+      summary.textContent = "还没有任务记录";
       body.replaceChildren(el("div", { class: "taskdock-empty" }, [
         el("div", { class: "taskdock-empty-icon", text: "✓" }),
         el("strong", { text: "现在没有后台任务" }),
-        el("span", { class: "small muted", text: "转写、翻译、纪要或画像开始后，会在这里持续显示真实进度。" }),
+        el("span", { class: "small muted", text: "转写、翻译、纪要、画像或章节整理开始后，会在这里持续显示真实进度并保留记录。" }),
       ]));
       return;
     }
@@ -244,7 +246,7 @@ export function initTaskDock() {
       : 100;
     summary.textContent = running.length
       ? `${running.length} 项运行中 · 平均 ${avg}%`
-      : "最近任务已结束";
+      : `最近任务 · 共 ${items.length} 项`;
     body.replaceChildren(...items.map(taskCard));
   }
 
@@ -271,6 +273,7 @@ export function initTaskDock() {
   render();
   refresh();
   state.timer = setInterval(refresh, POLL_MS);
+  window.addEventListener("vs:tasks-changed", refresh);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refresh();
   });
@@ -280,6 +283,7 @@ export function initTaskDock() {
     open: () => setOpen(true),
     destroy() {
       clearInterval(state.timer);
+      window.removeEventListener("vs:tasks-changed", refresh);
       drawer.remove();
       button.remove();
       mounted = null;

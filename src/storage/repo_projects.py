@@ -349,14 +349,15 @@ def running_tasks(kind: str) -> list[TaskRow]:
     return [TaskRow.from_row(r) for r in rows]
 
 
-def active_tasks(
-    *, recent_failed_sec: int = 10 * 60, recent_success_sec: int = 12
-) -> list[ActiveTaskRow]:
-    """跨工程任务坞：运行中优先，另保留刚失败/刚成功的任务做终态反馈。"""
+def active_tasks(*, limit: int = 50) -> list[ActiveTaskRow]:
+    """跨工程任务坞：运行中优先，并保留最近的任务历史供用户回看。
+
+    `tasks` 本身就是后台作业的持久清单。不能只返回「运行中 + 成功 12 秒」：
+    章节、纪要等任务可能在用户打开任务坞前已经完成，短暂窗口会让任务看起来凭空消失。
+    """
 
     from src.storage import db
 
-    now = now_sec()
     rows = db.query(
         """SELECT t.*, p.name AS project_name,
                   s.name AS ref_name, n.version AS note_version
@@ -366,19 +367,12 @@ def active_tasks(
                     ON t.kind='profile' AND s.id=t.ref_id
              LEFT JOIN notes n
                     ON t.kind='notes' AND n.id=t.ref_id
-            WHERE t.status=?
-               OR (t.status=? AND COALESCE(t.finished_at,t.started_at)>=?)
-               OR (t.status=? AND COALESCE(t.finished_at,t.started_at)>=?)
             ORDER BY CASE t.status WHEN 'running' THEN 0 ELSE 1 END,
-                     t.started_at ASC, t.rowid ASC
-            LIMIT 50""",
-        (
-            TaskStatus.RUNNING.value,
-            TaskStatus.FAILED.value,
-            now - max(0, recent_failed_sec),
-            TaskStatus.SUCCEEDED.value,
-            now - max(0, recent_success_sec),
-        ),
+                     CASE WHEN t.status='running' THEN t.started_at END ASC,
+                     COALESCE(t.finished_at,t.started_at) DESC,
+                     t.rowid DESC
+            LIMIT ?""",
+        (max(1, min(200, int(limit))),),
     )
     return [
         ActiveTaskRow(

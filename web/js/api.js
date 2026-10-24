@@ -63,6 +63,10 @@ async function request(method, path, { body, form, raw, signal, timeoutMs } = {}
   if (!res.ok || payload.ok === false) {
     throw new ApiError(payload, res.status);
   }
+  if (method !== "GET") {
+    // 入队/取消/重试成功后，全站任务坞立即拉取，不必等下一次轮询。
+    window.dispatchEvent(new Event("vs:tasks-changed"));
+  }
   return payload.data;
 }
 

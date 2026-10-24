@@ -799,7 +799,10 @@ def test_global_task_dock_is_visible_on_every_page() -> None:
     assert 'import("/js/taskdock.js")' in api
     assert "VS.activeTasks()" in dock
     assert "后台任务 · 空闲" in dock
+    assert "任务记录" in dock
     assert "setInterval(refresh, POLL_MS)" in dock
+    assert 'addEventListener("vs:tasks-changed", refresh)' in dock
+    assert 'dispatchEvent(new Event("vs:tasks-changed"))' in api
     assert "item.status === \"failed\"" in dock or "task.status === \"failed\"" in dock
     assert "taskdock-meter" in dock
     assert ".taskdock-toggle" in css and ".taskdock-meter" in css and ".taskdock.open" in css

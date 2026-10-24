@@ -1195,6 +1195,7 @@ textarea.prompt-editor {
 @keyframes taskdock-card-in { from { opacity: 0; transform: translateY(5px); } }
 .taskdock-card.failed { border-color: color-mix(in srgb, var(--bad) 48%, var(--line)); }
 .taskdock-card.done { border-color: color-mix(in srgb, var(--ok) 42%, var(--line)); }
+.taskdock-card.stopped { border-color: color-mix(in srgb, var(--muted) 32%, var(--line)); opacity: 0.88; }
 .taskdock-card-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .taskdock-kind {
   flex: none; width: 29px; height: 29px; display: grid; place-items: center;

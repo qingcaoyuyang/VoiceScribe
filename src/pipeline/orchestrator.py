@@ -365,6 +365,7 @@ class TaskOrchestrator:
                 log.exception("任务执行异常 task=%s", tid)
                 self._fail_safe(tid, exc)
             finally:
+                self._clear_running(tid)
                 self._queue.task_done()
 
     async def run_one(self, task_id: str) -> None:
@@ -387,6 +388,15 @@ class TaskOrchestrator:
         except Exception as exc:
             log.exception("任务执行异常 task=%s", task_id)
             self._fail_safe(task_id, exc)
+        finally:
+            self._clear_running(task_id)
+
+    def _clear_running(self, task_id: str) -> None:
+        """清掉进程内的项目→任务映射；同一项目若已启动新任务则不得误删。"""
+
+        row = repo_projects.get_task(task_id)
+        if row is not None and self._running_tasks.get(row.project_id) == task_id:
+            self._running_tasks.pop(row.project_id, None)
 
     def _fail_safe(self, task_id: str, exc: Exception) -> None:
         err = classify(exc)
