@@ -60,8 +60,8 @@ function pageCommands() {
     },
     {
       group: "页面",
-      label: "图谱检索",
-      detail: "跨工程检索、引用问答与证据关系",
+      label: "会议知识",
+      detail: "跨工程查原话、AI 引用问答与关系图谱",
       icon: "证",
       keywords: ["搜索", "问答", "图谱", "实体"],
       run: () => { location.href = "/knowledge.html"; },
@@ -74,7 +74,7 @@ function pageCommands() {
       keywords: ["配置", "Provider", "Viking"],
       run: () => { location.href = "/settings.html"; },
     },
-  ].filter((item) => !(current === "/knowledge.html" && item.label === "图谱检索"));
+  ].filter((item) => !(current === "/knowledge.html" && item.label === "会议知识"));
 }
 
 function staticActions() {
@@ -286,7 +286,7 @@ function open() {
         icon: "⌕",
         keywords: [q],
         run: () => {
-          location.href = `/knowledge.html?q=${encodeURIComponent(q)}#search`;
+          location.href = `/knowledge.html?view=search&q=${encodeURIComponent(q)}#search`;
         },
       },
       {
@@ -296,7 +296,7 @@ function open() {
         icon: "?",
         keywords: [q, "问答"],
         run: () => {
-          location.href = `/knowledge.html?ask=${encodeURIComponent(q)}#ask`;
+          location.href = `/knowledge.html?view=search&ask=${encodeURIComponent(q)}#ask`;
         },
       },
     );

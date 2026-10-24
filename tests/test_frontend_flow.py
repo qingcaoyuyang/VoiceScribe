@@ -829,17 +829,21 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
 
     assert 'id="knowledge-search"' in knowledge_html
+    assert 'role="tablist"' in knowledge_html
+    assert 'role="tab"' in knowledge_html and 'role="tabpanel"' in knowledge_html
+    assert 'id="tab-search"' in knowledge_html and 'id="tab-graph"' in knowledge_html
+    assert 'id="panel-search"' in knowledge_html and 'id="panel-graph"' in knowledge_html
     assert "VS.askKnowledge" in knowledge and "citation-marker" in knowledge
     assert "VS.knowledgeEntities" in knowledge and "cooccurrence" in knowledge
-    assert "<title>VoiceScribe · 图谱检索</title>" in knowledge_html
-    assert "graph-search-bar" in knowledge_html and "graph-workbench-layout" in knowledge_html
+    assert "<title>VoiceScribe · 会议知识</title>" in knowledge_html
+    assert "knowledge-query-main" in knowledge_html and "graph-workbench-layout" in knowledge_html
     assert "解决什么问题" not in knowledge_html and "knowledge-hero" not in knowledge_html
     assert "].filter(Boolean)" in knowledge
     assert 'id="knowledge-ask-gate"' in knowledge_html
     assert 'href="/settings.html#knowledge"' in knowledge_html
     assert "VS.knowledgeConfig" in knowledge and "configured" in knowledge
     assert "semantic-trace" in knowledge
-    assert "Viking 语义增强" in knowledge_html
+    assert "本地检索" in knowledge_html and "数据源与调用边界" in knowledge_html
     assert 'id="chapter-timeline"' in project_html
     assert 'id="rail-chapters"' in project_html and 'id="rail-speakers"' in project_html
     assert 'id="spk-search"' in project_html
@@ -857,7 +861,7 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "排除后立即参与中心重算" in speakers
     assert ".chapter-stop-body" in css and ".chapter-timeline-list" in css
     assert ".chapter-legacy-note" in css
-    assert ".rail-section-summary" in css and ".graph-search-page" in css
+    assert ".rail-section-summary" in css and ".knowledge-viewbar" in css
 
 
 def test_command_palette_is_global_and_accessible() -> None:
@@ -874,9 +878,10 @@ def test_command_palette_is_global_and_accessible() -> None:
     assert 'String(event.key).toLowerCase() === "k"' in palette
     assert "VS.listProjects" in palette and "VS.speakers" in palette
     assert 'location.href = "/record.html"' in palette
-    assert 'label: "图谱检索"' in palette
+    assert 'label: "会议知识"' in palette
     assert "VS.search" not in palette, "命令面板不应在每次键入时打搜索接口"
-    assert "knowledge.html?q=" in palette and "knowledge.html?ask=" in palette
+    assert "knowledge.html?view=search&q=" in palette
+    assert "knowledge.html?view=search&ask=" in palette
     assert "vs:open-taskdock" in palette and "vs:open-taskdock" in dock
     assert 'role: "combobox"' in palette and 'role: "listbox"' in palette
     assert "event.isComposing" in palette
@@ -905,6 +910,60 @@ def test_knowledge_graph_has_evidence_backed_interactions() -> None:
     assert "relation-evidence" in knowledge
     assert ".graph-edge.same_chapter" in css and ".graph-node.selected" in css
     assert ".graph-workbench-layout" in css and "@media (max-width: 900px)" in css
+
+
+def test_knowledge_page_separates_search_and_graph_workflows() -> None:
+    """会议知识用同页双页签分离「先找证据再问答」与「沿实体探索」。"""
+
+    html = (WEB / "knowledge.html").read_text(encoding="utf-8")
+    knowledge = (WEB / "js" / "knowledge.js").read_text(encoding="utf-8")
+    palette = (WEB / "js" / "commandpalette.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    # 标准页签语义：可点击、可键盘左右切换，面板不靠重载页面切换。
+    assert 'role="tablist" aria-label="会议知识视图"' in html
+    assert 'role="tab"' in html and 'role="tabpanel"' in html
+    assert 'aria-selected="true" aria-controls="panel-search"' in html
+    assert 'aria-selected="false" aria-controls="panel-graph"' in html
+    assert 'id="panel-graph"' in html and "hidden" in html.split('id="panel-graph"', 1)[1][:180]
+    assert 'event.key === "ArrowRight"' in knowledge
+    assert 'event.key === "ArrowLeft"' in knowledge
+    assert 'event.key === "Home"' in knowledge and 'event.key === "End"' in knowledge
+
+    # 单一查询入口；搜索只做本地检索，AI 回答必须由用户显式升级触发。
+    assert 'id="knowledge-search"' in html
+    assert 'id="ask-input"' not in html and "<textarea" not in html
+    assert 'id="btn-ask" type="button" disabled' in html
+    assert 'id="btn-jump-ask"' in html and "scrollIntoView" in knowledge
+    assert "本地检索不产生模型费用" in html
+    run_search = knowledge.split("async function runSearch()", 1)[1]\
+        .split("function renderCitations", 1)[0]
+    assert "VS.search" in run_search
+    assert "VS.askKnowledge" not in run_search
+    assert "if (!count || state.searchDirty)" in knowledge
+    assert "点击下方按钮，才会调用一次模型" in knowledge
+    assert "正在查找证据。检索完成前不会调用模型。" in knowledge
+
+    # 大结果集按工程渐进展开，不把 200 句一次铺满工作区。
+    assert "const RESULT_PAGE_SIZE = 5;" in knowledge
+    assert "const visible = expanded ? group.hits : group.hits.slice(0, RESULT_PAGE_SIZE);" in knowledge
+    assert "展开其余 ${remaining} 句" in knowledge
+    assert "state.search = data" in knowledge and "state.graphLoaded" in knowledge
+
+    # 两个页签共享工程范围，但图谱延后加载；切换不销毁查询、证据或图谱选中状态。
+    assert 'id="knowledge-project"' in html
+    assert "ensureGraphData" in knowledge and "graphLoading" in knowledge
+    assert "panel.hidden" not in knowledge, "切换视图不能用重建页面/面板代替状态切换"
+    assert 'url.searchParams.set("view", next)' in knowledge
+    assert "knowledge.html?view=search&q=" in palette
+    assert "knowledge.html?view=search&ask=" in palette
+
+    # 桌面是证据 + 回答双栏；窄屏按“查询 → 证据 → 回答”单列，不横向溢出。
+    assert ".knowledge-retrieval-layout" in css
+    assert "grid-template-columns: minmax(0, 1.45fr) minmax(340px, 0.72fr)" in css
+    assert ".knowledge-answer-panel" in css and "position: sticky" in css
+    assert "@media (max-width: 900px)" in css
+    assert ".knowledge-query-main { grid-template-columns: auto minmax(0, 1fr); }" in css
 
 
 def test_project_toolbar_is_fixed_and_transcript_height_follows_viewport() -> None:
@@ -936,9 +995,9 @@ def test_knowledge_local_qa_does_not_require_viking() -> None:
 
     assert "不会自动上传本机逐字稿" in html
     assert "空库的语义召回结果为 0" in html
-    assert "本地图谱与引用问答已可用" in js
-    assert 'gate.classList.remove("locked")' in js
-    assert 'gate.classList.toggle("locked", !configured)' not in js
+    assert "本地检索与引用问答可用" in js
+    assert "不配置外部知识库" in js
+    assert 'classList.toggle("locked"' not in js
     assert "请先在设置中配置 Viking API Key 与知识库名称" not in js
 
 
