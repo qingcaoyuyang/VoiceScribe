@@ -797,6 +797,8 @@ def test_global_task_dock_is_visible_on_every_page() -> None:
     dock = (WEB / "js" / "taskdock.js").read_text(encoding="utf-8")
     css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
     assert 'import("/js/taskdock.js")' in api
+    # 任务坞用 null 表示“无属性”；el() 必须兼容，否则按钮插入后抽屉初始化会中断。
+    assert "attrs = attrs || {}" in api
     assert "VS.activeTasks()" in dock
     assert "后台任务 · 空闲" in dock
     assert "任务记录" in dock

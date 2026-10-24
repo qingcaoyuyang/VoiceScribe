@@ -647,6 +647,8 @@ export const STAGE_LABELS = {
 
 export function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
+  // null 是调用处常见的“无属性”占位；默认参数只覆盖 undefined。
+  attrs = attrs || {};
   for (const [k, v] of Object.entries(attrs)) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") node.className = v;
@@ -761,7 +763,11 @@ export async function initChrome(opts = {}) {
     // 动态导入避免 api.js ↔ taskdock.js 的静态循环依赖。
     import("/js/taskdock.js")
       .then((mod) => mod.initTaskDock())
-      .catch(() => { taskDockStarted = false; });
+      .catch((err) => {
+        // 初始化失败不能静默留下一个没有抽屉与进度的空按钮。
+        console.error("后台任务坞初始化失败", err && err.stack ? err.stack : err);
+        taskDockStarted = false;
+      });
   }
   // 顶栏在窄屏会换行，高度不再是固定 56px。用实际高度驱动 sticky 偏移，
   // 避免设置页导航/播放器/说话人栏被第二行顶栏盖住。
