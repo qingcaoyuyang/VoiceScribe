@@ -1,9 +1,9 @@
 /**
  * taskdock.js —— 全站后台任务坞。
  *
- * 任何页面只要调用 initChrome() 就会自动挂载。所有任务（流水线、翻译、纪要、画像、
- * 复核、章节）共用 /api/tasks/active；2.5 秒轮询 + CSS 平滑推进，并保留最近任务
- * 历史，不依赖用户恰好待在「任务所属页面」或恰好在任务完成前打开任务坞。
+ * 默认只回答一个问题：“现在有什么在跑？”历史任务放到独立页签按需查看。
+ * 轮询使用 keyed 增量更新，已有卡片不重建、不重播动画；首次快照只建立失败基线，
+ * 不把历史失败在每次切页时重新 toast。
  */
 "use strict";
 
@@ -50,6 +50,10 @@ function elapsed(task) {
   return Math.max(0, end - Number(task.started_at || 0) * 1000);
 }
 
+function isRunning(task) {
+  return task.status === "running";
+}
+
 export function initTaskDock() {
   if (mounted) return mounted;
   const topbar = document.querySelector(".topbar");
@@ -73,8 +77,21 @@ export function initTaskDock() {
   topbar.insertBefore(button, health || null);
 
   const count = el("span", { class: "taskdock-count", text: "0 项" });
-  const summary = el("span", { class: "muted small", text: "暂无运行中的任务" });
+  const summary = el("span", { class: "muted small", text: "当前没有运行中的任务" });
   const body = el("div", { class: "taskdock-body", id: "taskdock-body" });
+  const runningCount = el("b", { text: "0" });
+  const historyCount = el("b", { text: "0" });
+  const tabRunning = el("button", {
+    class: "taskdock-tab active", type: "button", role: "tab",
+    "aria-selected": "true", "data-tab": "running",
+  }, [el("span", { text: "正在执行" }), runningCount]);
+  const tabHistory = el("button", {
+    class: "taskdock-tab", type: "button", role: "tab",
+    "aria-selected": "false", "data-tab": "history",
+  }, [el("span", { text: "最近记录" }), historyCount]);
+  const tabs = el("div", {
+    class: "taskdock-tabs", role: "tablist", "aria-label": "后台任务视图",
+  }, [tabRunning, tabHistory]);
   const close = el("button", {
     class: "modal-close taskdock-close", type: "button", "aria-label": "关闭后台任务",
     text: "✕",
@@ -86,13 +103,14 @@ export function initTaskDock() {
     el("div", { class: "taskdock-head" }, [
       el("div", null, [
         el("strong", { text: "后台任务" }),
-        el("div", { class: "small muted", text: "所有工程 · 运行中与最近记录" }),
+        el("div", { class: "small muted", text: "所有工程 · 当前优先" }),
       ]),
       el("span", { class: "spacer", style: { flex: "1" } }),
       count,
       close,
     ]),
     summary,
+    tabs,
     body,
   ]);
   document.body.append(drawer);
@@ -100,17 +118,24 @@ export function initTaskDock() {
   const state = {
     open: false,
     items: [],
+    tab: "running",
     failuresSeen: new Set(),
+    firstSnapshot: true,
     timer: 0,
     busy: false,
+    cardViews: new Map(),
   };
 
-  function setOpen(on) {
+  function setOpen(on, { resetTab = false } = {}) {
     state.open = !!on;
+    if (state.open && resetTab) state.tab = "running";
     drawer.classList.toggle("open", state.open);
     drawer.setAttribute("aria-hidden", state.open ? "false" : "true");
     button.setAttribute("aria-expanded", state.open ? "true" : "false");
-    if (state.open) close.focus({ preventScroll: true });
+    if (state.open) {
+      render();
+      close.focus({ preventScroll: true });
+    }
   }
   button.addEventListener("click", () => setOpen(!state.open));
   close.addEventListener("click", () => { setOpen(false); button.focus(); });
@@ -120,29 +145,28 @@ export function initTaskDock() {
       button.focus();
     }
   });
-  window.addEventListener("vs:open-taskdock", () => setOpen(true));
+  window.addEventListener("vs:open-taskdock", () => setOpen(true, { resetTab: true }));
 
   function paintButton(items) {
-    const running = items.filter((t) => t.status === "running");
+    const running = items.filter(isRunning);
     const pct = running.length
       ? Math.round(running.reduce((sum, t) => sum + Number(t.progress || 0), 0) / running.length * 100)
       : 0;
-    const failed = items.filter((t) => t.status === "failed").length;
-    button.querySelector(".taskdock-button-text").textContent = running.length
+    const label = running.length
       ? `后台任务 ${running.length} · ${pct}%`
-      : items.length
-        ? `任务记录 · ${items.length} 项`
-        : "后台任务 · 空闲";
-    button.querySelector(".taskdock-meter > i").style.width = `${pct}%`;
+      : "后台任务 · 空闲";
+    const labelNode = button.querySelector(".taskdock-button-text");
+    if (labelNode.textContent !== label) labelNode.textContent = label;
+    const meter = button.querySelector(".taskdock-meter > i");
+    const width = `${pct}%`;
+    if (meter.style.width !== width) meter.style.width = width;
     button.title = running.length
       ? `${running.length} 项后台任务运行中，平均 ${pct}%。点击查看阶段与详情`
-      : items.length
-        ? `查看最近的后台任务记录${failed ? `，其中 ${failed} 项失败` : ""}`
-        : "查看所有工程的后台任务";
+      : "当前没有运行中的后台任务，点击可查看最近记录";
     button.classList.toggle("meter-active", running.length > 0);
-    button.classList.toggle("idle", items.length === 0);
-    button.classList.toggle("has-failed", items.some((t) => t.status === "failed"));
-    count.textContent = `${items.length} 项`;
+    button.classList.toggle("idle", running.length === 0);
+    button.classList.toggle("running", running.length > 0);
+    count.textContent = running.length ? `${running.length} 项运行中` : "空闲";
   }
 
   function actionRow(task) {
@@ -185,66 +209,192 @@ export function initTaskDock() {
     return actions;
   }
 
-  function taskCard(task) {
+  function createTaskView(task) {
+    const barFill = el("i", { style: { width: "0%" } });
     const p = Math.max(0, Math.min(1, Number(task.progress) || 0));
     const pct = Math.round(p * 100);
     const bar = el("div", {
       class: "progress taskdock-progress",
       role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
       "aria-valuenow": String(pct),
-    }, [el("i", { style: { width: `${pct}%` } })]);
+    }, [barFill]);
     const kind = el("span", {
       class: "taskdock-kind", title: task.kind_label || KIND_LABEL[task.kind] || task.kind,
       text: KIND_ICON[task.kind] || "•",
     });
-    const detail = task.status === "failed"
-      ? String(task.error || task.error_code || "请打开工程查看失败原因")
-      : [task.target_label || task.project_name, statusLine(task)].filter(Boolean).join(" · ");
-    return el("section", {
-      class: "taskdock-card" + (task.status === "failed" ? " failed"
-        : task.status === "succeeded" ? " done"
-        : task.status === "cancelled" || task.status === "interrupted" ? " stopped" : ""),
-      "data-task-id": task.id,
+    const title = el("strong");
+    const project = el("span", { class: "small muted" });
+    const pctNode = el("span", { class: "mono taskdock-pct" });
+    const detail = el("div", { class: "small taskdock-detail" });
+    const elapsedNode = el("span", { class: "xs muted mono" });
+    const actions = el("div", { class: "taskdock-actions" });
+    const root = el("section", {
+      class: "taskdock-card", "data-task-id": task.id,
     }, [
       el("div", { class: "taskdock-card-head" }, [
         kind,
         el("div", { class: "taskdock-card-title" }, [
-          el("strong", { text: KIND_LABEL[task.kind] || task.kind_label || "后台任务" }),
-          el("span", { class: "small muted", text: task.project_name || task.target_label || "" }),
+          title,
+          project,
         ]),
-        el("span", { class: "mono taskdock-pct", text: `${pct}%` }),
+        pctNode,
       ]),
       bar,
-      el("div", { class: "small taskdock-detail", text: detail }),
+      detail,
       el("div", { class: "taskdock-foot" }, [
-        el("span", { class: "xs muted mono", text: "已用 " + fmtDur(elapsed(task)) }),
+        elapsedNode,
         el("span", { class: "spacer", style: { flex: "1" } }),
-        actionRow(task),
+        actions,
       ]),
     ]);
+    return {
+      root, bar, barFill, kind, title, project, pctNode, detail, elapsedNode, actions,
+      statusKey: "",
+    };
+  }
+
+  function paintTaskView(view, task) {
+    const p = Math.max(0, Math.min(1, Number(task.progress) || 0));
+    const pct = Math.round(p * 100);
+    const statusClass = task.status === "failed" ? " failed"
+      : task.status === "succeeded" ? " done"
+        : task.status === "cancelled" || task.status === "interrupted" ? " stopped" : "";
+    const className = "taskdock-card" + statusClass;
+    if (view.root.className !== className) view.root.className = className;
+    const kindTitle = task.kind_label || KIND_LABEL[task.kind] || task.kind;
+    if (view.kind.title !== kindTitle) view.kind.title = kindTitle;
+    const icon = KIND_ICON[task.kind] || "•";
+    if (view.kind.textContent !== icon) view.kind.textContent = icon;
+    const title = KIND_LABEL[task.kind] || task.kind_label || "后台任务";
+    if (view.title.textContent !== title) view.title.textContent = title;
+    const project = task.project_name || task.target_label || "";
+    if (view.project.textContent !== project) view.project.textContent = project;
+    const pctText = `${pct}%`;
+    if (view.pctNode.textContent !== pctText) view.pctNode.textContent = pctText;
+    const width = `${pct}%`;
+    if (view.barFill.style.width !== width) view.barFill.style.width = width;
+    view.bar.setAttribute("aria-valuenow", String(pct));
+    const detail = task.status === "failed"
+      ? String(task.error || task.error_code || "请打开工程查看失败原因")
+      : [task.target_label || task.project_name, statusLine(task)].filter(Boolean).join(" · ");
+    if (view.detail.textContent !== detail) view.detail.textContent = detail;
+    const elapsedText = "已用 " + fmtDur(elapsed(task));
+    if (view.elapsedNode.textContent !== elapsedText) view.elapsedNode.textContent = elapsedText;
+    const statusKey = `${task.status}:${task.kind}`;
+    if (view.statusKey !== statusKey) {
+      view.statusKey = statusKey;
+      view.actions.replaceChildren(actionRow(task));
+    }
+  }
+
+  function switchTab(tab) {
+    state.tab = tab === "history" ? "history" : "running";
+    render();
+  }
+  tabRunning.addEventListener("click", () => switchTab("running"));
+  tabHistory.addEventListener("click", () => switchTab("history"));
+
+  function renderTabs(running, history) {
+    runningCount.textContent = String(running.length);
+    historyCount.textContent = String(history.length);
+    for (const [tab, node] of [["running", tabRunning], ["history", tabHistory]]) {
+      const active = state.tab === tab;
+      node.classList.toggle("active", active);
+      node.setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+
+  function renderEmpty(kind, history) {
+    const signature = `${kind}:${history.length}`;
+    if (body.dataset.emptyState === signature && body.querySelector(".taskdock-empty")) return;
+    const children = kind === "running"
+      ? [
+          el("div", { class: "taskdock-empty-icon", text: "—" }),
+          el("strong", { text: "当前没有正在执行的任务" }),
+          el("span", { class: "small muted", text: "转写、翻译、纪要、画像或章节任务开始后，会在这里显示真实进度。" }),
+          history.length
+            ? el("button", {
+                class: "btn xs ghost", type: "button",
+                text: `查看最近记录 · ${history.length}`,
+                onclick: () => switchTab("history"),
+              })
+            : null,
+        ]
+      : [
+          el("div", { class: "taskdock-empty-icon", text: "○" }),
+          el("strong", { text: "还没有最近记录" }),
+          el("span", { class: "small muted", text: "任务结束、失败或取消后会保留在这里，方便按需回看。" }),
+        ];
+    body.replaceChildren(el("div", { class: "taskdock-empty" }, children));
+    body.dataset.emptyState = signature;
+  }
+
+  function syncCards(items) {
+    body.removeAttribute("data-empty-state");
+    const empty = body.querySelector(".taskdock-empty");
+    if (empty) empty.remove();
+    const desired = items.map((task) => {
+      let view = state.cardViews.get(task.id);
+      if (!view) {
+        view = createTaskView(task);
+        state.cardViews.set(task.id, view);
+      }
+      paintTaskView(view, task);
+      return view.root;
+    });
+    const wanted = new Set(desired);
+    for (const node of [...body.querySelectorAll(":scope > .taskdock-card")]) {
+      if (!wanted.has(node)) node.remove();
+    }
+    desired.forEach((node, index) => {
+      const current = body.children[index];
+      if (current !== node) body.insertBefore(node, current || null);
+    });
   }
 
   function render() {
-    const items = state.items;
-    paintButton(items);
-    button.classList.toggle("running", items.some((t) => t.status === "running"));
-    const running = items.filter((t) => t.status === "running");
-    if (!items.length) {
-      summary.textContent = "还没有任务记录";
-      body.replaceChildren(el("div", { class: "taskdock-empty" }, [
-        el("div", { class: "taskdock-empty-icon", text: "✓" }),
-        el("strong", { text: "现在没有后台任务" }),
-        el("span", { class: "small muted", text: "转写、翻译、纪要、画像或章节整理开始后，会在这里持续显示真实进度并保留记录。" }),
-      ]));
+    const running = state.items.filter(isRunning);
+    const history = state.items.filter((task) => !isRunning(task));
+    paintButton(state.items);
+    renderTabs(running, history);
+    const visible = state.tab === "history" ? history : running;
+    if (state.tab === "history") {
+      summary.textContent = history.length
+        ? `最近 ${history.length} 条 · 仅回看，不影响当前任务`
+        : "还没有最近记录";
+    } else {
+      const avg = running.length
+        ? Math.round(running.reduce((n, t) => n + Number(t.progress || 0), 0) / running.length * 100)
+        : 0;
+      summary.textContent = running.length
+        ? `${running.length} 项运行中 · 平均 ${avg}%`
+        : "当前没有运行中的任务";
+    }
+    if (!visible.length) renderEmpty(state.tab, history);
+    else syncCards(visible);
+  }
+
+  function noteNewFailures(items) {
+    const failed = items.filter((task) => task.status === "failed");
+    if (state.firstSnapshot) {
+      for (const task of failed) state.failuresSeen.add(task.id);
+      state.firstSnapshot = false;
       return;
     }
-    const avg = running.length
-      ? Math.round(running.reduce((n, t) => n + Number(t.progress || 0), 0) / running.length * 100)
-      : 100;
-    summary.textContent = running.length
-      ? `${running.length} 项运行中 · 平均 ${avg}%`
-      : `最近任务 · 共 ${items.length} 项`;
-    body.replaceChildren(...items.map(taskCard));
+    for (const task of failed) {
+      if (state.failuresSeen.has(task.id)) continue;
+      state.failuresSeen.add(task.id);
+      toast(`${KIND_LABEL[task.kind] || "后台任务"}失败：${task.error || "请查看详情"}`, "error", 5200);
+    }
+  }
+
+  function pruneCardViews(items) {
+    const keep = new Set(items.map((task) => task.id));
+    for (const [id, view] of state.cardViews) {
+      if (keep.has(id)) continue;
+      view.root.remove();
+      state.cardViews.delete(id);
+    }
   }
 
   async function refresh() {
@@ -253,12 +403,8 @@ export function initTaskDock() {
     try {
       const data = await VS.activeTasks();
       state.items = Array.isArray(data.items) ? data.items : [];
-      for (const task of state.items) {
-        if (task.status === "failed" && !state.failuresSeen.has(task.id)) {
-          state.failuresSeen.add(task.id);
-          toast(`${KIND_LABEL[task.kind] || "后台任务"}失败：${task.error || "请查看详情"}`, "error", 5200);
-        }
-      }
+      noteNewFailures(state.items);
+      pruneCardViews(state.items);
       render();
     } catch {
       // 服务短暂不可用时保留上次内容；健康灯会独立报告服务状态。
@@ -277,7 +423,7 @@ export function initTaskDock() {
 
   mounted = {
     refresh,
-    open: () => setOpen(true),
+    open: () => setOpen(true, { resetTab: true }),
     destroy() {
       clearInterval(state.timer);
       window.removeEventListener("vs:tasks-changed", refresh);

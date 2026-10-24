@@ -801,13 +801,20 @@ def test_global_task_dock_is_visible_on_every_page() -> None:
     assert "attrs = attrs || {}" in api
     assert "VS.activeTasks()" in dock
     assert "后台任务 · 空闲" in dock
-    assert "任务记录" in dock
+    assert "正在执行" in dock and "最近记录" in dock
+    assert "当前没有正在执行的任务" in dock
+    assert "state.firstSnapshot" in dock and "noteNewFailures" in dock
+    assert "if (state.failuresSeen.has(task.id)) continue" in dock
+    assert "syncCards" in dock and "paintTaskView" in dock
+    assert "body.replaceChildren(...items.map(taskCard))" not in dock
     assert "setInterval(refresh, POLL_MS)" in dock
     assert 'addEventListener("vs:tasks-changed", refresh)' in dock
     assert 'dispatchEvent(new Event("vs:tasks-changed"))' in api
     assert "item.status === \"failed\"" in dock or "task.status === \"failed\"" in dock
     assert "taskdock-meter" in dock
     assert ".taskdock-toggle" in css and ".taskdock-meter" in css and ".taskdock.open" in css
+    assert ".taskdock-tabs" in css and ".taskdock-tab.active" in css
+    assert "taskdock-card-in" not in css and "taskdock-pulse" not in css
     assert "@media (max-width: 650px)" in css
 
 
@@ -824,8 +831,10 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert 'id="knowledge-search"' in knowledge_html
     assert "VS.askKnowledge" in knowledge and "citation-marker" in knowledge
     assert "VS.knowledgeEntities" in knowledge and "cooccurrence" in knowledge
-    assert "解决什么问题" in knowledge_html and "追溯结论依据" in knowledge_html
-    assert "会议记忆" in knowledge_html
+    assert "<title>VoiceScribe · 图谱检索</title>" in knowledge_html
+    assert "graph-search-bar" in knowledge_html and "graph-workbench-layout" in knowledge_html
+    assert "解决什么问题" not in knowledge_html and "knowledge-hero" not in knowledge_html
+    assert "].filter(Boolean)" in knowledge
     assert 'id="knowledge-ask-gate"' in knowledge_html
     assert 'href="/settings.html#knowledge"' in knowledge_html
     assert "VS.knowledgeConfig" in knowledge and "configured" in knowledge
@@ -848,7 +857,7 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert "排除后立即参与中心重算" in speakers
     assert ".chapter-stop-body" in css and ".chapter-timeline-list" in css
     assert ".chapter-legacy-note" in css
-    assert ".rail-section-summary" in css and ".knowledge-hero" in css
+    assert ".rail-section-summary" in css and ".graph-search-page" in css
 
 
 def test_command_palette_is_global_and_accessible() -> None:
@@ -865,6 +874,7 @@ def test_command_palette_is_global_and_accessible() -> None:
     assert 'String(event.key).toLowerCase() === "k"' in palette
     assert "VS.listProjects" in palette and "VS.speakers" in palette
     assert 'location.href = "/record.html"' in palette
+    assert 'label: "图谱检索"' in palette
     assert "VS.search" not in palette, "命令面板不应在每次键入时打搜索接口"
     assert "knowledge.html?q=" in palette and "knowledge.html?ask=" in palette
     assert "vs:open-taskdock" in palette and "vs:open-taskdock" in dock
@@ -885,7 +895,7 @@ def test_knowledge_graph_has_evidence_backed_interactions() -> None:
 
     assert 'id="knowledge-graph"' in html and 'id="relationship-detail"' in html
     assert 'id="graph-zoom-in"' in html and 'id="graph-reset"' in html
-    assert "同句共现" in html and "同章关联" in html
+    assert "同句" in html and "同章" in html
     assert "VS.knowledgeGraph" in knowledge
     assert "createKnowledgeGraph" in knowledge and "onEdgeSelect" in knowledge
     assert "same_sentence" in graph and "same_chapter" in graph
@@ -894,7 +904,7 @@ def test_knowledge_graph_has_evidence_backed_interactions() -> None:
     assert "Enter" in graph and '" "' in graph
     assert "relation-evidence" in knowledge
     assert ".graph-edge.same_chapter" in css and ".graph-node.selected" in css
-    assert ".knowledge-graph-layout" in css and "@media (max-width: 900px)" in css
+    assert ".graph-workbench-layout" in css and "@media (max-width: 900px)" in css
 
 
 def test_project_toolbar_is_fixed_and_transcript_height_follows_viewport() -> None:
@@ -926,7 +936,7 @@ def test_knowledge_local_qa_does_not_require_viking() -> None:
 
     assert "不会自动上传本机逐字稿" in html
     assert "空库的语义召回结果为 0" in html
-    assert "本地检索与引用问答已可用" in js
+    assert "本地图谱与引用问答已可用" in js
     assert 'gate.classList.remove("locked")' in js
     assert 'gate.classList.toggle("locked", !configured)' not in js
     assert "请先在设置中配置 Viking API Key 与知识库名称" not in js

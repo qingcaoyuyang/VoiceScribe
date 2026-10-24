@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VoiceScribe · 知识库</title>
+  <title>VoiceScribe · 图谱检索</title>
   <link rel="stylesheet" href="/css/style.css" />
   <script src="/js/theme.js"></script>
 </head>
@@ -13,7 +13,7 @@
     <nav>
       <a href="/">工程</a>
       <a href="/speakers.html">声纹库</a>
-      <a href="/knowledge.html" class="active">知识库</a>
+      <a href="/knowledge.html" class="active">图谱检索</a>
       <a href="/settings.html">设置</a>
     </nav>
     <span class="spacer"></span>
@@ -21,142 +21,117 @@
     <div class="health-pill" id="health"><span class="led"></span><span id="health-text">检测中…</span></div>
   </header>
 
-  <main class="wrap wrap-wide knowledge-page">
-    <section class="knowledge-hero">
-      <div class="knowledge-hero-copy">
-        <span class="eyebrow">检索 · 证据 · 关联</span>
-        <h1>把散落在会议里的判断，重新找回来。</h1>
-        <p>当你不记得哪场会议说过、为什么这样决定，或需要一个能回到原句的答案时，从这里开始。
-          它不是替你编结论的聊天框，而是把逐字稿变成可搜索、可引用、可追溯的会议记忆。</p>
+  <main class="wrap wrap-wide graph-search-page">
+    <header class="graph-search-header">
+      <div class="graph-search-heading">
+        <span class="eyebrow">会议证据工作台</span>
+        <h1>图谱检索</h1>
+        <p>先找原话，再追问结论，最后沿人物与主题核对证据关系。</p>
       </div>
-      <div class="knowledge-hero-mark" aria-hidden="true">
-        <span>证</span><span>据</span><span>链</span>
+      <div class="graph-search-state">
+        <span class="knowledge-connector-state" id="knowledge-connector-state">检查本地能力</span>
+        <a class="btn ghost xs" id="knowledge-config-link" href="/settings.html#knowledge">
+          配置语义增强
+        </a>
       </div>
-    </section>
+    </header>
 
-    <section class="knowledge-purpose" aria-labelledby="knowledge-purpose-title">
-      <div class="knowledge-purpose-head">
-        <span class="eyebrow">解决什么问题</span>
-        <h2 id="knowledge-purpose-title">少翻录音，多拿证据做判断。</h2>
-        <p>知识库把“我记得大概说过”变成可验证的原话，把多场会议里的人物、主题和决策重新连起来。</p>
-      </div>
-      <div class="knowledge-purpose-grid">
-        <article class="knowledge-purpose-card">
-          <span class="knowledge-purpose-index">01</span>
-          <strong>找回历史原话</strong>
-          <p>记得一句话、一个人名或一个数字，却忘了在哪场会议。搜索会直接定位到工程、句子和播放时间。</p>
-        </article>
-        <article class="knowledge-purpose-card">
-          <span class="knowledge-purpose-index">02</span>
-          <strong>追溯结论依据</strong>
-          <p>引用问答只读本次检索到的逐字稿证据。每条结论必须附原文引用，无法核验时明确拒答。</p>
-        </article>
-        <article class="knowledge-purpose-card">
-          <span class="knowledge-purpose-index">03</span>
-          <strong>串联人物与主题</strong>
-          <p>把人物、组织、日期、指标和主题放回同一证据网络，看见一件事与谁、哪个工程、哪句话有关。</p>
-        </article>
-      </div>
-      <p class="knowledge-purpose-note">
-        适合旧决策复盘、跨会议找人找结论、访谈资料回顾，以及写材料前核对原话。
-        模型不会使用逐字稿之外的业务知识作答。
-      </p>
-    </section>
-
-    <section class="card knowledge-search-card">
-      <div class="knowledge-toolbar">
+    <section class="card graph-search-command" id="search" aria-label="跨工程检索">
+      <div class="graph-search-bar">
+        <span class="graph-search-icon" aria-hidden="true">⌕</span>
         <input id="knowledge-search" type="search" autocomplete="off"
-          placeholder="搜人名、结论、数字或原话，例如：产能爬坡 / 9 月 / 预算" aria-label="跨工程检索" />
+          placeholder="搜索原话、人名、数字或结论关键词" aria-label="跨工程检索" />
         <select id="knowledge-project" aria-label="限定工程">
           <option value="">全部工程</option>
         </select>
         <button class="btn primary" id="btn-knowledge-search" type="button">检索</button>
       </div>
-      <div class="knowledge-hint" id="knowledge-stats">输入关键词，跨所有工程查找逐字稿证据。</div>
-      <div id="search-results" class="search-results"></div>
+      <div class="graph-search-foot">
+        <span id="knowledge-stats" class="small muted">输入关键词，跨所有工程查找逐字稿证据。</span>
+        <span class="graph-search-hint"><kbd>Enter</kbd> 快速检索</span>
+      </div>
     </section>
 
-    <div class="knowledge-grid">
-      <section class="card knowledge-ask">
-        <div class="knowledge-connector-gate" id="knowledge-ask-gate">
-          <div class="knowledge-gate-copy">
-            <span class="knowledge-connector-state" id="knowledge-connector-state">检查本地能力</span>
-            <div>
-              <strong id="knowledge-connector-title">本地检索与引用问答已可用</strong>
-              <span class="small muted" id="knowledge-connector-desc">
-                正在读取 Viking 语义增强状态；不配置它也不影响本地问答。
-              </span>
-            </div>
-            <a class="btn ghost sm" id="knowledge-config-link" href="/settings.html#knowledge">
-              配置语义增强（可选）→
-            </a>
+    <div class="graph-retrieval-layout">
+      <section class="card retrieval-results">
+        <div class="retrieval-head">
+          <div>
+            <span class="eyebrow">全文索引</span>
+            <h2>原话检索</h2>
           </div>
-          <div class="knowledge-mode-guide" aria-label="本地检索与 Viking 语义增强的区别">
-            <div>
-              <b>本地会议记忆 · 始终可用</b>
-              <span>直接检索所有已转写工程，引用问答回到原句、时间点和工程；不需要外部知识库。</span>
-            </div>
-            <div>
-              <b>Viking 语义增强 · 可选</b>
-              <span>只检索你已放入该知识库的文档；“换一种说法”更容易命中。它不会自动上传本机逐字稿，空库的语义召回结果为 0。</span>
-            </div>
-          </div>
-          <div class="knowledge-gated-content" id="knowledge-gated-content">
-            <div class="knowledge-section-head">
-              <div>
-                <span class="eyebrow">本地证据 + 可选语义召回</span>
-                <h2>先找证据，再回答</h2>
-              </div>
-              <span class="tag">可能调用模型</span>
-            </div>
-            <p class="small muted">
-              问答会先用本地逐字稿检索；配置 Viking 后，再把它作为可选的语义召回补充。
-              每条结论都必须附可核验引用；引用校验不通过时整次回答作废。
-            </p>
-            <textarea id="ask-input" rows="4" maxlength="500"
-              placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
-            <div class="knowledge-actions">
-              <span class="small muted">默认使用设置中的默认 Provider</span>
-              <button class="btn primary" id="btn-ask" type="button">引用问答</button>
-            </div>
-            <div id="ask-result" class="ask-result"></div>
+          <span class="small muted">工程 · 句子 · 播放时间</span>
+        </div>
+        <div id="search-results" class="search-results">
+          <div class="knowledge-empty">
+            <strong>从一个关键词开始</strong>
+            <span class="small muted">可直接搜索人物、组织、数字、原话片段或你记得的结论。</span>
           </div>
         </div>
       </section>
 
-      <aside class="card knowledge-entity-panel">
-        <div class="knowledge-section-head">
+      <section class="card ask-panel" id="ask">
+        <div class="ask-panel-head">
           <div>
-            <span class="eyebrow">轻量知识图谱</span>
-            <h2>人物、组织与主题</h2>
+            <span class="eyebrow">AI 引用问答</span>
+            <h2>基于证据回答</h2>
           </div>
-          <button class="btn xs ghost" id="btn-rebuild-entities" type="button">重建索引</button>
+          <span class="tag ok">引用可核验</span>
         </div>
-        <p class="small muted">实体来自说话人、术语表、工程标签、章节议题和逐字稿中的日期/组织/数字；不调用模型。</p>
-        <input id="entity-search" type="search" autocomplete="off"
-          placeholder="筛选实体名称…" aria-label="筛选知识图谱实体" />
-        <div class="entity-filters" id="entity-filters"></div>
-        <div id="entity-list" class="entity-list"></div>
-      </aside>
+        <div class="knowledge-connector-gate" id="knowledge-ask-gate">
+          <div class="knowledge-gate-copy">
+            <div>
+              <strong id="knowledge-connector-title">本地图谱与引用问答已可用</strong>
+              <span class="small muted" id="knowledge-connector-desc">
+                正在读取 Viking 语义增强状态；不配置也能使用本地证据问答。
+              </span>
+            </div>
+          </div>
+          <div class="knowledge-gated-content" id="knowledge-gated-content">
+            <textarea id="ask-input" rows="4" maxlength="500"
+              placeholder="例如：关于产能爬坡，会议决定了哪些事项？"></textarea>
+            <div class="knowledge-actions">
+              <span class="small muted">每条结论必须附原句引用；无依据时拒答。</span>
+              <button class="btn primary" id="btn-ask" type="button">开始问答</button>
+            </div>
+            <div id="ask-result" class="ask-result"></div>
+          </div>
+          <details class="source-note">
+            <summary>数据源与调用边界</summary>
+            <p>本地逐字稿、实体和章节始终可用。Viking 语义增强只检索你已放入其知识库的文档，
+              不会自动上传本机逐字稿；空库的语义召回结果为 0。引用校验失败时整次回答作废。</p>
+          </details>
+        </div>
+      </section>
     </div>
 
-    <section class="card knowledge-evidence" id="graph">
-      <div class="knowledge-section-head">
+    <section class="card graph-workspace" id="graph">
+      <header class="graph-workspace-head">
         <div>
-          <span class="eyebrow">证据关联图谱</span>
-          <h2>看见人物、议题与证据之间真实存在的连接</h2>
-          <p class="small muted knowledge-graph-lead">
-            实线表示两个实体在同一句原话中出现，虚线表示它们同属一个语义章节。
-            点节点看证据，点连线看这条关系由哪句话或哪个章节支撑。
-          </p>
+          <span class="eyebrow">关系图谱</span>
+          <h2>人物、组织与议题</h2>
+          <p>点节点看原句证据；点连线看关系来自哪句话或哪个章节。</p>
         </div>
-        <span class="mono xs muted" id="graph-stats"></span>
-      </div>
-      <div class="knowledge-graph-layout">
+        <div class="graph-workspace-tools">
+          <span class="mono xs muted" id="graph-stats"></span>
+          <button class="btn xs ghost" id="btn-rebuild-entities" type="button">重建索引</button>
+        </div>
+      </header>
+      <div class="graph-workbench-layout">
+        <aside class="entity-browser" aria-label="实体索引">
+          <div class="entity-browser-head">
+            <strong>实体</strong>
+            <span class="small muted">按类型筛选</span>
+          </div>
+          <input id="entity-search" type="search" autocomplete="off"
+            placeholder="查找实体…" aria-label="筛选图谱实体" />
+          <div class="entity-filters" id="entity-filters"></div>
+          <div id="entity-list" class="entity-list"></div>
+        </aside>
+
         <div class="graph-stage">
           <div class="graph-toolbar" aria-label="图谱视图控制">
-            <span class="graph-legend"><i class="edge-solid"></i>同句共现</span>
-            <span class="graph-legend"><i class="edge-dashed"></i>同章关联</span>
+            <span class="graph-legend"><i class="edge-solid"></i>同句</span>
+            <span class="graph-legend"><i class="edge-dashed"></i>同章</span>
             <span class="spacer" style="flex:1"></span>
             <button class="btn ghost xs" id="graph-zoom-out" type="button" aria-label="缩小图谱">−</button>
             <button class="btn ghost xs" id="graph-reset" type="button">适应窗口</button>
@@ -171,10 +146,20 @@
             <span class="topic">主题</span>
           </div>
         </div>
-        <aside class="knowledge-evidence-grid graph-inspector">
-          <div id="entity-detail" class="entity-detail"></div>
-          <div id="relationship-detail" class="relationship-detail"></div>
-          <div id="cooccurrence-list" class="cooccurrence-list"></div>
+
+        <aside class="graph-inspector" aria-label="图谱证据详情">
+          <div class="inspector-block">
+            <span class="inspector-label">实体证据</span>
+            <div id="entity-detail" class="entity-detail"></div>
+          </div>
+          <div class="inspector-block">
+            <span class="inspector-label">关系依据</span>
+            <div id="relationship-detail" class="relationship-detail"></div>
+          </div>
+          <div class="inspector-block">
+            <span class="inspector-label">最强关联</span>
+            <div id="cooccurrence-list" class="cooccurrence-list"></div>
+          </div>
         </aside>
       </div>
     </section>

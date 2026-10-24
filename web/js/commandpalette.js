@@ -60,8 +60,8 @@ function pageCommands() {
     },
     {
       group: "页面",
-      label: "知识库",
-      detail: "跨工程检索、引用问答与证据图谱",
+      label: "图谱检索",
+      detail: "跨工程检索、引用问答与证据关系",
       icon: "证",
       keywords: ["搜索", "问答", "图谱", "实体"],
       run: () => { location.href = "/knowledge.html"; },
@@ -74,7 +74,7 @@ function pageCommands() {
       keywords: ["配置", "Provider", "Viking"],
       run: () => { location.href = "/settings.html"; },
     },
-  ].filter((item) => !(current === "/knowledge.html" && item.label === "知识库"));
+  ].filter((item) => !(current === "/knowledge.html" && item.label === "图谱检索"));
 }
 
 function staticActions() {
@@ -282,7 +282,7 @@ function open() {
       {
         group: "搜索",
         label: `在全部逐字稿中搜索“${q}”`,
-        detail: "打开知识库全文检索，定位工程、句子与播放时间",
+        detail: "打开图谱检索，定位工程、句子与播放时间",
         icon: "⌕",
         keywords: [q],
         run: () => {

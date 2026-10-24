@@ -1,4 +1,4 @@
-/** 知识库页：跨工程检索、带引用问答、实体关系图与证据。 */
+/** 图谱检索页：跨工程检索、带引用问答、实体关系图与证据。 */
 "use strict";
 
 import { VS, dialog, el, fmtClock, initChrome, qs, toast, toastError } from "./api.js";
@@ -142,7 +142,7 @@ function renderCitations(answer, citations) {
 function citationCard(c) {
   const isViking = c.source_kind === "viking" || !c.project_id;
   const title = isViking
-    ? `Viking 文档 · ${c.doc_name || c.project_name || "知识库切片"}`
+    ? `Viking 文档 · ${c.doc_name || c.project_name || "语义数据切片"}`
     : `《${c.project_name}》第 ${c.seq + 1} 句 · ${c.speaker} · ${fmtClock(c.start_ms)}`;
   const children = [
     el("span", { class: "tag auto", text: c.evidence_id }),
@@ -166,13 +166,13 @@ function renderRetrieval(host, retrieval) {
     not_configured: ["语义召回未配置", "failed"],
     degraded: ["语义召回降级，本次仅用本地证据", "failed"],
   }[semantic.status] || ["语义召回状态未知", ""];
-  host.replaceChildren(
+  host.replaceChildren(...[
     el("span", { class: "tag", text: `本地证据 ${retrieval.local_count || 0} 条` }),
     el("span", { class: "tag " + meta[1], text: `${meta[0]} · ${retrieval.semantic_count || 0} 条` }),
     semantic.error_code
       ? el("span", { class: "xs muted", text: `原因：${semantic.error_code}` })
       : null,
-  );
+  ].filter(Boolean));
 }
 
 function applyKnowledgeConfig(cfg) {
@@ -185,7 +185,7 @@ function applyKnowledgeConfig(cfg) {
   const badge = byId("knowledge-connector-state");
   badge.classList.toggle("on", configured);
   if (!configured) {
-    badge.textContent = "仅本地知识";
+    badge.textContent = "本地图谱";
   } else if (cfg.connection_status === "connected") {
     badge.textContent = "Viking 已连接";
   } else if (cfg.connection_status === "auth_failed" || cfg.connection_status === "permission_denied") {
@@ -194,14 +194,14 @@ function applyKnowledgeConfig(cfg) {
     badge.textContent = "Viking 已配置";
   }
   byId("knowledge-connector-title").textContent = configured
-    ? `语义增强 · ${cfg.collection_name || "知识库"}`
-    : "本地检索与引用问答已可用";
+    ? `语义增强 · ${cfg.collection_name || "已配置"}`
+    : "本地图谱与引用问答已可用";
   byId("knowledge-connector-desc").textContent = configured
-    ? "Viking 只补充语义召回，不会自动上传本机逐字稿；回答仍要回到本地原文或知识库切片做引用校验。"
-    : "Viking 是可选增强项，不配置也能使用本地全文检索、实体和引用问答；它不会自动上传逐字稿。";
+    ? "Viking 只补充语义召回；回答仍需逐条通过原文或数据切片引用校验。"
+    : "不配置外部语义增强，也能检索所有本地逐字稿并生成带引用回答。";
   byId("knowledge-config-link").textContent = configured
-    ? "管理语义增强 →"
-    : "配置 Viking 语义增强（可选）→";
+    ? "管理语义增强"
+    : "配置语义增强";
 }
 
 async function loadKnowledgeConfig() {
@@ -209,7 +209,7 @@ async function loadKnowledgeConfig() {
     applyKnowledgeConfig(await VS.knowledgeConfig());
   } catch (err) {
     applyKnowledgeConfig(null);
-    byId("knowledge-connector-title").textContent = "知识库连接状态读取失败";
+    byId("knowledge-connector-title").textContent = "语义数据源状态读取失败";
     byId("knowledge-connector-desc").textContent = err.message || "请检查服务状态后重试";
   }
 }
@@ -296,7 +296,7 @@ function renderEntityDetail() {
     return;
   }
   const graphNode = (state.graph.nodes || []).find((node) => node.id === e.id);
-  host.replaceChildren(
+  host.replaceChildren(...[
     el("div", { class: "entity-detail-head" }, [
       el("span", { class: "tag", text: KIND_LABEL[e.kind] || e.kind }),
       el("h3", { text: e.name }),
@@ -314,7 +314,7 @@ function renderEntityDetail() {
         text,
       ]);
     })),
-  );
+  ].filter(Boolean));
 }
 
 function renderEntities() {
@@ -400,7 +400,7 @@ function renderRelationship(edge) {
             text: `第 ${Number(evidence.chapter_idx || 0) + 1} 章 · ${fmtClock(evidence.start_ms)}–${fmtClock(evidence.end_ms)}` }),
         ])
       : null;
-  host.replaceChildren(
+  host.replaceChildren(...[
     el("div", { class: "relation-head" }, [
       el("span", { class: "tag", text: edge.label }),
       el("strong", { text: `${names.sourceName} ↔ ${names.targetName}` }),
@@ -410,7 +410,7 @@ function renderRelationship(edge) {
       ? el("div", { class: "xs muted", text: `工程：${edge.projects.join(" / ")}` })
       : null,
     evidenceBlock,
-  );
+  ].filter(Boolean));
 }
 
 function renderCooccurrences() {
