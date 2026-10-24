@@ -459,6 +459,14 @@ export const VS = {
     const s = p.toString();
     return api.get("/api/knowledge/entities" + (s ? "?" + s : ""));
   },
+  knowledgeGraph: (params = {}) => {
+    const p = new URLSearchParams();
+    if (params.projectId) p.set("project_id", params.projectId);
+    if (params.q) p.set("q", params.q);
+    if (params.limit) p.set("limit", String(params.limit));
+    const s = p.toString();
+    return api.get("/api/knowledge/graph" + (s ? "?" + s : ""));
+  },
   rebuildEntities: (projectId = null) =>
     api.post("/api/knowledge/entities/rebuild", projectId ? { project_id: projectId } : {}),
   askKnowledge: (body) => api.post("/api/knowledge/ask", body),
@@ -753,6 +761,7 @@ function paintThemeButton() {
  * 顺带把「服务不可达」变成一句人话，而不是让页面各处各自失败。
  */
 let taskDockStarted = false;
+let commandPaletteStarted = false;
 
 export async function initChrome(opts = {}) {
   const pill = document.getElementById("health");
@@ -767,6 +776,16 @@ export async function initChrome(opts = {}) {
         // 初始化失败不能静默留下一个没有抽屉与进度的空按钮。
         console.error("后台任务坞初始化失败", err && err.stack ? err.stack : err);
         taskDockStarted = false;
+      });
+  }
+  if (!commandPaletteStarted && document.querySelector(".topbar")) {
+    commandPaletteStarted = true;
+    // FEAT-05：命令面板与任务坞一样按需加载，避免所有页面首帧都解析整份命令表。
+    import("/js/commandpalette.js")
+      .then((mod) => mod.initCommandPalette())
+      .catch((err) => {
+        console.error("命令面板初始化失败", err && err.stack ? err.stack : err);
+        commandPaletteStarted = false;
       });
   }
   // 顶栏在窄屏会换行，高度不再是固定 56px。用实际高度驱动 sticky 偏移，

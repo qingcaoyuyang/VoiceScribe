@@ -654,6 +654,25 @@ async def list_entities(
     })
 
 
+@router.get("/api/knowledge/graph")
+async def knowledge_graph(
+    request: Request,
+    project_id: str | None = None,
+    q: str = "",
+    limit: int = 60,
+) -> dict[str, Any]:
+    """实体关系图：节点和边都来自逐字稿证据，前端不做虚构关联。"""
+
+    if project_id and repo_projects.get_project(project_id) is None:
+        raise ProjectNotFound(f"工程不存在：{project_id}")
+    data = repo_knowledge.relation_graph(
+        project_id=project_id,
+        q=q,
+        node_limit=max(8, min(limit, 120)),
+    )
+    return ok(data)
+
+
 def _json_payload(text: str) -> dict[str, Any] | None:
     raw = text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.S)

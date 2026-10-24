@@ -21,6 +21,8 @@ from src.llm import client as llm_client
 from src.pipeline.errors import LlmBadJson
 from src.storage import (
     db,
+    repo_chapters,
+    repo_knowledge,
     repo_llm,
     repo_projects,
     repo_speakers,
@@ -278,6 +280,63 @@ def test_chapter_materialization_covers_every_sentence(
     assert [item["end_seq"] for item in got] == [11, 21]
     assert got[0]["start_utterance_id"] == "m1"
     assert got[1]["start_utterance_id"] == "m3"
+
+
+def test_relation_graph_has_typed_evidence_backed_edges(
+    clean_db: Path, tmp_path: Path
+) -> None:
+    """FEAT-19：图谱同时表达同句强关系与同章弱关系，且每条边带证据。"""
+
+    _project()
+    repo_utterances.bulk_upsert([
+        _utt("g1", 0, "绝味公司今天讨论九月预算", 0, speaker_raw=1),
+        _utt("g2", 1, "下周提交三十万元预算表", 5_000, speaker_raw=2),
+    ])
+    repo_chapters.replace_chapters("b-project", [{
+        "start_seq": 0,
+        "end_seq": 1,
+        "title": "预算与交付",
+        "summary": "确认预算金额与提交时间。",
+        "points": ["确认预算", "下周提交"],
+        "start_ms": 0,
+        "end_ms": 9_000,
+        "start_utterance_id": "g1",
+    }], method="test-graph")
+    indexed = repo_knowledge.rebuild_project("b-project")
+    assert indexed["mentions"] >= 6
+
+    with TestClient(create_app(_settings(tmp_path))) as api:
+        r = api.get("/api/knowledge/graph", params={"project_id": "b-project"})
+        assert r.status_code == 200, r.text
+        data = r.json()["data"]
+        assert data["stats"]["entities"] >= 6
+        assert data["stats"]["relations"] >= 3
+        by_name = {node["name"]: node for node in data["nodes"]}
+        assert by_name["说话人1"]["kind"] == "person"
+        assert by_name["预算与交付"]["kind"] == "topic"
+        assert by_name["预算与交付"]["chapter_count"] == 1
+
+        same_sentence = [
+            edge for edge in data["edges"] if edge["scope"] == "same_sentence"
+        ]
+        same_chapter = [
+            edge for edge in data["edges"] if edge["scope"] == "same_chapter"
+        ]
+        assert same_sentence and same_chapter
+        assert any(edge["evidence"].get("utterance_id") for edge in same_sentence)
+        assert any(edge["evidence"].get("chapter_title") for edge in same_chapter)
+        assert any(edge["sentence_count"] > 0 for edge in same_sentence)
+
+        filtered = api.get(
+            "/api/knowledge/graph",
+            params={"project_id": "b-project", "q": "绝味"},
+        )
+        assert filtered.status_code == 200, filtered.text
+        filtered_names = {
+            node["name"] for node in filtered.json()["data"]["nodes"]
+        }
+        assert "绝味公司" in filtered_names
+        assert all("绝味" in name for name in filtered_names)
 
 
 def test_chapter_failure_keeps_existing_chapters(

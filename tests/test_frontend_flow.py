@@ -30,7 +30,7 @@ PAGES = [
 JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
             "undo.js", "glossary.js", "record.js", "match_ui.js", "promptedit.js",
-            "taskdock.js", "knowledge.js"]
+            "taskdock.js", "knowledge.js", "commandpalette.js", "graph.js"]
 
 
 def test_web_files_exist() -> None:
@@ -849,6 +849,52 @@ def test_b_iteration_frontend_surfaces_exist() -> None:
     assert ".chapter-stop-body" in css and ".chapter-timeline-list" in css
     assert ".chapter-legacy-note" in css
     assert ".rail-section-summary" in css and ".knowledge-hero" in css
+
+
+def test_command_palette_is_global_and_accessible() -> None:
+    """FEAT-05：Cmd/Ctrl+K 必须能从任何页面跳工程、找人、搜索与打开任务坞。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    palette = (WEB / "js" / "commandpalette.js").read_text(encoding="utf-8")
+    dock = (WEB / "js" / "taskdock.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'import("/js/commandpalette.js")' in api
+    assert "initCommandPalette" in palette
+    assert "event.metaKey || event.ctrlKey" in palette
+    assert 'String(event.key).toLowerCase() === "k"' in palette
+    assert "VS.listProjects" in palette and "VS.speakers" in palette
+    assert 'location.href = "/record.html"' in palette
+    assert "VS.search" not in palette, "命令面板不应在每次键入时打搜索接口"
+    assert "knowledge.html?q=" in palette and "knowledge.html?ask=" in palette
+    assert "vs:open-taskdock" in palette and "vs:open-taskdock" in dock
+    assert 'role: "combobox"' in palette and 'role: "listbox"' in palette
+    assert "event.isComposing" in palette
+    assert "state.active" in palette and "scrollIntoView" in palette
+    assert ".cmdk-dialog" in css and ".cmdk-option.active" in css
+    assert ".cmdk-trigger" in css
+
+
+def test_knowledge_graph_has_evidence_backed_interactions() -> None:
+    """FEAT-19 增强：图谱必须能区分关系类型、选中证据并解释连线。"""
+
+    html = (WEB / "knowledge.html").read_text(encoding="utf-8")
+    knowledge = (WEB / "js" / "knowledge.js").read_text(encoding="utf-8")
+    graph = (WEB / "js" / "graph.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="knowledge-graph"' in html and 'id="relationship-detail"' in html
+    assert 'id="graph-zoom-in"' in html and 'id="graph-reset"' in html
+    assert "同句共现" in html and "同章关联" in html
+    assert "VS.knowledgeGraph" in knowledge
+    assert "createKnowledgeGraph" in knowledge and "onEdgeSelect" in knowledge
+    assert "same_sentence" in graph and "same_chapter" in graph
+    assert 'role: "group"' in graph
+    assert "pointerdown" in graph and "pointermove" in graph
+    assert "Enter" in graph and '" "' in graph
+    assert "relation-evidence" in knowledge
+    assert ".graph-edge.same_chapter" in css and ".graph-node.selected" in css
+    assert ".knowledge-graph-layout" in css and "@media (max-width: 900px)" in css
 
 
 def test_project_toolbar_is_fixed_and_transcript_height_follows_viewport() -> None:

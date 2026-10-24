@@ -132,22 +132,50 @@
           </div>
           <button class="btn xs ghost" id="btn-rebuild-entities" type="button">重建索引</button>
         </div>
-        <p class="small muted">实体来自已认名说话人、术语表、工程标签和逐字稿中的日期/组织/数字；不调用模型。</p>
+        <p class="small muted">实体来自说话人、术语表、工程标签、章节议题和逐字稿中的日期/组织/数字；不调用模型。</p>
+        <input id="entity-search" type="search" autocomplete="off"
+          placeholder="筛选实体名称…" aria-label="筛选知识图谱实体" />
         <div class="entity-filters" id="entity-filters"></div>
         <div id="entity-list" class="entity-list"></div>
       </aside>
     </div>
 
-    <section class="card knowledge-evidence">
+    <section class="card knowledge-evidence" id="graph">
       <div class="knowledge-section-head">
         <div>
-          <span class="eyebrow">证据网络</span>
-          <h2>实体与共现</h2>
+          <span class="eyebrow">证据关联图谱</span>
+          <h2>看见人物、议题与证据之间真实存在的连接</h2>
+          <p class="small muted knowledge-graph-lead">
+            实线表示两个实体在同一句原话中出现，虚线表示它们同属一个语义章节。
+            点节点看证据，点连线看这条关系由哪句话或哪个章节支撑。
+          </p>
         </div>
+        <span class="mono xs muted" id="graph-stats"></span>
       </div>
-      <div class="knowledge-evidence-grid">
-        <div id="entity-detail" class="entity-detail"></div>
-        <div id="cooccurrence-list" class="cooccurrence-list"></div>
+      <div class="knowledge-graph-layout">
+        <div class="graph-stage">
+          <div class="graph-toolbar" aria-label="图谱视图控制">
+            <span class="graph-legend"><i class="edge-solid"></i>同句共现</span>
+            <span class="graph-legend"><i class="edge-dashed"></i>同章关联</span>
+            <span class="spacer" style="flex:1"></span>
+            <button class="btn ghost xs" id="graph-zoom-out" type="button" aria-label="缩小图谱">−</button>
+            <button class="btn ghost xs" id="graph-reset" type="button">适应窗口</button>
+            <button class="btn ghost xs" id="graph-zoom-in" type="button" aria-label="放大图谱">＋</button>
+          </div>
+          <div id="knowledge-graph" class="knowledge-graph"></div>
+          <div class="graph-node-legend" aria-label="实体类型图例">
+            <span class="person">人物</span>
+            <span class="organization">组织</span>
+            <span class="date">日期</span>
+            <span class="number">指标</span>
+            <span class="topic">主题</span>
+          </div>
+        </div>
+        <aside class="knowledge-evidence-grid graph-inspector">
+          <div id="entity-detail" class="entity-detail"></div>
+          <div id="relationship-detail" class="relationship-detail"></div>
+          <div id="cooccurrence-list" class="cooccurrence-list"></div>
+        </aside>
       </div>
     </section>
   </main>

@@ -1,7 +1,8 @@
-/** 知识库页：跨工程检索、带引用问答、实体与共现。 */
+/** 知识库页：跨工程检索、带引用问答、实体关系图与证据。 */
 "use strict";
 
-import { VS, dialog, el, fmtClock, initChrome, toast, toastError } from "./api.js";
+import { VS, dialog, el, fmtClock, initChrome, qs, toast, toastError } from "./api.js";
+import { createKnowledgeGraph } from "./graph.js";
 
 const byId = (id) => document.getElementById(id);
 const KIND_LABEL = {
@@ -15,10 +16,14 @@ const state = {
   projects: [],
   entities: [],
   kind: "all",
+  entityQuery: "",
   selectedEntity: null,
   searchTerms: [],
   knowledgeConfig: null,
+  graph: { nodes: [], edges: [], stats: {} },
 };
+
+let graphView = null;
 
 function projectName(pid) {
   const p = state.projects.find((item) => item.id === pid);
@@ -285,17 +290,22 @@ function renderEntityDetail() {
   const e = state.selectedEntity;
   if (!e) {
     host.replaceChildren(el("div", { class: "knowledge-empty" }, [
-      el("strong", { text: "点一个实体查看证据" }),
-      el("span", { class: "small muted", text: "证据会保留工程、句号与时间点，可一键回到原声。" }),
+      el("strong", { text: "点图谱节点或右侧实体" }),
+      el("span", { class: "small muted", text: "会展开原句证据、关联对象与所在章节；点击原句可直接回到录音位置。" }),
     ]));
     return;
   }
+  const graphNode = (state.graph.nodes || []).find((node) => node.id === e.id);
   host.replaceChildren(
     el("div", { class: "entity-detail-head" }, [
       el("span", { class: "tag", text: KIND_LABEL[e.kind] || e.kind }),
       el("h3", { text: e.name }),
-      el("span", { class: "small muted", text: `${e.mention_count} 次出现 · ${e.project_count} 个工程` }),
+      el("span", { class: "small muted", text: `${e.mention_count} 次出现 · ${e.project_count} 个工程`
+        + (graphNode ? ` · ${graphNode.degree} 条关系` : "") }),
     ]),
+    graphNode?.project_names?.length
+      ? el("div", { class: "entity-project-line", text: graphNode.project_names.slice(0, 4).join(" / ") })
+      : null,
     el("div", { class: "entity-mentions" }, (e.mentions || []).map((m) => {
       const text = el("div", { class: "entity-mention-text" });
       appendHighlighted(text, m.text, [e.name]);
@@ -317,17 +327,29 @@ function renderEntities() {
     text: kind === "all" ? "全部" : KIND_LABEL[kind],
     onclick: () => { state.kind = kind; renderEntities(); },
   })));
-  const rows = state.entities.filter((e) => state.kind === "all" || e.kind === state.kind);
+  const query = state.entityQuery.toLocaleLowerCase();
+  const rows = state.entities.filter((e) =>
+    (state.kind === "all" || e.kind === state.kind)
+    && (!query || e.name.toLocaleLowerCase().includes(query))
+  );
   if (!rows.length) {
     list.replaceChildren(el("div", { class: "knowledge-empty compact" }, [
-      el("span", { class: "small muted", text: "还没有实体索引。选择工程后会自动重建，或点右上角「重建索引」。" }),
+      el("span", { class: "small muted", text: state.entityQuery || state.kind !== "all"
+        ? "没有符合当前筛选条件的实体。"
+        : "还没有实体索引。选择工程后会自动重建，或点右上角「重建索引」。" }),
     ]));
     return;
   }
   list.replaceChildren(...rows.map((e) => el("button", {
     class: "entity-row" + (state.selectedEntity?.id === e.id ? " active" : ""),
     type: "button",
-    onclick: () => { state.selectedEntity = e; renderEntities(); renderEntityDetail(); },
+    onclick: () => {
+      state.selectedEntity = e;
+      renderEntities();
+      renderEntityDetail();
+      renderCooccurrences();
+      if (graphView) graphView.select(e.id);
+    },
   }, [
     el("span", { class: "entity-kind " + e.kind, text: KIND_LABEL[e.kind] || e.kind }),
     el("span", { class: "entity-name", text: e.name }),
@@ -335,23 +357,97 @@ function renderEntities() {
   ])));
 }
 
-function renderCooccurrences(rows) {
-  const host = byId("cooccurrence-list");
-  if (!rows?.length) {
+function graphNode(entityId) {
+  return (state.graph.nodes || []).find((node) => node.id === entityId) || null;
+}
+
+function edgeEndpoints(edge) {
+  const source = graphNode(edge.source);
+  const target = graphNode(edge.target);
+  return {
+    source,
+    target,
+    sourceName: source?.name || edge.source,
+    targetName: target?.name || edge.target,
+  };
+}
+
+function renderRelationship(edge) {
+  const host = byId("relationship-detail");
+  if (!edge) {
     host.replaceChildren(el("div", { class: "knowledge-empty compact" }, [
-      el("span", { class: "small muted", text: "同一句里暂未发现实体共现。" }),
+      el("span", { class: "small muted", text: "点击一条连线，查看这两个实体为什么相关。" }),
+    ]));
+    return;
+  }
+  const names = edgeEndpoints(edge);
+  const evidence = edge.evidence || {};
+  const sourceText = edge.scope === "same_sentence"
+    ? `${edge.sentence_count} 句原话中共同出现`
+    : `${edge.chapter_count} 个章节中共同出现`;
+  const evidenceBlock = evidence.utterance_id
+    ? el("a", { class: "relation-evidence", href: jumpUrl(evidence) }, [
+        el("span", { class: "tag ok", text: "原句证据" }),
+        el("blockquote", { text: `“${evidence.text}”` }),
+        el("span", { class: "small muted",
+          text: `《${evidence.project_name}》#${evidence.seq + 1} · ${evidence.speaker} · ${fmtClock(evidence.start_ms)}` }),
+      ])
+    : evidence.chapter_title
+      ? el("div", { class: "relation-evidence" }, [
+          el("span", { class: "tag warn", text: "章节依据" }),
+          el("strong", { text: evidence.chapter_title }),
+          el("span", { class: "small muted",
+            text: `第 ${Number(evidence.chapter_idx || 0) + 1} 章 · ${fmtClock(evidence.start_ms)}–${fmtClock(evidence.end_ms)}` }),
+        ])
+      : null;
+  host.replaceChildren(
+    el("div", { class: "relation-head" }, [
+      el("span", { class: "tag", text: edge.label }),
+      el("strong", { text: `${names.sourceName} ↔ ${names.targetName}` }),
+      el("span", { class: "small muted", text: sourceText }),
+    ]),
+    (edge.projects || []).length
+      ? el("div", { class: "xs muted", text: `工程：${edge.projects.join(" / ")}` })
+      : null,
+    evidenceBlock,
+  );
+}
+
+function renderCooccurrences() {
+  const host = byId("cooccurrence-list");
+  const selectedId = state.selectedEntity?.id || "";
+  const rows = (state.graph.edges || [])
+    .filter((edge) => !selectedId || edge.source === selectedId || edge.target === selectedId)
+    .slice(0, 10);
+  if (!rows.length) {
+    host.replaceChildren(el("div", { class: "knowledge-empty compact" }, [
+      el("span", { class: "small muted", text: state.graph.nodes.length
+        ? "当前实体还没有可展示的关系。"
+        : "还没有可展示的关系图谱。" }),
     ]));
     return;
   }
   host.replaceChildren(
-    el("div", { class: "small muted", style: { marginBottom: "8px" }, text: "同一句共现最多" }),
-    ...rows.map((r) => el("div", { class: "cooccurrence-row" }, [
-      el("span", { text: r.a_name }),
-      el("span", { class: "muted", text: "↔" }),
-      el("span", { text: r.b_name }),
-      el("span", { class: "spacer", style: { flex: "1" } }),
-      el("span", { class: "mono xs muted", text: r.count + " 次" }),
-    ])),
+    el("div", { class: "small muted", style: { marginBottom: "8px" },
+      text: selectedId ? "这个实体最强的关联" : "图谱中最强的关联" }),
+    ...rows.map((edge) => {
+      const names = edgeEndpoints(edge);
+      return el("button", {
+        class: "cooccurrence-row",
+        type: "button",
+        onclick: () => {
+          renderRelationship(edge);
+          if (graphView?.selectEdge) graphView.selectEdge(edge.id);
+        },
+      }, [
+        el("span", { text: names.sourceName }),
+        el("span", { class: "muted", text: "↔" }),
+        el("span", { text: names.targetName }),
+        el("span", { class: "tag auto", text: edge.label }),
+        el("span", { class: "spacer", style: { flex: "1" } }),
+        el("span", { class: "mono xs muted", text: edge.strength + " 分" }),
+      ]);
+    }),
   );
 }
 
@@ -370,9 +466,36 @@ async function loadEntities({ autoRebuild = true } = {}) {
       || state.entities[0] || null;
     renderEntities();
     renderEntityDetail();
-    renderCooccurrences(data.cooccurrences || []);
+    renderCooccurrences();
   } catch (err) {
     host.replaceChildren(el("div", { class: "small muted", text: "实体索引暂不可用。" }));
+    toastError(err);
+  }
+}
+
+async function loadGraph() {
+  const pid = byId("knowledge-project").value || null;
+  try {
+    const graph = await VS.knowledgeGraph({ projectId: pid, limit: 80 });
+    state.graph = graph || { nodes: [], edges: [], stats: {} };
+    if (graphView) {
+      graphView.render(state.graph);
+      if (state.selectedEntity?.id) graphView.select(state.selectedEntity.id);
+    }
+    const stats = state.graph.stats || {};
+    byId("graph-stats").textContent =
+      `${stats.entities || 0} 实体 · ${stats.relations || 0} 关系 · ${stats.projects || 0} 工程`;
+    renderCooccurrences();
+    const selectedEdges = (state.graph.edges || []).filter((edge) =>
+      !state.selectedEntity?.id
+      || edge.source === state.selectedEntity.id
+      || edge.target === state.selectedEntity.id
+    );
+    renderRelationship(selectedEdges[0] || null);
+  } catch (err) {
+    byId("graph-stats").textContent = "关系图加载失败";
+    if (graphView) graphView.render({ nodes: [], edges: [] });
+    renderRelationship(null);
     toastError(err);
   }
 }
@@ -385,6 +508,7 @@ async function rebuildEntities() {
     const r = await VS.rebuildEntities(pid);
     toast(`已重建 ${r.projects} 个工程 · ${r.entities} 个实体 · ${r.mentions} 条证据`, "ok", 4200);
     await loadEntities({ autoRebuild: false });
+    await loadGraph();
   } catch (err) {
     toastError(err);
   } finally {
@@ -401,21 +525,61 @@ async function main() {
     toastError(err);
     return;
   }
+  graphView = createKnowledgeGraph(byId("knowledge-graph"), {
+    onNodeSelect: (id) => {
+      const entity = state.entities.find((item) => item.id === id);
+      if (!entity) return;
+      state.selectedEntity = entity;
+      renderEntities();
+      renderEntityDetail();
+      renderCooccurrences();
+      const first = (state.graph.edges || []).find((edge) =>
+        edge.source === id || edge.target === id
+      );
+      renderRelationship(first || null);
+    },
+    onEdgeSelect: (edge) => {
+      renderRelationship(edge);
+    },
+  });
   byId("btn-knowledge-search").addEventListener("click", runSearch);
   byId("knowledge-search").addEventListener("keydown", (e) => {
     if (e.key === "Enter") runSearch();
   });
   byId("knowledge-project").addEventListener("change", () => {
     state.selectedEntity = null;
-    loadEntities();
-    if (byId("knowledge-search").value.trim()) runSearch();
+    Promise.all([
+      loadEntities(),
+      byId("knowledge-search").value.trim() ? runSearch() : Promise.resolve(),
+    ]).then(loadGraph);
+  });
+  byId("entity-search").addEventListener("input", (e) => {
+    state.entityQuery = e.target.value.trim();
+    renderEntities();
   });
   byId("btn-ask").addEventListener("click", () => ask(false));
   byId("ask-input").addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") ask(false);
   });
   byId("btn-rebuild-entities").addEventListener("click", rebuildEntities);
+  byId("graph-zoom-in").addEventListener("click", () => graphView.zoom(1.18));
+  byId("graph-zoom-out").addEventListener("click", () => graphView.zoom(0.84));
+  byId("graph-reset").addEventListener("click", () => graphView.reset());
   await loadEntities();
+  await loadGraph();
+
+  // 命令面板可直接带关键词落到检索或提问区，但仍由用户决定是否调用模型。
+  const initialQuery = qs("q");
+  if (initialQuery) {
+    byId("knowledge-search").value = initialQuery;
+    await runSearch();
+    byId("knowledge-search").focus();
+  }
+  const initialAsk = qs("ask");
+  if (initialAsk) {
+    byId("ask-input").value = initialAsk;
+    byId("ask-input").focus();
+  }
 }
 
 main();

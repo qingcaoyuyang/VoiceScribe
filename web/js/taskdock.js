@@ -120,6 +120,7 @@ export function initTaskDock() {
       button.focus();
     }
   });
+  window.addEventListener("vs:open-taskdock", () => setOpen(true));
 
   function paintButton(items) {
     const running = items.filter((t) => t.status === "running");
