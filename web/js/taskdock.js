@@ -129,19 +129,15 @@ export function initTaskDock() {
     const failed = items.filter((t) => t.status === "failed").length;
     button.querySelector(".taskdock-button-text").textContent = running.length
       ? `后台任务 ${running.length} · ${pct}%`
-      : failed
-        ? `后台任务 · ${failed} 项失败`
-        : items.length
-          ? `任务记录 · ${items.length} 项`
-          : "后台任务 · 空闲";
+      : items.length
+        ? `任务记录 · ${items.length} 项`
+        : "后台任务 · 空闲";
     button.querySelector(".taskdock-meter > i").style.width = `${pct}%`;
     button.title = running.length
       ? `${running.length} 项后台任务运行中，平均 ${pct}%。点击查看阶段与详情`
-      : failed
-        ? `${failed} 项后台任务失败。点击查看错误与重试`
-        : items.length
-          ? "查看最近的后台任务记录"
-          : "查看所有工程的后台任务";
+      : items.length
+        ? `查看最近的后台任务记录${failed ? `，其中 ${failed} 项失败` : ""}`
+        : "查看所有工程的后台任务";
     button.classList.toggle("meter-active", running.length > 0);
     button.classList.toggle("idle", items.length === 0);
     button.classList.toggle("has-failed", items.some((t) => t.status === "failed"));
