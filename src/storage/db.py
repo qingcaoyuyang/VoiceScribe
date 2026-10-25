@@ -52,6 +52,8 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "utterance_entities",
     "utterance_fts",
     "knowledge_connector_config",
+    "knowledge_index_state",
+    "knowledge_index_docs",
 )
 
 
@@ -312,6 +314,43 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     (
         "M-29a",
         "ALTER TABLE project_chapters ADD COLUMN points_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+    # v0.21：会议逐字稿 → Viking 云端索引。文档版本表保留失败/旧版审计；
+    # state 表只记当前活动文档，新版本成功后才切换。
+    (
+        "M-30a",
+        "CREATE TABLE IF NOT EXISTS knowledge_index_state ("
+        "project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, "
+        "collection_name TEXT NOT NULL DEFAULT '', active_doc_id TEXT NOT NULL DEFAULT '', "
+        "generation INTEGER NOT NULL DEFAULT 0, content_hash TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT 'not_indexed', progress REAL NOT NULL DEFAULT 0, "
+        "error TEXT NOT NULL DEFAULT '', last_synced_at INTEGER, updated_at INTEGER NOT NULL)",
+    ),
+    (
+        "M-30b",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_index_state_status "
+        "ON knowledge_index_state(status, updated_at DESC)",
+    ),
+    (
+        "M-30c",
+        "CREATE TABLE IF NOT EXISTS knowledge_index_docs ("
+        "doc_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+        "collection_name TEXT NOT NULL, generation INTEGER NOT NULL, content_hash TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'preparing', cloud_status INTEGER, "
+        "progress REAL NOT NULL DEFAULT 0, tos_key TEXT NOT NULL DEFAULT '', "
+        "cleanup_status TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+        "UNIQUE(project_id, collection_name, generation))",
+    ),
+    (
+        "M-30d",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_project "
+        "ON knowledge_index_docs(project_id, created_at DESC)",
+    ),
+    (
+        "M-30e",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_status "
+        "ON knowledge_index_docs(status, updated_at DESC)",
     ),
 )
 

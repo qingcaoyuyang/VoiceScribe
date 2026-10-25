@@ -470,6 +470,10 @@ export const VS = {
   rebuildEntities: (projectId = null) =>
     api.post("/api/knowledge/entities/rebuild", projectId ? { project_id: projectId } : {}),
   askKnowledge: (body) => api.post("/api/knowledge/ask", body),
+  knowledgeIndexStatus: () => api.get("/api/knowledge/index/status"),
+  knowledgeIndexEstimate: () => api.get("/api/knowledge/index/estimate"),
+  syncKnowledgeIndex: (body) => api.post("/api/knowledge/index/sync", body),
+  deleteKnowledgeIndex: (pid) => api.del(`/api/knowledge/index/${pid}`),
   knowledgeConfig: () => api.get("/api/knowledge/config"),
   putKnowledgeConfig: (body) => api.put("/api/knowledge/config", body),
   testKnowledgeConfig: () => api.post("/api/knowledge/config/test", {}),
@@ -651,6 +655,7 @@ export const STAGE_LABELS = {
   102: "分离复核",
   103: "生成画像",
   104: "翻译逐字稿",
+  106: "同步云端索引",
 };
 
 export function el(tag, attrs = {}, children = []) {

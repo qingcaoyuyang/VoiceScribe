@@ -316,6 +316,47 @@ def evidence_for_question(
     return out
 
 
+_RELATION_RULES: dict[tuple[str, str], tuple[str, str, str]] = {
+    ("person", "organization"): ("person_org", "参与组织", "person"),
+    ("person", "topic"): ("person_topic", "参与议题", "person"),
+    ("organization", "topic"): ("org_topic", "关联议题", "organization"),
+    ("date", "topic"): ("topic_date", "发生于", "topic"),
+    ("number", "topic"): ("number_topic", "支撑议题", "number"),
+    ("date", "person"): ("person_date", "出现于", "person"),
+    ("number", "person"): ("person_number", "提及指标", "person"),
+    ("organization", "date"): ("org_date", "出现于", "organization"),
+    ("organization", "number"): ("org_number", "提及指标", "organization"),
+    ("person", "person"): ("person_person", "共同参与", ""),
+    ("organization", "organization"): ("org_org", "共同提及", ""),
+    ("topic", "topic"): ("topic_topic", "关联议题", ""),
+    ("date", "number"): ("date_number", "同日指标", ""),
+}
+
+
+def _relation_spec(
+    a: EntityRow, b: EntityRow, *, scope: str
+) -> tuple[str, str, str, str, bool]:
+    """返回 (source, target, relation_type, label, directed)。"""
+
+    if scope == "same_chapter":
+        source, target = sorted((a.id, b.id))
+        return source, target, "same_chapter", "同章关联", False
+    kinds = (a.kind, b.kind) if a.kind <= b.kind else (b.kind, a.kind)
+    rule = _RELATION_RULES.get(kinds)
+    if rule is None:
+        source, target = sorted((a.id, b.id))
+        return source, target, "co_mention", "同句提及", False
+    relation_type, label, preferred_kind = rule
+    if preferred_kind == a.kind:
+        source, target = a.id, b.id
+    elif preferred_kind == b.kind:
+        source, target = b.id, a.id
+    else:
+        source, target = sorted((a.id, b.id))
+    directed = source != target and preferred_kind != ""
+    return source, target, relation_type, label, directed
+
+
 def relation_graph(
     *,
     project_id: str | None = None,
@@ -464,8 +505,13 @@ def relation_graph(
         )
     }
     edges: list[dict[str, Any]] = []
+    relation_breakdown: Counter[str] = Counter()
     for pair in sorted(set(sentence_count) | set(chapter_pairs)):
-        a, b = pair
+        a_id, b_id = pair
+        a_entity = selected.get(a_id)
+        b_entity = selected.get(b_id)
+        if a_entity is None or b_entity is None:
+            continue
         sc = int(sentence_count.get(pair, 0))
         cc = len(chapter_pairs.get(pair, set()))
         strength = sc * 3 + cc
@@ -487,12 +533,21 @@ def relation_graph(
                     "chapter_idx": int(chapter["idx"]),
                     "chapter_title": str(chapter["title"]),
                 }
+        source, target, relation_type, relation_label, directed = _relation_spec(
+            a_entity, b_entity, scope=scope_kind
+        )
+        confidence = 0.42 if sc == 0 else min(0.95, 0.72 + 0.08 * max(0, sc - 1))
+        relation_breakdown[relation_label] += 1
         edges.append({
-            "id": f"{a}::{b}",
-            "source": a,
-            "target": b,
+            "id": f"{a_id}::{b_id}",
+            "source": source,
+            "target": target,
             "scope": scope_kind,
-            "label": "同句共现" if sc else "同章关联",
+            "scope_label": "原句证据" if sc else "章节线索",
+            "relation_type": relation_type,
+            "label": relation_label,
+            "directed": directed,
+            "confidence": round(confidence, 2),
             "strength": strength,
             "sentence_count": sc,
             "chapter_count": cc,
@@ -551,5 +606,6 @@ def relation_graph(
             "relations": len(edges),
             "projects": len(project_ids),
             "sentences": len(utterance_entities),
+            "relation_types": relation_breakdown.most_common(8),
         },
     }

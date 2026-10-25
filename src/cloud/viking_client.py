@@ -30,6 +30,10 @@ REGION_ENDPOINTS = {
 }
 SEARCH_PATH = "/api/knowledge/collection/search_knowledge"
 LIST_PATH = "/api/knowledge/collection/list"
+DOC_ADD_PATH = "/api/knowledge/doc/add"
+DOC_INFO_PATH = "/api/knowledge/doc/info"
+DOC_LIST_PATH = "/api/knowledge/doc/list"
+DOC_DELETE_PATH = "/api/knowledge/doc/delete"
 SIGN_SERVICE = "air"
 # 官方签名示例中该值固定为 cn-north-1，即使数据面 endpoint 位于北京。
 SIGN_REGION = "cn-north-1"
@@ -99,6 +103,27 @@ class SearchResult:
     hits: list[KnowledgeHit]
     request_id: str
     token_usage: dict[str, Any]
+
+
+@dataclass
+class KnowledgeDocStatus:
+    doc_id: str
+    process_status: int
+    status_text: str
+    request_id: str
+    token_usage: dict[str, Any]
+
+    @property
+    def succeeded(self) -> bool:
+        return self.process_status == 0
+
+    @property
+    def failed(self) -> bool:
+        return self.process_status == 1
+
+    @property
+    def pending(self) -> bool:
+        return self.process_status in {2, 3, 6}
 
 
 def _endpoint_url(endpoint: str, path: str) -> str:
@@ -255,6 +280,7 @@ async def search_knowledge(
     project: str = "",
     limit: int = 8,
     rerank: bool = True,
+    doc_ids: list[str] | None = None,
 ) -> SearchResult:
     """Bearer API Key 检索单个知识库；返回内容与原文定位信息。"""
 
@@ -277,6 +303,16 @@ async def search_knowledge(
     }
     if project.strip():
         payload["project"] = project.strip()
+    if doc_ids:
+        # doc_id 只有在知识库建库时进入 index_config.fields 才可用于服务端过滤。
+        # 生产链路默认不依赖这一点；该参数只为已确认支持过滤的库提供加速路径。
+        payload["query_param"] = {
+            "doc_filter": {
+                "op": "must",
+                "field": "doc_id",
+                "conds": [doc_id for doc_id in doc_ids[:50] if doc_id],
+            }
+        }
     status_code, body = await _post_json(
         _endpoint_url(endpoint, SEARCH_PATH),
         headers={
@@ -325,6 +361,183 @@ async def search_knowledge(
         request_id=str(body.get("request_id") or ""),
         token_usage=token_usage if isinstance(token_usage, dict) else {},
     )
+
+
+def _doc_status_from_payload(
+    payload: dict[str, Any], *, doc_id: str
+) -> KnowledgeDocStatus:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise VikingError("Viking 文档状态缺少 data", code="provider_error")
+    status = data.get("status")
+    status_info = status if isinstance(status, dict) else {}
+    process_status = _as_int(status_info.get("process_status"))
+    if process_status is None:
+        process_status = _as_int(data.get("process_status"))
+    if process_status is None:
+        raise VikingError("Viking 文档状态缺少 process_status", code="provider_error")
+    text = str(
+        status_info.get("status")
+        or status_info.get("status_text")
+        or status_info.get("process_status_desc")
+        or ""
+    ).strip()
+    token_usage = data.get("token_usage")
+    return KnowledgeDocStatus(
+        doc_id=str(data.get("doc_id") or doc_id),
+        process_status=process_status,
+        status_text=text,
+        request_id=str(payload.get("request_id") or ""),
+        token_usage=token_usage if isinstance(token_usage, dict) else {},
+    )
+
+
+async def add_document(
+    *,
+    api_key: str,
+    collection_name: str,
+    doc_id: str,
+    doc_name: str,
+    url: str,
+    endpoint: str = DEFAULT_ENDPOINT,
+    project: str = "",
+) -> str:
+    """登记一篇 Markdown 文档；同一个 doc_id 重传会覆盖。"""
+
+    if not api_key:
+        raise VikingError("尚未配置 Viking API Key", code="not_configured")
+    payload: dict[str, Any] = {
+        "collection_name": collection_name.strip(),
+        "add_type": "url",
+        "doc_id": doc_id,
+        "doc_name": doc_name[:200],
+        "doc_type": "markdown",
+        "url": url,
+        "meta": [],
+    }
+    if project.strip():
+        payload["project"] = project.strip()
+    status_code, body = await _post_json(
+        _endpoint_url(endpoint, DOC_ADD_PATH),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload=payload,
+    )
+    _raise_for_payload(status_code, body, auth_mode="api_key")
+    return str(body.get("request_id") or "")
+
+
+async def get_document_info(
+    *,
+    api_key: str,
+    collection_name: str,
+    doc_id: str,
+    endpoint: str = DEFAULT_ENDPOINT,
+    project: str = "",
+) -> KnowledgeDocStatus:
+    if not api_key:
+        raise VikingError("尚未配置 Viking API Key", code="not_configured")
+    payload: dict[str, Any] = {
+        "collection_name": collection_name.strip(),
+        "doc_id": doc_id,
+        "return_token_usage": True,
+    }
+    if project.strip():
+        payload["project"] = project.strip()
+    status_code, body = await _post_json(
+        _endpoint_url(endpoint, DOC_INFO_PATH),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload=payload,
+    )
+    _raise_for_payload(status_code, body, auth_mode="api_key")
+    return _doc_status_from_payload(body, doc_id=doc_id)
+
+
+async def delete_document(
+    *,
+    api_key: str,
+    collection_name: str,
+    doc_id: str,
+    endpoint: str = DEFAULT_ENDPOINT,
+    project: str = "",
+) -> str:
+    if not api_key:
+        raise VikingError("尚未配置 Viking API Key", code="not_configured")
+    payload: dict[str, Any] = {
+        "collection_name": collection_name.strip(),
+        "doc_id": doc_id,
+    }
+    if project.strip():
+        payload["project"] = project.strip()
+    status_code, body = await _post_json(
+        _endpoint_url(endpoint, DOC_DELETE_PATH),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload=payload,
+    )
+    _raise_for_payload(status_code, body, auth_mode="api_key")
+    return str(body.get("request_id") or "")
+
+
+async def list_documents(
+    *,
+    api_key: str,
+    collection_name: str,
+    doc_ids: list[str] | None = None,
+    endpoint: str = DEFAULT_ENDPOINT,
+    project: str = "",
+    offset: int = 0,
+    limit: int = 100,
+) -> tuple[list[KnowledgeDocStatus], int, str]:
+    """列文档及处理状态；主要用于核对云端是否真的存在活动索引。"""
+
+    if not api_key:
+        raise VikingError("尚未配置 Viking API Key", code="not_configured")
+    payload: dict[str, Any] = {
+        "collection_name": collection_name.strip(),
+        "offset": max(0, int(offset)),
+        "limit": max(1, min(1000, int(limit))),
+    }
+    if doc_ids:
+        payload["filter"] = {"doc_id_list": [value for value in doc_ids[:100] if value]}
+    if project.strip():
+        payload["project"] = project.strip()
+    status_code, body = await _post_json(
+        _endpoint_url(endpoint, DOC_LIST_PATH),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload=payload,
+    )
+    _raise_for_payload(status_code, body, auth_mode="api_key")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise VikingError("Viking 文档列表缺少 data", code="provider_error")
+    total = _as_int(data.get("total_num")) or _as_int(data.get("count")) or 0
+    items: list[KnowledgeDocStatus] = []
+    rows = data.get("doc_list")
+    if isinstance(rows, list):
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            doc_id = str(raw.get("doc_id") or "")
+            if not doc_id:
+                continue
+            # 列表接口把 status 直接放在文档对象下。
+            items.append(
+                _doc_status_from_payload(
+                    {"data": raw, "request_id": body.get("request_id")}, doc_id=doc_id
+                )
+            )
+    return items, int(total), str(body.get("request_id") or "")
 
 
 def _parse_knowledge_bases(payload: dict[str, Any]) -> list[KnowledgeBase]:

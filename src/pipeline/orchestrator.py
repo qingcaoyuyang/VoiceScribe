@@ -18,6 +18,7 @@ from src.config import Settings, apply_scene
 from src.constants import (
     ASR_PRICE_YUAN_PER_HOUR,
     STAGE_CHAPTERS,
+    STAGE_KNOWLEDGE_INDEX,
     STAGE_NOTES,
     STAGE_PROFILE,
     STAGE_RECHECK,
@@ -244,6 +245,28 @@ class TaskOrchestrator:
         start = max(1, int(old.stage or 1))
         # 非流水线作业（复核/纪要）没有「云端归档」概念，原样重排一次即可
         if str(old.kind or TaskKind.PIPELINE) != TaskKind.PIPELINE:
+            if str(old.kind) == TaskKind.KNOWLEDGE_INDEX.value:
+                from src.knowledge import runner as knowledge_index_runner
+                from src.storage import repo_knowledge_config
+
+                cfg = repo_knowledge_config.get_config()
+                if cfg is None or not cfg.collection_name:
+                    from src.pipeline.errors import KnowledgeNotConfigured
+
+                    raise KnowledgeNotConfigured(
+                        "知识库配置已删除，请先在设置中重新配置后再同步"
+                    )
+                prepared = knowledge_index_runner.prepare_sync(
+                    old.project_id,
+                    collection_name=cfg.collection_name,
+                    force=True,
+                )
+                return await self.enqueue(
+                    old.project_id,
+                    from_stage=start,
+                    kind=old.kind,
+                    ref_id=str(prepared["doc_id"]),
+                )
             return await self.enqueue(
                 old.project_id, from_stage=start, kind=old.kind, ref_id=old.ref_id
             )
@@ -295,6 +318,7 @@ class TaskOrchestrator:
                 TaskKind.PROFILE.value,
                 TaskKind.RECHECK.value,
                 TaskKind.CHAPTERS.value,
+                TaskKind.KNOWLEDGE_INDEX.value,
             )
             if (job := repo_projects.latest_task_of_kind(project_id, kind)) is not None
         }
@@ -591,10 +615,16 @@ class TaskOrchestrator:
             from src.chapters import runner as chapters_runner
 
             job_run = chapters_runner.run
+        elif kind == TaskKind.KNOWLEDGE_INDEX.value:
+            stage = STAGE_KNOWLEDGE_INDEX
+            from src.knowledge import runner as knowledge_index_runner
+
+            job_run = knowledge_index_runner.run
         else:
             self._job_failed(
                 ctx,
-                STAGE_CHAPTERS if kind == TaskKind.CHAPTERS.value
+                STAGE_KNOWLEDGE_INDEX if kind == TaskKind.KNOWLEDGE_INDEX.value
+                else STAGE_CHAPTERS if kind == TaskKind.CHAPTERS.value
                 else STAGE_PROFILE if kind == TaskKind.PROFILE.value
                 else STAGE_NOTES,
                 VoiceScribeError(f"暂不支持的作业类型：{kind}（本期未实现）"),

@@ -48,6 +48,7 @@ async def active_tasks(request: Request) -> dict[str, Any]:
         TaskKind.PROFILE.value: "人物画像",
         TaskKind.RECHECK.value: "分离复核",
         TaskKind.CHAPTERS.value: "整理章节",
+        TaskKind.KNOWLEDGE_INDEX.value: "同步云端索引",
     }
     items: list[dict[str, Any]] = []
     for board in repo_projects.active_tasks():

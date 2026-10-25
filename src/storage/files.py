@@ -152,6 +152,12 @@ class ProjectFiles:
 
         return self.dir / f"notes_v{int(version)}_reduce_{kind}.json"
 
+    def knowledge_markdown(self, doc_id: str) -> Path:
+        """待上传 Viking 的 Markdown 临时文件；上传发送后由索引作业删除。"""
+
+        safe = "".join(ch for ch in str(doc_id) if ch.isalnum() or ch in "_-")
+        return self.dir / f"knowledge_{safe[:80] or 'index'}.md"
+
     @property
     def export_path(self) -> Path:
         """导出包落地的**临时**文件：data/tmp/exports/<pid>-<ts>.vsproj。

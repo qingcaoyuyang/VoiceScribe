@@ -454,3 +454,41 @@ CREATE TABLE IF NOT EXISTS knowledge_connector_config (
   created_at         INTEGER NOT NULL,
   updated_at         INTEGER NOT NULL
 );
+
+-- 会议知识云端索引（v0.21）：一会议一文档，成功切换活动版本后才删除旧版。
+-- 这里只保存派生索引元数据与 TOS 临时对象键，不上传音频、不复制逐字稿正文。
+CREATE TABLE IF NOT EXISTS knowledge_index_state (
+  project_id      TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  collection_name TEXT NOT NULL DEFAULT '',
+  active_doc_id   TEXT NOT NULL DEFAULT '',
+  generation      INTEGER NOT NULL DEFAULT 0,
+  content_hash    TEXT NOT NULL DEFAULT '',
+  status          TEXT NOT NULL DEFAULT 'not_indexed',
+  progress        REAL NOT NULL DEFAULT 0,
+  error           TEXT NOT NULL DEFAULT '',
+  last_synced_at  INTEGER,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_index_state_status
+  ON knowledge_index_state(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_index_docs (
+  doc_id          TEXT PRIMARY KEY,
+  project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  collection_name TEXT NOT NULL,
+  generation      INTEGER NOT NULL,
+  content_hash    TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'preparing',
+  cloud_status    INTEGER,
+  progress        REAL NOT NULL DEFAULT 0,
+  tos_key         TEXT NOT NULL DEFAULT '',
+  cleanup_status  TEXT NOT NULL DEFAULT '',
+  error           TEXT NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE(project_id, collection_name, generation)
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_project
+  ON knowledge_index_docs(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_status
+  ON knowledge_index_docs(status, updated_at DESC);

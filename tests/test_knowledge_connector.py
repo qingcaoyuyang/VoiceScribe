@@ -20,7 +20,13 @@ from src.cloud import viking_client
 from src.config import Settings
 from src.constants import MatchState
 from src.llm import client as llm_client
-from src.storage import db, repo_llm, repo_projects, repo_utterances
+from src.storage import (
+    db,
+    repo_knowledge_index,
+    repo_llm,
+    repo_projects,
+    repo_utterances,
+)
 from src.storage.repo_utterances import UttRow
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -534,8 +540,28 @@ def _chat_answer(answer: str, citation_id: str, quote: str) -> httpx.MockTranspo
     return httpx.MockTransport(handler)
 
 
+def _mark_active_index(
+    *, doc_id: str = "doc-42", content_hash: str = "indexed-hash"
+) -> None:
+    repo_knowledge_index.begin_attempt(
+        project_id="knowledge-project",
+        collection_name="voicescribe_knowledge",
+        content_hash=content_hash,
+        doc_id=doc_id,
+        generation=1,
+    )
+    repo_knowledge_index.activate(
+        project_id="knowledge-project",
+        collection_name="voicescribe_knowledge",
+        doc_id=doc_id,
+        generation=1,
+        content_hash=content_hash,
+    )
+
+
 def test_semantic_failure_degrades_to_local_evidence(client: TestClient) -> None:
     _project_and_utterances()
+    _mark_active_index()
     repo_llm.create_provider(
         name="离线知识问答模型", protocol="openai_compatible",
         base_url="http://127.0.0.1:9/v1", model="mock", is_default=1,
@@ -564,10 +590,11 @@ def test_semantic_failure_degrades_to_local_evidence(client: TestClient) -> None
     assert result["citations"][0]["source_kind"] == "transcript"
 
 
-def test_semantic_hits_can_be_cited_without_fake_transcript_links(
+def test_semantic_hits_map_back_to_local_transcript(
     client: TestClient,
 ) -> None:
     _project_and_utterances()
+    _mark_active_index()
     repo_llm.create_provider(
         name="离线语义问答模型", protocol="openai_compatible",
         base_url="http://127.0.0.1:9/v1", model="mock", is_default=1,
@@ -579,7 +606,10 @@ def test_semantic_hits_can_be_cited_without_fake_transcript_links(
             "request_id": "req-semantic",
             "data": {
                 "result_list": [{
-                    "content": "知识库记录：九月切换新产线，交付周期缩短两周。",
+                    "content": (
+                        "[U:kq1][00:00:00-00:00:04][说话人1] "
+                        "会议决定在九月上线新产品"
+                    ),
                     "rerank_score": 0.91,
                     "point_id": "v-point-1",
                     "chunk_title": "交付复盘",
@@ -589,11 +619,11 @@ def test_semantic_hits_can_be_cited_without_fake_transcript_links(
         })
     ))
     llm_client.set_transport(_chat_answer(
-        "知识库记录显示九月切换新产线 [V1]", "V1", "九月切换新产线"
+        "会议决定在九月上线新产品 [V1]", "V1", "九月上线新产品"
     ))
 
     result = _data(client.post("/api/knowledge/ask", json={
-        "question": "九月产线有什么变化？",
+        "question": "产品发布窗口是哪天？",
         "project_ids": ["knowledge-project"],
         "confirm": True,
     }))
@@ -601,7 +631,7 @@ def test_semantic_hits_can_be_cited_without_fake_transcript_links(
     assert result["retrieval"]["semantic"]["status"] == "used"
     citation = next(item for item in result["citations"] if item["evidence_id"] == "V1")
     assert citation["source_kind"] == "viking"
-    assert citation["project_id"] == ""
-    assert citation["utterance_id"] == ""
+    assert citation["project_id"] == "knowledge-project"
+    assert citation["utterance_id"] == "kq1"
     assert citation["doc_name"] == "供应链月会"
     assert citation["chunk_title"] == "交付复盘"

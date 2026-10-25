@@ -60,7 +60,7 @@ function pageCommands() {
     },
     {
       group: "页面",
-      label: "会议知识",
+      label: "图谱检索",
       detail: "跨工程查原话、AI 引用问答与关系图谱",
       icon: "证",
       keywords: ["搜索", "问答", "图谱", "实体"],
@@ -74,7 +74,7 @@ function pageCommands() {
       keywords: ["配置", "Provider", "Viking"],
       run: () => { location.href = "/settings.html"; },
     },
-  ].filter((item) => !(current === "/knowledge.html" && item.label === "会议知识"));
+  ].filter((item) => !(current === "/knowledge.html" && item.label === "图谱检索"));
 }
 
 function staticActions() {

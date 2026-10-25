@@ -17,12 +17,14 @@ from src.api.schemas import (
     EntityRebuildBody,
     KnowledgeAskBody,
     KnowledgeConfigBody,
+    KnowledgeIndexSyncBody,
     ok,
     vs,
 )
 from src.chapters import runner as chapters_runner
 from src.cloud import viking_client
 from src.constants import ProjectStatus, TaskKind, TaskStatus
+from src.knowledge import runner as knowledge_index_runner
 from src.llm import client as llm_client
 from src.llm import registry
 from src.llm.cost import compute_cost_yuan
@@ -33,6 +35,7 @@ from src.pipeline.errors import (
     KnowledgeNotConfigured,
     KnowledgeUnavailable,
     ProjectNotFound,
+    VoiceScribeError,
 )
 from src.storage import (
     db,
@@ -40,7 +43,9 @@ from src.storage import (
     repo_chapters,
     repo_knowledge,
     repo_knowledge_config,
+    repo_knowledge_index,
     repo_projects,
+    repo_speakers,
     repo_utterances,
 )
 from src.util.crypto import CryptoError, get_box
@@ -152,6 +157,7 @@ def _config_view(row: repo_knowledge_config.KnowledgeConfigRow | None, settings:
         "configuration_error": api_key_error,
         "capabilities": {
             "semantic_search": configured,
+            "document_sync": configured,
             "load_collections": has_ak and has_sk,
             "api_key_scope": "collection_only",
             "management_credentials_scope": "account_collections",
@@ -352,6 +358,237 @@ def _knowledge_base_items(bases: list[viking_client.KnowledgeBase]) -> list[dict
         }
         for item in bases
     ]
+
+
+def _stable_index_projects() -> tuple[list[repo_projects.ProjectRow], int]:
+    rows = repo_projects.list_projects(limit=1000)
+    stable = [project for project in rows if project.status in knowledge_index_runner.STABLE_STATUSES]
+    return stable, len(rows) - len(stable)
+
+
+def _index_bucket(
+    project: repo_projects.ProjectRow,
+    state: repo_knowledge_index.IndexStateRow | None,
+    *,
+    collection_name: str,
+    current_hash: str,
+) -> str:
+    if state is None or not state.active_doc_id:
+        if state is not None and state.status in {"queued", "processing"}:
+            return "processing"
+        if state is not None and state.status == "failed":
+            return "failed"
+        return "not_indexed"
+    if state.collection_name != collection_name:
+        return "not_indexed"
+    if state.status in {"queued", "processing"}:
+        return "processing"
+    if state.status == "failed":
+        return "failed"
+    if state.status == "indexed" and state.content_hash != current_hash:
+        return "needs_update"
+    return "indexed" if state.status == "indexed" else "not_indexed"
+
+
+def _index_snapshot() -> dict[str, Any]:
+    row = repo_knowledge_config.get_config()
+    configured = bool(row and row.api_key_enc and row.collection_name)
+    collection_name = row.collection_name if row else ""
+    stable, excluded = _stable_index_projects()
+    items: list[dict[str, Any]] = []
+    counts = {
+        "indexed": 0,
+        "needs_update": 0,
+        "not_indexed": 0,
+        "processing": 0,
+        "failed": 0,
+    }
+    latest = 0
+    total_chars = 0
+    total_sentences = 0
+    for project in stable:
+        state = repo_knowledge_index.get_state(project.id)
+        current_hash = knowledge_index_runner.fingerprint(project.id)
+        bucket = _index_bucket(
+            project,
+            state,
+            collection_name=collection_name,
+            current_hash=current_hash,
+        )
+        counts[bucket] += 1
+        if state and state.last_synced_at:
+            latest = max(latest, int(state.last_synced_at))
+        rows = repo_utterances.all_by_project(project.id)
+        sentence_count = len(rows)
+        chars = sum(len(item.text) for item in rows)
+        total_sentences += sentence_count
+        total_chars += chars
+        task = repo_projects.latest_task_of_kind(project.id, TaskKind.KNOWLEDGE_INDEX.value)
+        items.append({
+            "project_id": project.id,
+            "project_name": project.name,
+            "project_status": project.status,
+            "bucket": bucket,
+            "generation": state.generation if state else 0,
+            "active_doc_id": state.active_doc_id if state else "",
+            "status": state.status if state else "not_indexed",
+            "progress": state.progress if state else 0.0,
+            "error": state.error if state else "",
+            "last_synced_at": state.last_synced_at if state else None,
+            "sentences": sentence_count,
+            "chars": chars,
+            "task_id": task.id if task else "",
+            "task_status": task.status if task else "",
+        })
+    items.sort(key=lambda item: (
+        {"processing": 0, "failed": 1, "needs_update": 2, "not_indexed": 3, "indexed": 4}[item["bucket"]],
+        item["project_name"],
+    ))
+    return {
+        "configured": configured,
+        "collection_name": collection_name,
+        "region": row.region if row else "",
+        "endpoint": row.endpoint if row else "",
+        "connection_status": row.connection_status if row else "not_configured",
+        "local_total": len(stable),
+        "excluded_total": excluded,
+        "indexed": counts["indexed"],
+        "needs_update": counts["needs_update"],
+        "not_indexed": counts["not_indexed"],
+        "processing": counts["processing"],
+        "failed": counts["failed"],
+        "total_sentences": total_sentences,
+        "total_chars": total_chars,
+        "last_synced_at": latest or None,
+        "items": items,
+        "privacy_note": (
+            "同步会把逐字稿正文、说话人与时间戳发送到本机 TOS 中转，再导入你配置的 "
+            "Viking 知识库；音频不会上传。只有已完成说话人确认或已定稿的会议会被索引。"
+        ),
+    }
+
+
+@router.get("/api/knowledge/index/status")
+async def knowledge_index_status(request: Request) -> dict[str, Any]:
+    return ok(_index_snapshot())
+
+
+@router.get("/api/knowledge/index/estimate")
+async def knowledge_index_estimate(request: Request) -> dict[str, Any]:
+    snapshot = _index_snapshot()
+    return ok({
+        "documents": snapshot["local_total"],
+        "sentences": snapshot["total_sentences"],
+        "chars": snapshot["total_chars"],
+        "already_indexed": snapshot["indexed"],
+        "needs_update": snapshot["needs_update"],
+        "not_indexed": snapshot["not_indexed"],
+        "billing_note": (
+            "VoiceScribe 本地不额外收取索引费用；文档解析、存储与检索由火山 Viking "
+            "按你的套餐/计费规则结算。上传前只使用本机 TOS 中转，任务结束即删除临时对象。"
+        ),
+    })
+
+
+@router.post("/api/knowledge/index/sync")
+async def sync_knowledge_index(
+    request: Request, body: KnowledgeIndexSyncBody
+) -> dict[str, Any]:
+    """显式确认后按稳定会议创建索引任务；一会议一任务，进入全局任务坞。"""
+
+    st = vs(request)
+    row = repo_knowledge_config.get_config()
+    if row is None or not row.api_key_enc or not row.collection_name:
+        raise KnowledgeNotConfigured(
+            "请先在设置中保存 Viking 知识库 API Key 与知识库名称"
+        )
+    if not body.confirm:
+        raise InvalidRequest(
+            "同步会把稳定会议的逐字稿发送到 TOS 中转并导入 Viking 知识库；请确认后开始"
+        )
+    stable, _ = _stable_index_projects()
+    by_id = {project.id: project for project in stable}
+    if body.scope == "project":
+        pids = list(dict.fromkeys(pid for pid in body.project_ids if pid))
+        if not pids:
+            raise InvalidRequest("请选择要同步的会议")
+    elif body.scope == "recent":
+        pids = [project.id for project in stable[:body.recent]]
+    else:
+        pids = [project.id for project in stable]
+    unstable = [pid for pid in pids if pid not in by_id]
+    if unstable:
+        raise InvalidRequest(
+            "以下会议尚未完成说话人确认或定稿，不能同步到语义索引："
+            + "、".join(unstable[:5])
+        )
+    tasks: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for pid in pids:
+        prepared: dict[str, Any] = {}
+        running = repo_projects.latest_task_of_kind(pid, TaskKind.KNOWLEDGE_INDEX.value)
+        if running is not None and running.status == TaskStatus.RUNNING.value:
+            skipped.append({"project_id": pid, "reason": "already_running"})
+            continue
+        try:
+            prepared = knowledge_index_runner.prepare_sync(
+                pid,
+                collection_name=row.collection_name,
+                force=body.force,
+            )
+            if prepared["skipped"]:
+                skipped.append({
+                    "project_id": pid,
+                    "reason": prepared["reason"],
+                    "doc_id": prepared["doc_id"],
+                })
+                continue
+            task_id = await st.orchestrator.enqueue(
+                pid,
+                kind=TaskKind.KNOWLEDGE_INDEX.value,
+                ref_id=str(prepared["doc_id"]),
+            )
+            tasks.append({
+                "project_id": pid,
+                "project_name": by_id[pid].name,
+                "task_id": task_id,
+                "doc_id": prepared["doc_id"],
+                "generation": prepared["generation"],
+                "chars": prepared["chars"],
+            })
+        except VoiceScribeError:
+            raise
+        except Exception as exc:
+            repo_knowledge_index.mark_failed(pid, str(prepared.get("doc_id", "")), str(exc))
+            raise KnowledgeUnavailable(f"索引任务创建失败：{type(exc).__name__}") from exc
+    repo_audit.record(
+        "knowledge_index_sync",
+        target=row.collection_name,
+        detail=(
+            f"scope={body.scope}; tasks={len(tasks)}; skipped={len(skipped)}; "
+            f"force={body.force}"
+        ),
+    )
+    return ok({
+        "tasks": tasks,
+        "skipped": skipped,
+        "queued": len(tasks),
+        "privacy_note": (
+            "逐字稿和说话人信息会进入 TOS 临时中转及 Viking 知识库；音频不会上传。"
+        ),
+    })
+
+
+@router.delete("/api/knowledge/index/{pid}")
+async def delete_knowledge_index(request: Request, pid: str) -> dict[str, Any]:
+    if repo_projects.get_project(pid) is None:
+        raise ProjectNotFound(f"工程不存在：{pid}")
+    try:
+        result = await knowledge_index_runner.delete_cloud_index(pid)
+    except viking_client.VikingError as exc:
+        raise _connection_error(exc) from None
+    repo_audit.record("knowledge_index_delete", target=pid, project_id=pid)
+    return ok(result)
 
 
 @router.post("/api/knowledge/config/discover")
@@ -694,15 +931,43 @@ def _norm(value: str) -> str:
 
 
 async def _semantic_evidence(
-    settings: Any, question: str
+    settings: Any, question: str, project_ids: list[str] | None = None
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Viking 语义召回失败不阻断本地证据检索，但必须把降级原因如实返回。"""
+    """把 Viking 命中回映成可核验的本地逐字稿证据。
+
+    docs 同步时每句都带 `[U:<id>]`；因此语义召回不是另一套平行文本，而是先回到
+    本地原句、说话人、时间与工程，再交给 LLM。没有活动索引时不发起空检索。
+    """
 
     row = repo_knowledge_config.get_config()
     if row is None or not row.api_key_enc:
-        return [], {"status": "not_configured", "count": 0, "error_code": ""}
+        return [], {
+            "status": "not_configured", "count": 0, "error_code": "",
+            "coverage": {"indexed": 0, "scope": len(project_ids or [])},
+        }
     if not row.semantic_enabled:
-        return [], {"status": "disabled", "count": 0, "error_code": ""}
+        return [], {
+            "status": "disabled", "count": 0, "error_code": "",
+            "coverage": {"indexed": 0, "scope": len(project_ids or [])},
+        }
+    active = repo_knowledge_index.active_docs(project_ids)
+    active = [
+        item for item in active
+        if item["collection_name"] == row.collection_name and item["active_doc_id"]
+    ]
+    coverage = {
+        "indexed": len({str(item["project_id"]) for item in active}),
+        "scope": len(project_ids) if project_ids else None,
+        "documents": len(active),
+    }
+    if not active:
+        return [], {
+            "status": "empty",
+            "count": 0,
+            "error_code": "",
+            "coverage": coverage,
+            "message": "当前范围内没有已同步的会议索引，本次仅使用本地全文证据",
+        }
     api_key = _decrypt(settings, row.api_key_enc, "Viking API Key ")
     try:
         result = await viking_client.search_knowledge(
@@ -711,36 +976,81 @@ async def _semantic_evidence(
             endpoint=row.endpoint,
             project=row.project,
             query=question,
-            limit=8,
+            limit=20,
             rerank=bool(row.rerank_enabled),
         )
     except viking_client.VikingError as exc:
         log.warning("Viking 语义召回失败 code=%s request_id=%s", exc.code, exc.request_id)
-        return [], {"status": "degraded", "count": 0, "error_code": exc.code}
+        return [], {
+            "status": "degraded", "count": 0, "error_code": exc.code,
+            "coverage": coverage,
+        }
+    doc_to_project = {
+        str(item["active_doc_id"]): str(item["project_id"])
+        for item in active
+    }
+    project_names = {
+        project.id: project.name
+        for project in (
+            repo_projects.get_project(pid)
+            for pid in set(doc_to_project.values())
+        )
+        if project is not None
+    }
+    speaker_names = {
+        speaker.id: speaker.name
+        for speaker in repo_speakers.list_speakers(include_archived=True)
+    }
     evidence: list[dict[str, Any]] = []
-    for idx, hit in enumerate(result.hits, 1):
-        title = hit.chunk_title or hit.doc_name or hit.doc_id
-        evidence.append({
-            "evidence_id": f"V{idx}",
-            "source_kind": "viking",
-            "utterance_id": "",
-            "project_id": "",
-            "project_name": title or "Viking 知识库",
-            "seq": -1,
-            "text": hit.content,
-            "start_ms": hit.audio_start_ms or 0,
-            "end_ms": hit.audio_end_ms or 0,
-            "speaker": "Viking 语义召回",
-            "score": round(hit.rerank_score if hit.rerank_score is not None else hit.score, 4),
-            "doc_name": hit.doc_name,
-            "chunk_title": hit.chunk_title,
-        })
+    seen: set[str] = set()
+    for hit in result.hits:
+        pid = doc_to_project.get(hit.doc_id)
+        if not pid:
+            continue
+        utterance_ids = list(dict.fromkeys(
+            re.findall(r"\[U:([A-Za-z0-9_-]+)\]", hit.content)
+        ))
+        for uid in utterance_ids:
+            if uid in seen:
+                continue
+            utterance = repo_utterances.get(uid)
+            if utterance is None or utterance.project_id != pid:
+                continue
+            seen.add(uid)
+            speaker = (
+                speaker_names.get(str(utterance.speaker_id or ""))
+                or f"说话人{utterance.speaker_raw}"
+            )
+            evidence.append({
+                "evidence_id": f"V{len(evidence) + 1}",
+                "source_kind": "viking",
+                "utterance_id": utterance.id,
+                "project_id": pid,
+                "project_name": project_names.get(pid, pid),
+                "seq": utterance.seq,
+                "text": utterance.text,
+                "start_ms": utterance.start_ms,
+                "end_ms": utterance.end_ms,
+                "speaker": speaker,
+                "score": round(
+                    hit.rerank_score if hit.rerank_score is not None else hit.score, 4
+                ),
+                "doc_id": hit.doc_id,
+                "doc_name": hit.doc_name,
+                "chunk_title": hit.chunk_title,
+                "retrieval": "semantic",
+            })
+            if len(evidence) >= 12:
+                break
+        if len(evidence) >= 12:
+            break
     return evidence, {
-        "status": "used",
+        "status": "used" if evidence else "empty_result",
         "count": len(evidence),
         "error_code": "",
         "request_id": result.request_id,
         "token_usage": result.token_usage,
+        "coverage": coverage,
     }
 
 
@@ -755,7 +1065,16 @@ async def ask_knowledge(request: Request, body: KnowledgeAskBody) -> dict[str, A
         if repo_projects.get_project(pid) is None:
             raise ProjectNotFound(f"工程不存在：{pid}")
     local_evidence = repo_knowledge.evidence_for_question(question, project_ids=pids or None)
-    semantic_evidence, semantic_meta = await _semantic_evidence(st.settings, question)
+    semantic_evidence, semantic_meta = await _semantic_evidence(
+        st.settings, question, pids or None
+    )
+    local_ids = {str(item["utterance_id"]) for item in local_evidence}
+    semantic_evidence = [
+        item for item in semantic_evidence
+        if str(item["utterance_id"]) not in local_ids
+    ]
+    for idx, item in enumerate(semantic_evidence, 1):
+        item["evidence_id"] = f"V{idx}"
     evidence = [*local_evidence, *semantic_evidence]
     retrieval = {
         "local_count": len(local_evidence),

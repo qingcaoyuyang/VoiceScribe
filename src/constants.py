@@ -61,6 +61,7 @@ class TaskKind(StrEnum):
     PROFILE = "profile"     # 人物画像（S7-new：本地统计 + 大模型归纳）
     TRANSLATION = "translation"  # 双语逐字稿（A2：只补 missing/stale/failed）
     CHAPTERS = "chapters"   # 整篇语义章节（定稿后由用户触发，可重建）
+    KNOWLEDGE_INDEX = "knowledge_index"  # 逐字稿同步到可选云端语义索引
 
 
 # 非流水线作业的阶段号。**不能扩 Stage 枚举**：STAGE_PROGRESS / STAGE_LABELS 与
@@ -71,6 +72,7 @@ STAGE_RECHECK: Final[int] = 102
 STAGE_PROFILE: Final[int] = 103
 STAGE_TRANSLATION: Final[int] = 104
 STAGE_CHAPTERS: Final[int] = 105
+STAGE_KNOWLEDGE_INDEX: Final[int] = 106
 
 
 # 架构 §4.1 的进度区间（实测驱动，前端进度条直接用）
@@ -99,6 +101,7 @@ STAGE_LABELS: Final[dict[int, str]] = {
     STAGE_PROFILE: "生成画像",
     STAGE_TRANSLATION: "翻译逐字稿",
     STAGE_CHAPTERS: "整理章节",
+    STAGE_KNOWLEDGE_INDEX: "同步云端索引",
 }
 
 # 阶段③进度封顶：云端可能超出预估，进度条走到 100% 却没结果

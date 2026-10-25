@@ -17,6 +17,7 @@ const KIND_LABEL = {
   profile: "人物画像",
   recheck: "分离复核",
   chapters: "整理章节",
+  knowledge_index: "同步云端索引",
 };
 const KIND_ICON = {
   pipeline: "◉",
@@ -25,6 +26,7 @@ const KIND_ICON = {
   profile: "人",
   recheck: "检",
   chapters: "章",
+  knowledge_index: "索",
 };
 
 let mounted = null;
@@ -32,6 +34,9 @@ let mounted = null;
 function targetUrl(task) {
   if (task.kind === "profile" && task.ref_id) {
     return `/speakers.html?profile=${encodeURIComponent(task.ref_id)}`;
+  }
+  if (task.kind === "knowledge_index") {
+    return "/knowledge.html?view=search&index=1";
   }
   return `/project.html?id=${encodeURIComponent(task.project_id)}`;
 }
@@ -172,7 +177,9 @@ export function initTaskDock() {
   function actionRow(task) {
     const open = el("a", {
       class: "btn xs primary", href: targetUrl(task),
-      text: task.kind === "profile" ? "查看画像" : "打开工程",
+      text: task.kind === "profile"
+        ? "查看画像"
+        : task.kind === "knowledge_index" ? "查看索引" : "打开工程",
     });
     const actions = el("div", { class: "taskdock-actions" }, [open]);
     if (task.status === "failed") {

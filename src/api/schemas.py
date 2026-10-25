@@ -194,6 +194,20 @@ class EntityRebuildBody(BaseModel):
     project_id: str | None = None
 
 
+class KnowledgeIndexSyncBody(BaseModel):
+    """地图检索的云端索引范围。
+
+    首次同步必须显式 confirm；scope=project 时使用 project_ids，recent/all 由服务端
+    从稳定会议中选择。不会在用户没有确认时静默上传任何逐字稿。
+    """
+
+    scope: str = Field(default="project", pattern="^(project|recent|all)$")
+    project_ids: list[str] = Field(default_factory=list, max_length=200)
+    recent: int = Field(default=20, ge=1, le=200)
+    force: bool = False
+    confirm: bool = False
+
+
 class KnowledgeConfigBody(BaseModel):
     """Viking 连接配置。
 

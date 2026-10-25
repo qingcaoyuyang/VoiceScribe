@@ -1,8 +1,8 @@
 /**
  * graph.js —— 知识库实体关系图。
  *
- * 原生 SVG + 轻量力导向布局，不引入 D3 或其他 CDN。边只表达后端已证实的两类关系：
- * 同句共现、同章关联；点击节点或连线都会回到可核验的逐字稿证据。
+ * 原生 SVG + 轻量力导向布局，不引入 D3 或其他 CDN。边带关系类型、方向、置信度
+ * 与证据范围；点击节点或连线都会回到可核验的逐字稿/章节证据。
  */
 "use strict";
 
@@ -62,7 +62,23 @@ export function createKnowledgeGraph(host, { onNodeSelect, onEdgeSelect } = {}) 
   const edgeLayer = svg("g", { class: "graph-edge-layer" });
   const nodeLayer = svg("g", { class: "graph-node-layer" });
   viewport.append(edgeLayer, nodeLayer);
-  root.append(viewport);
+  const defs = svg("defs");
+  const marker = svg("marker", {
+    id: "graph-arrow",
+    viewBox: "0 -5 10 10",
+    refX: "9",
+    refY: "0",
+    markerWidth: "7",
+    markerHeight: "7",
+    orient: "auto-start-reverse",
+    markerUnits: "strokeWidth",
+  });
+  marker.append(svg("path", {
+    d: "M 0 -4 L 9 0 L 0 4 z",
+    fill: "context-stroke",
+  }));
+  defs.append(marker);
+  root.append(defs, viewport);
   host.replaceChildren(root);
 
   const tooltip = el("div", { class: "graph-tooltip", role: "status", hidden: true });
@@ -176,19 +192,35 @@ export function createKnowledgeGraph(host, { onNodeSelect, onEdgeSelect } = {}) 
   }
 
   function paintGeometry() {
+    const nodeById = new Map(state.data.nodes.map((node) => [node.id, node]));
     for (const edge of state.data.edges) {
       const els = state.edgeEls.get(edge.id);
       const a = state.positions.get(edge.source);
       const b = state.positions.get(edge.target);
       if (!els || !a || !b) continue;
-      els.visible.setAttribute("x1", a.x);
-      els.visible.setAttribute("y1", a.y);
-      els.visible.setAttribute("x2", b.x);
-      els.visible.setAttribute("y2", b.y);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const length = Math.max(1, Math.hypot(dx, dy));
+      const sourceNode = nodeById.get(edge.source);
+      const targetNode = nodeById.get(edge.target);
+      const sourcePad = radius(sourceNode || {}) + 1;
+      const targetPad = radius(targetNode || {}) + (edge.directed ? 7 : 1);
+      const x1 = a.x + (dx / length) * sourcePad;
+      const y1 = a.y + (dy / length) * sourcePad;
+      const x2 = b.x - (dx / length) * targetPad;
+      const y2 = b.y - (dy / length) * targetPad;
+      els.visible.setAttribute("x1", x1);
+      els.visible.setAttribute("y1", y1);
+      els.visible.setAttribute("x2", x2);
+      els.visible.setAttribute("y2", y2);
       els.hit.setAttribute("x1", a.x);
       els.hit.setAttribute("y1", a.y);
       els.hit.setAttribute("x2", b.x);
       els.hit.setAttribute("y2", b.y);
+      if (els.label) {
+        els.label.setAttribute("x", a.x + dx * 0.54);
+        els.label.setAttribute("y", a.y + dy * 0.54 - 4);
+      }
     }
     for (const node of state.data.nodes) {
       const group = state.nodeEls.get(node.id);
@@ -285,23 +317,32 @@ export function createKnowledgeGraph(host, { onNodeSelect, onEdgeSelect } = {}) 
 
     layout();
     const maxWeight = Math.max(1, ...state.data.edges.map((edge) => Number(edge.strength) || 1));
-    for (const edge of state.data.edges) {
+    for (const [index, edge] of state.data.edges.entries()) {
       const group = svg("g", {
-        class: `graph-edge ${edge.scope}`,
+        class: `graph-edge ${edge.scope} relation-${edge.relation_type || "co_mention"}`,
         "data-edge-id": edge.id,
         tabindex: "0",
         role: "button",
-        "aria-label": `${edge.label}，强度 ${edge.strength}`,
+        "aria-label": `${edge.label || "关联"}，${edge.scope_label || "证据关系"}，`
+          + `置信度 ${Math.round(Number(edge.confidence || 0) * 100)}%`,
       });
       const visible = svg("line", {
-        class: "graph-edge-visible",
+        class: "graph-edge-visible" + (edge.directed ? " directed" : ""),
         "stroke-width": 0.9 + (Number(edge.strength) / maxWeight) * 3.2,
       });
+      if (edge.directed) visible.setAttribute("marker-end", "url(#graph-arrow)");
       const hit = svg("line", { class: "graph-edge-hit" });
+      const label = svg("text", {
+        class: "graph-edge-label" + (index < 14 ? " prominent" : ""),
+        "text-anchor": "middle",
+      });
+      label.textContent = `${edge.label || "关联"} · ${Math.round(Number(edge.confidence || 0) * 100)}%`;
       const title = svg("title");
-      title.textContent = `${RELATION_LABEL[edge.scope] || edge.label} · `
+      title.textContent = `${edge.label || RELATION_LABEL[edge.scope] || "关联"} · `
+        + `${edge.scope_label || edge.scope} · 置信度 `
+        + `${Math.round(Number(edge.confidence || 0) * 100)}% · `
         + `${edge.sentence_count} 句同现 · ${edge.chapter_count} 个章节`;
-      group.append(visible, hit, title);
+      group.append(visible, hit, label, title);
       group.addEventListener("click", (event) => {
         event.stopPropagation();
         selectEdge(edge);
@@ -312,7 +353,7 @@ export function createKnowledgeGraph(host, { onNodeSelect, onEdgeSelect } = {}) 
         selectEdge(edge);
       });
       edgeLayer.append(group);
-      state.edgeEls.set(edge.id, { group, visible, hit });
+      state.edgeEls.set(edge.id, { group, visible, hit, label });
     }
 
     for (const node of state.data.nodes) {
