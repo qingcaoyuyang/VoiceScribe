@@ -4,6 +4,23 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.21.1] - 2026-10-28
+
+新增 macOS 双击启动器，一键启动并打开 VoiceScribe
+
+### 本次改动
+
+```
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+新增文件 1 个
+```
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.21.1`（与本次 Release 对应）
+
+
 ## [0.21.0] - 2026-10-25
 
 完成会议知识闭环：逐字稿云端索引、跨会议语义问答、证据图谱与索引管理
