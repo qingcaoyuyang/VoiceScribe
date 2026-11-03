@@ -309,9 +309,9 @@ def test_record_resilience_never_stops_on_stream_error() -> None:
     # 重连状态机与手动重试入口都要在
     assert "function reconnectWs()" in text and "function stopReconnect()" in text
     assert "function retryTranscribe()" in text
-    # 中断分支（onWsClosed 里 phase === "recording"）必须只归档 + 重连后 return，不得停采集
-    seg = text.split('if (S.phase === "recording") {', 1)[1].split("\n  }", 1)[0]
-    assert "reconnectWs()" in seg and "return" in seg
+    # 中断处理必须只归档 + 重连，不得停采集或进入听剪
+    seg = text.split("function onWsClosed()", 1)[1].split("\nfunction ", 1)[0]
+    assert "reconnectWs()" in seg
     assert "stopCapture" not in seg, "上行断了绝不能停采集（T-214）"
     assert "showSavePanel" not in seg, "上行断了不该弹保存面板（录音还在继续）"
     # 事件流的错误帧也不许结束录制（注意要取 onFrame 里那处，不是握手失败那处）
@@ -328,6 +328,7 @@ def test_record_retry_button_wired_and_auto_recovers_first_connect() -> None:
     assert 'id="btn-retry"' in html
     text = (WEB / "js" / "record.js").read_text(encoding="utf-8")
     assert 'byId("btn-retry").addEventListener("click", retryTranscribe)' in text
+    assert 'byId("btn-retry").hidden = !canRetryLive();' in text
     # 计数只在「真的出字」时清零，否则 accept-then-drop 的服务端会让重试上限失效
     assert "RW.tries = 0;" in text
     frame = text.split('if (msg.type === "partial" || msg.type === "final") {', 1)[1][:220]

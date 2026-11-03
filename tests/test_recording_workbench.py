@@ -56,3 +56,40 @@ def test_record_device_enumeration_and_exact_constraint() -> None:
     assert "上次选择的麦克风已不可用" in js
     assert 'name === "NotAllowedError"' in js
     assert 'name === "OverconstrainedError"' in js
+
+
+def test_recording_starts_without_realtime_websocket() -> None:
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    begin = js.split("async function begin()", 1)[1].split("async function pauseOrResume()", 1)[0]
+    assert "await startCapture();" in begin
+    assert "if (S.liveIntent) await connectLive();" in begin
+    assert "await openWs();\n    S.metered = true;" not in begin
+    pause = js.split("async function pauseOrResume()", 1)[1].split(
+        "async function stopRecording()", 1
+    )[0]
+    assert "if (S.liveIntent) await connectLive();" in pause
+
+
+def test_realtime_errors_are_isolated_from_recording() -> None:
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    assert "function setLiveIntent(enabled)" in js
+    assert "function connectLive()" in js
+    assert "function disconnectLive()" in js
+    assert "S.liveIntent = false;" in js
+    assert 'if (!S.liveIntent || S.phase !== "recording") return;' in js
+    for fn_name in ("onFrame", "onWsClosed"):
+        segment = js.split(f"function {fn_name}(", 1)[1].split("\nfunction ", 1)[0]
+        assert "stopCapture(" not in segment, f"{fn_name} 不得停止录音"
+        assert "showSavePanel(" not in segment, f"{fn_name} 不得打开结束听剪"
+    connect = js.split("async function connectLive()", 1)[1].split(
+        "\nfunction disconnectLive()", 1
+    )[0]
+    assert "if (!S.liveIntent) {" in connect, "迟到的连接结果不能复活已关闭的会话"
+    send = js.split("function sendPcm(int16)", 1)[1].split("\nfunction ", 1)[0]
+    assert "S.liveIntent" in send and "S.liveStatus" in send
+    stop = js.split("async function stopRecording()", 1)[1].split(
+        "function finishCaptureOnServer()", 1
+    )[0]
+    assert "S.liveIntent = false;" in stop
+    assert "await showSavePanel();" in stop
+    assert "TAIL_MAX_MS" not in stop
