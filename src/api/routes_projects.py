@@ -23,6 +23,7 @@ from src.constants import (
     MAX_IMPORT_ENTRIES,
     MAX_IMPORT_UNCOMPRESSED_BYTES,
     MAX_UPLOAD_BYTES,
+    MP3_BITRATES_KBPS,
 )
 from src.logging_setup import get_logger
 from src.pipeline.errors import (
@@ -155,14 +156,9 @@ def _copy_zip_member_limited(
     return written
 
 
-async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) -> int:
-    """把一个上传文件流式写到 source.<ext>，返回字节数（T-171/T-172 共用）。
+async def _write_upload_path(dst: Path, file: UploadFile) -> int:
+    """把上传流式写到指定路径；超限或空文件立刻抛错。"""
 
-    ⚠️ 不在这里销毁工程目录：上传建工程要连目录一起回滚，导入音频要保留工程 ——
-    回滚策略属于调用方，本函数只负责「写」与「超限就抛」。
-    """
-
-    dst = pf.source_path(ext)
     written = 0
     with dst.open("wb") as out:
         while True:
@@ -178,15 +174,10 @@ async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) 
     return written
 
 
-def _discard_partial(pf: files_mod.ProjectFiles, ext: str) -> None:
-    """上传中途失败时删掉半截 source.<ext>。
+async def _write_upload(pf: files_mod.ProjectFiles, file: UploadFile, ext: str) -> int:
+    """兼容上传建工程：把文件直接写到 source.<ext>。"""
 
-      * 建工程路径连目录一起回滚（destroy），不留孤儿目录；
-      * 导入音频路径只能删文件 —— 工程与目录必须保留（它是用户刚建好的空工程）。
-    """
-
-    with contextlib.suppress(OSError):
-        pf.source_path(ext).unlink(missing_ok=True)
+    return await _write_upload_path(pf.source_path(ext), file)
 
 
 def _proj(pid: str) -> repo_projects.ProjectRow:
@@ -332,7 +323,11 @@ async def create_empty_project(
 
 @router.post("/api/projects/{pid}/import-audio")
 async def import_audio(
-    request: Request, pid: str, file: UploadFile = File(...)
+    request: Request,
+    pid: str,
+    file: UploadFile = File(...),
+    storage_format: str = Form("wav"),
+    mp3_bitrate_kbps: int | None = Form(None),
 ) -> dict[str, Any]:
     """给空工程补上音频 → 立刻进 8 阶段流水线（《06》R8-2/R8-4）。
 
@@ -348,30 +343,52 @@ async def import_audio(
     ext = (Path(file.filename or "").suffix or "").lstrip(".").lower()
     if not ffmpeg.is_supported_ext(ext):
         raise AudioUnsupported(f"不支持的媒体格式：.{ext or file.filename or '未知'}")
+    if storage_format not in {"wav", "mp3"}:
+        raise InvalidRequest("storage_format 只能是 wav 或 mp3")
+    rate = (
+        mp3_bitrate_kbps
+        if mp3_bitrate_kbps is not None
+        else st.settings.mp3_bitrate_kbps
+    )
+    if rate not in MP3_BITRATES_KBPS:
+        raise InvalidRequest("MP3 码率只能是 32、64、96 或 128 kbps")
 
     pf = files_mod.ProjectFiles(st.settings.projects_dir, pid)
     pf.ensure()
+    upload_path = pf.dir / f"upload.{ext}"
+    transcode_tmp = pf.dir / "transcode.tmp.mp3"
+    final_ext = "mp3" if storage_format == "mp3" else ext
     try:
-        written = await _write_upload(pf, file, ext)
-    except VoiceScribeError:
-        # 空工程要留着（用户刚建的），但半截音频必须删掉 ——
-        # 否则工程会带着一个假 source 停在 empty 态，下次导入行为不可预测。
-        _discard_partial(pf, ext)
-        raise
+        written = await _write_upload_path(upload_path, file)
+        if storage_format == "mp3":
+            info = await ffmpeg.transcode_to_mp3(
+                upload_path,
+                transcode_tmp,
+                bitrate_kbps=rate,
+            )
+            transcode_tmp.replace(pf.source_path("mp3"))
+            written = info.size_bytes
+            upload_path.unlink(missing_ok=True)
+        else:
+            upload_path.replace(pf.source_path(ext))
 
-    try:
         repo_projects.update_project(
             pid,
-            source_path=f"{pid}/source.{ext}",
-            source_kind="video" if ext in ffmpeg.VIDEO_EXTS else "audio",
-            source_ext=ext,
+            source_path=f"{pid}/source.{final_ext}",
+            source_kind="audio",
+            source_ext=final_ext,
             size_bytes=written,
         )
         repo_projects.set_status(pid, "created", error=None)
         tid = await st.orchestrator.enqueue(pid)
     except Exception:
-        # 保留空工程本身（用户刚建的），但把文件与状态恢复成可重试的 empty。
-        _discard_partial(pf, ext)
+        with contextlib.suppress(OSError):
+            upload_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            transcode_tmp.unlink(missing_ok=True)
+        for partial in pf.dir.glob("source.*"):
+            with contextlib.suppress(OSError):
+                partial.unlink(missing_ok=True)
         with contextlib.suppress(Exception):
             repo_projects.update_project(
                 pid, source_path=f"{pid}/pending", source_kind="empty",
@@ -379,7 +396,13 @@ async def import_audio(
             )
             repo_projects.set_status(pid, "empty", clear_error=True)
         raise
-    log.info("空工程导入音频 project=%s ext=%s size=%d task=%s", pid, ext, written, tid)
+    log.info(
+        "空工程导入音频 project=%s ext=%s size=%d task=%s",
+        pid,
+        final_ext,
+        written,
+        tid,
+    )
     return ok({"project": _project_view(_proj(pid)), "task_id": tid})
 
 

@@ -37,9 +37,6 @@ VIDEO_EXTS: Final[frozenset[str]] = frozenset(
     {"mp4", "mov", "mkv", "avi", "webm", "flv", "wmv", "m4v", "ts"}
 )
 
-# 未命中（aac/ogg/opus/flac/wma/aiff/amr/mka 以及全部视频）→ 派生一份紧凑 mp3
-DERIVE_BITRATE: Final[str] = "64k"
-
 MEDIA_TYPES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
     "wav": "audio/wav",
@@ -138,26 +135,22 @@ async def probe(path: Path) -> AudioInfo:
     )
 
 
-async def to_playback(
+async def transcode_to_mp3(
     src: Path,
     dst: Path,
     *,
+    bitrate_kbps: int,
     on_progress: ProgressCb = None,
     total_ms: int | None = None,
 ) -> AudioInfo:
-    """① Ingest 兜底：源容器不可直用时，抽音轨（视频自动分离）+ 转 16k/mono mp3。
-
-    ⚠️ 只在源不是 PLAY_EXTS 时才被调用。产出是 64kbps 的 mp3（约 8KB/s），
-    不再是 pcm_s16le wav（32KB/s）——后者会把工程目录撑到源的 2~5 倍。
-    -progress pipe:1 的 out_time_ms 驱动进度回调（TC-010：单调递增到 1.0）。
-    """
+    """把任意音轨转成 16k/mono MP3；码率由调用方经白名单校验。"""
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-y", "-i", str(src),
         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-        "-c:a", "libmp3lame", "-b:a", DERIVE_BITRATE, "-f", "mp3",
+        "-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k", "-f", "mp3",
         "-progress", "pipe:1",
         str(dst),
     ]
@@ -180,20 +173,37 @@ async def to_playback(
                 continue
             ratio = min(1.0, max(last_ratio, us / 1000.0 / info_known))
             last_ratio = ratio
-            res = on_progress(ratio)
-            if asyncio.iscoroutine(res):
-                await res
+            result = on_progress(ratio)
+            if asyncio.iscoroutine(result):
+                await result
     err = (await proc.stderr.read()).decode("utf-8", "replace")
     rc = await proc.wait()
     if rc != 0 or not dst.exists() or dst.stat().st_size < 1024:
-        if dst.exists():
-            dst.unlink(missing_ok=True)
+        dst.unlink(missing_ok=True)
         raise AudioUnsupported(f"音频转码失败（ffmpeg rc={rc}）：{err.strip()[:200] or '无输出'}")
     if on_progress is not None and last_ratio < 1.0:
-        res = on_progress(1.0)
-        if asyncio.iscoroutine(res):
-            await res
+        result = on_progress(1.0)
+        if asyncio.iscoroutine(result):
+            await result
     return await probe(dst)
+
+
+async def to_playback(
+    src: Path,
+    dst: Path,
+    *,
+    on_progress: ProgressCb = None,
+    total_ms: int | None = None,
+) -> AudioInfo:
+    """① Ingest 兜底：源容器不可直用时，抽音轨（视频自动分离）+ 转 16k/mono mp3。"""
+
+    return await transcode_to_mp3(
+        src,
+        dst,
+        bitrate_kbps=64,
+        on_progress=on_progress,
+        total_ms=total_ms,
+    )
 
 
 async def concat_to_wav(srcs: list[Path], dst: Path) -> AudioInfo:

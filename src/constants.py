@@ -27,6 +27,8 @@ ASR_PRICE_YUAN_PER_HOUR: Final[float] = 0.8     # 《00》§V7 实测计费
 AUTO_ENROLL_MAX_SAMPLES: Final[int] = 12
 # S8b 实时流式识别单价（火山 sauc 计费口径，写进录制页文案）
 REALTIME_PRICE_YUAN_PER_HOUR: Final[float] = 1.0
+# 录制工程 MP3 只允许这四档；默认值在 Settings，接口还要再校验一次。
+MP3_BITRATES_KBPS: Final[frozenset[int]] = frozenset({32, 64, 96, 128})
 CLOUD_SPEED_RATIO: Final[float] = 5.0           # 云端耗时 ≈ 音频时长/5
 #                                                 实测：28min→257s(1/6.55)、75.7min→924s(1/4.91)。
 #                                                 长音频更慢，取 5.0 宁可高估时长（进度条走得慢、不提前封顶）。

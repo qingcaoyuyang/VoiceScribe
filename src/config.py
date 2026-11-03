@@ -13,7 +13,7 @@ from typing import Any, Final
 
 from dotenv import load_dotenv
 
-from src.constants import ErrorCode
+from src.constants import MP3_BITRATES_KBPS, ErrorCode
 from src.util.secret import mask
 
 # 必需凭据键：键名 → 获取路径（错误提示用，不含值）
@@ -62,6 +62,7 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "translation_engine",
     "translation_default_lang",
     "translation_display_mode",
+    "mp3_bitrate_kbps",
 )
 
 
@@ -156,6 +157,7 @@ class Settings:
     translation_engine: str = "auto"
     translation_default_lang: str = "en"
     translation_display_mode: str = "bilingual"
+    mp3_bitrate_kbps: int = 64
 
     # S4 T-144：极速通道本期不接入（D3）。字段先留好，值只允许 standard，
     # 填 fast 会在 _validate 里被明确拒绝并说明原因 —— 不留一个「配了也没用」的哑开关。
@@ -223,6 +225,7 @@ class Settings:
             "translation_engine": self.translation_engine,
             "translation_default_lang": self.translation_default_lang,
             "translation_display_mode": self.translation_display_mode,
+            "mp3_bitrate_kbps": self.mp3_bitrate_kbps,
         }
 
 
@@ -316,6 +319,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         translation_engine=_env("VS_TRANSLATION_ENGINE", "auto").lower(),
         translation_default_lang=_env("VS_TRANSLATION_DEFAULT_LANG", "en"),
         translation_display_mode=_env("VS_TRANSLATION_DISPLAY_MODE", "bilingual"),
+        mp3_bitrate_kbps=_as_int(_env("VS_MP3_BITRATE_KBPS", "64"), 64),
     )
 
     if strict:
@@ -411,6 +415,11 @@ def _validate(s: Settings) -> None:
         raise ConfigError(
             "VS_TRANSLATION_DISPLAY_MODE 只能是 bilingual 或 second_only"
             f"（当前 {s.translation_display_mode}）"
+        )
+    if s.mp3_bitrate_kbps not in MP3_BITRATES_KBPS:
+        raise ConfigError(
+            "VS_MP3_BITRATE_KBPS 只能是 32、64、96 或 128"
+            f"（当前 {s.mp3_bitrate_kbps}）"
         )
 
 

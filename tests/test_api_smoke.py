@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -1845,6 +1846,130 @@ def test_empty_project_import_audio_keeps_project_on_failure(
         assert r3.status_code == 400 and _err(r3)["error_code"] == "INVALID_REQUEST"
     finally:
         client.delete(f"/api/projects/{pid2}")
+
+
+@pytest.mark.parametrize("bitrate", [32, 64, 96, 128])
+def test_empty_project_import_audio_can_store_mp3(
+    client: TestClient,
+    env: dict[str, Any],
+    bitrate: int,
+) -> None:
+    from src.util import ffmpeg
+
+    created = _data(client.post("/api/projects/empty", json={"name": f"MP3-{bitrate}"}))
+    pid2 = created["project"]["id"]
+    st = client.app.state.vs
+    real_enqueue = st.orchestrator.enqueue
+    calls: list[str] = []
+
+    async def _stub_enqueue(project_id: str, **kw: Any) -> str:
+        calls.append(project_id)
+        return "stub-task-id"
+
+    st.orchestrator.enqueue = _stub_enqueue  # type: ignore[method-assign]
+    try:
+        d = _data(client.post(
+            f"/api/projects/{pid2}/import-audio",
+            data={"storage_format": "mp3", "mp3_bitrate_kbps": str(bitrate)},
+            files={"file": ("recorded.wav", _silent_wav(1.0), "audio/wav")},
+        ))
+        assert d["task_id"] == "stub-task-id" and calls == [pid2]
+        assert d["project"]["source_kind"] == "audio"
+        assert d["project"]["source_ext"] == "mp3"
+        row = repo_projects.get_project(pid2)
+        assert row is not None and row.source_path == f"{pid2}/source.mp3"
+        pdir = Path(env["data_dir"]) / "projects" / pid2
+        target = pdir / "source.mp3"
+        assert target.exists() and not (pdir / "source.wav").exists()
+        info = asyncio.run(ffmpeg.probe(target))
+        assert info.sample_rate == 16000 and info.channels == 1
+        assert info.codec == "mp3"
+        assert info.size_bytes == target.stat().st_size
+    finally:
+        st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
+        client.delete(f"/api/projects/{pid2}")
+
+
+def test_empty_project_import_audio_rejects_bad_storage_options(
+    client: TestClient,
+) -> None:
+    created = _data(client.post("/api/projects/empty", json={"name": "非法格式"}))
+    pid2 = created["project"]["id"]
+    try:
+        bad_format = client.post(
+            f"/api/projects/{pid2}/import-audio",
+            data={"storage_format": "ogg"},
+            files={"file": ("recorded.wav", _silent_wav(0.3), "audio/wav")},
+        )
+        assert bad_format.status_code == 400
+        assert _err(bad_format)["error_code"] == "INVALID_REQUEST"
+
+        bad_rate = client.post(
+            f"/api/projects/{pid2}/import-audio",
+            data={"storage_format": "mp3", "mp3_bitrate_kbps": "48"},
+            files={"file": ("recorded.wav", _silent_wav(0.3), "audio/wav")},
+        )
+        assert bad_rate.status_code == 400
+        assert _err(bad_rate)["error_code"] == "INVALID_REQUEST"
+    finally:
+        client.delete(f"/api/projects/{pid2}")
+
+
+def test_empty_project_mp3_transcode_failure_keeps_empty_project_retryable(
+    client: TestClient,
+) -> None:
+    created = _data(client.post("/api/projects/empty", json={"name": "MP3 失败回滚"}))
+    pid2 = created["project"]["id"]
+    pdir = client.app.state.vs.settings.projects_dir / pid2
+    try:
+        bad = client.post(
+            f"/api/projects/{pid2}/import-audio",
+            data={"storage_format": "mp3", "mp3_bitrate_kbps": "64"},
+            files={"file": ("broken.wav", b"not a wave file", "audio/wav")},
+        )
+        assert bad.status_code == 400
+        assert _err(bad)["error_code"] == "AUDIO_UNSUPPORTED"
+        after = _data(client.get(f"/api/projects/{pid2}"))
+        assert after["status"] == "empty" and after["source_kind"] == "empty"
+        assert not list(pdir.glob("source.*"))
+        assert not list(pdir.glob("transcode.*"))
+        assert not list(pdir.glob("upload.*"))
+
+        st = client.app.state.vs
+        real_enqueue = st.orchestrator.enqueue
+
+        async def _stub_enqueue(project_id: str, **kw: Any) -> str:
+            assert project_id == pid2
+            return "retry-task-id"
+
+        st.orchestrator.enqueue = _stub_enqueue  # type: ignore[method-assign]
+        try:
+            retry = _data(client.post(
+                f"/api/projects/{pid2}/import-audio",
+                data={"storage_format": "mp3", "mp3_bitrate_kbps": "64"},
+                files={"file": ("recorded.wav", _silent_wav(0.3), "audio/wav")},
+            ))
+            assert retry["project"]["id"] == pid2
+            assert retry["project"]["source_ext"] == "mp3"
+            assert (pdir / "source.mp3").exists()
+        finally:
+            st.orchestrator.enqueue = real_enqueue  # type: ignore[method-assign]
+    finally:
+        client.delete(f"/api/projects/{pid2}")
+
+
+def test_mp3_bitrate_setting_roundtrip_and_validation(client: TestClient) -> None:
+    try:
+        initial = _data(client.get("/api/settings"))
+        assert initial["defaults"]["mp3_bitrate_kbps"] == 64
+        assert initial["tunable"]["mp3_bitrate_kbps"] in {32, 64, 96, 128}
+        d = _data(client.put("/api/settings", json={"values": {"mp3_bitrate_kbps": 96}}))
+        assert d["tunable"]["mp3_bitrate_kbps"] == 96
+        bad = client.put("/api/settings", json={"values": {"mp3_bitrate_kbps": 48}})
+        assert bad.status_code == 400
+        assert _err(bad)["error_code"] == "INVALID_REQUEST"
+    finally:
+        _data(client.put("/api/settings", json={"values": {"mp3_bitrate_kbps": 64}}))
 
 
 def test_cancel_finished_task_reports_not_cancelled(client: TestClient, pid: str) -> None:
