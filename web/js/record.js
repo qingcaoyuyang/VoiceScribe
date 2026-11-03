@@ -22,6 +22,12 @@
 "use strict";
 
 import { VS, costVisible, toast, toastError, fmtClock, fmtSize, initChrome, qs } from "/js/api.js";
+import { openRecordingEditor } from "/js/record-editor.js";
+import {
+  buildWavBlob,
+  retainedRanges,
+  sliceChunksByRanges,
+} from "/js/record-trim.js";
 
 const TARGET_RATE = 16000;               // 流式识别只认 16k/16bit/单声道
 const FRAME_MS = 200;                    // 与后端 realtime_client.FRAME_MS 同口径
@@ -134,7 +140,9 @@ const S = {
   liveStatus: "off",    // off | connecting | active | reconnecting | failed
   level: 0,             // 麦克风电平（0~1，指数衰减）
   err: "",
-  panelShown: false,
+  editor: null,
+  editorChunks: [],
+  mp3BitrateKbps: 64,
   timer: null,
   tailGuard: null,
 };
@@ -380,7 +388,7 @@ const HINT = {
   paused: "已暂停（这期间不产生费用）。点「继续」接着录，前后文字会自动接上。",
   stopping: "正在收尾：等云端把最后一句定型，最多等 12 秒。",
   stopped: "录制已结束。下面选「保存为工程」或「丢弃」。",
-  saving: "正在保存成工程…",
+  saving: "正在保存确认后的录音…",
 };
 
 const LIVE_LABEL = {
@@ -427,13 +435,12 @@ function setPhase(phase) {
   byId("btn-pause").disabled = !(rec || paused);
   byId("btn-pause").textContent = paused ? "▶ 继续" : "⏸ 暂停";
   byId("btn-stop").disabled = !(rec || paused);
-  byId("btn-discard").disabled = !(rec || paused);
   byId("record-device").disabled = !(phase === "idle" || phase === "stopped");
   byId("btn-detect-device").disabled = !(phase === "idle" || phase === "stopped");
   byId("btn-live").disabled = ["starting", "stopping", "saving"].includes(phase);
-  const busy = phase === "saving";
-  byId("btn-save").disabled = busy;
-  byId("btn-cancel-save").disabled = busy;
+  const stopped = phase === "stopped";
+  byId("btn-review").disabled = !stopped;
+  byId("btn-discard-recording").disabled = !stopped;
   byId("rec-status").textContent = S.err ? S.err : HINT[phase] || "";
   byId("rec-status").style.color = S.err ? "var(--bad)" : "";
   renderLiveState();
@@ -861,7 +868,6 @@ async function begin() {
     return;
   }
   S.err = "";
-  S.panelShown = false;
   byId("save-panel").classList.add("hidden");
   setPhase("starting");
   try {
@@ -901,11 +907,6 @@ async function begin() {
     renderLiveState();
   }
   toast(S.liveStatus === "active" ? "开始录制：实时转写已连接" : "开始录制：仅录音，不连接实时转写", "ok", 2200);
-}
-
-/** 本会话有没有「上行断过」——决定保存面板要不要提示去文件转写补齐。 */
-function liveIncomplete() {
-  return S.captured > 0 && !!S.err;
 }
 
 async function pauseOrResume() {
@@ -952,6 +953,7 @@ async function stopRecording() {
 
 async function finishAfterHardwareStop() {
   if (S.phase !== "recording" && S.phase !== "paused") return;
+  setPhase("stopping");
   stopReconnect();
   S.liveIntent = false;
   disconnectLive();
@@ -974,28 +976,70 @@ function finishCaptureOnServer() {
 }
 
 async function showSavePanel() {
-  if (S.panelShown) return;
-  S.panelShown = true;
   if (S.tailGuard) { clearTimeout(S.tailGuard); S.tailGuard = null; }
   stopReconnect();
-  resumeSession();
   await flushPending();
   setPhase("stopped");
-  const sec = Math.round(S.captured / TARGET_RATE);
-  const name = defaultName();
-  byId("save-hint").textContent =
-    "录到 " + fmtClock(sec * 1000) + " 声音，保存后自动排队：转写（0.8 元/小时）→ 声纹认名 → 复核。" +
-    (liveIncomplete()
-      ? "　本次实时转写不完整（" + S.err + "）：保存后会由文件转写把整段音频重新转一遍，" +
-        "逐字稿不缺，就是没有实时文字的那几秒。"
-      : "");
-  byId("btn-save").disabled = sec < 1;
-  if (sec < 1) byId("save-hint").textContent = "这段没录到声音（不到 1 秒），不值得建工程。";
-  byId("save-panel").classList.remove("hidden");
-  byId("rec-target").textContent = S.savePid
-    ? "保存目标：已创建的工程（上次上传未完成，重试不会重复建工程）"
-    : S.pid ? "保存目标：当前工程" : "保存为「" + name + "」";
-  updateRetryButton();
+  if (!S.editorChunks.length) {
+    S.editorChunks = [
+      ...await loadChunks(S.sessionId),
+      ...S.pending,
+      ...S.chunks,
+    ];
+  }
+  if (!S.editorChunks.length) {
+    S.err = "录音分块读取失败：没有可保存的音频";
+    setPhase("stopped");
+    return;
+  }
+  S.captured = S.editorChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const durationMs = Math.round(S.captured / TARGET_RATE * 1000);
+  if (durationMs < 1000) {
+    S.err = "这段录音不到 1 秒，无法创建工程。";
+    setPhase("stopped");
+    return;
+  }
+  try {
+    const settings = await VS.settings();
+    const value = Number(settings.tunable?.mp3_bitrate_kbps || 64);
+    S.mp3BitrateKbps = [32, 64, 96, 128].includes(value) ? value : 64;
+  } catch (e) {
+    S.mp3BitrateKbps = 64;
+  }
+  try {
+    if (!S.editor) {
+      const sourceBlob = buildWavBlob(S.editorChunks);
+      S.editor = openRecordingEditor({
+        name: defaultName(),
+        durationMs,
+        sourceBlob,
+        mp3BitrateKbps: S.mp3BitrateKbps,
+        onConfirm: save,
+        onDiscard: async () => {
+          await reset();
+          toast("已丢弃这段录音", "info");
+        },
+        onClose: () => {
+          byId("save-panel").classList.remove("hidden");
+          byId("save-hint").textContent =
+            "录音草稿仍在浏览器中。继续听剪不会重复创建工程。";
+        },
+      });
+    }
+    S.editor.open();
+  } catch (e) {
+    S.editor = null;
+    S.err = "听剪编辑器加载失败，录音草稿仍在浏览器里：" +
+      String((e && e.message) || e);
+    setPhase("stopped");
+    byId("save-panel").classList.remove("hidden");
+    byId("save-hint").textContent = "可点“继续听剪”重试；草稿不会被删除。";
+    toastError(new Error(S.err));
+    return;
+  }
+  byId("live-panel").classList.add("hidden");
+  byId("rec-status").textContent =
+    "录音已结束。请试听、裁剪并确认格式；确认前不会创建工程。";
 }
 
 function defaultName() {
@@ -1005,23 +1049,14 @@ function defaultName() {
     " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
-/** 16k/16bit/单声道 WAV。用 Blob 分片拼装，避免再分配一份完整 ArrayBuffer。 */
-function buildWav(chunks = S.chunks) {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const header = new ArrayBuffer(44);
-  const v = new DataView(header);
-  const ascii = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
-  ascii(0, "RIFF"); v.setUint32(4, 36 + total * 2, true); ascii(8, "WAVE");
-  ascii(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, TARGET_RATE, true); v.setUint32(28, TARGET_RATE * 2, true);
-  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  ascii(36, "data"); v.setUint32(40, total * 2, true);
-  return new Blob([header, ...chunks], { type: "audio/wav" });
-}
+async function save(result) {
+  if (!S.captured) throw new Error("没有录到音频");
+  const keep = retainedRanges(result.model, Math.round(S.captured / TARGET_RATE * 1000));
+  const chunks = sliceChunksByRanges(S.editorChunks, keep, TARGET_RATE);
+  if (!chunks.length) throw new Error("裁剪后没有可保存的音频");
+  const keptMs = keep.reduce((sum, range) => sum + range.endMs - range.startMs, 0);
+  if (keptMs < 1000) throw new Error("裁剪后不足 1 秒，无法创建工程");
 
-async function save() {
-  if (!S.captured) { toast("没有录到音频", "error"); return; }
   setPhase("saving");
   const name = defaultName();
   try {
@@ -1034,29 +1069,34 @@ async function save() {
       S.savePid = pid;
       await saveSession({ savePid: pid, pid }).catch(() => {});
     }
-    const chunks = [...await loadChunks(S.sessionId), ...S.pending, ...S.chunks];
-    if (!chunks.length) throw new Error("录音分块读取失败：没有可保存的音频");
+    const wav = buildWavBlob(chunks);
     const fd = new FormData();
-    fd.append("file", new File([buildWav(chunks)], name + ".wav", { type: "audio/wav" }));
+    fd.append("file", new File([wav], name + ".wav", { type: "audio/wav" }));
+    fd.append("storage_format", result.format);
+    fd.append("mp3_bitrate_kbps", String(result.mp3BitrateKbps));
     const note = byId("save-hint");
-    note.textContent = "正在把录音上传到本机工程… 0%";
+    note.textContent = "正在把确认后的录音上传到本机工程… 0%";
     await VS.importAudio(pid, fd, {
-      timeoutMs: Math.max(120_000, Math.ceil(chunks.reduce((n, c) => n + c.length * 2, 0) / (256 * 1024)) * 1000),
+      timeoutMs: Math.max(120_000, Math.ceil(wav.size / (256 * 1024)) * 1000),
       onProgress: ({ ratio, loaded, total }) => {
-        note.textContent = "正在把录音上传到本机工程… " + (ratio === null
-          ? fmtSize(loaded)
-          : Math.round(ratio * 100) + "%（" + fmtSize(loaded) + " / " + fmtSize(total) + "）");
+        note.textContent = "正在把确认后的录音上传到本机工程… " +
+          (ratio === null ? fmtSize(loaded)
+            : Math.round(ratio * 100) + "%（" + fmtSize(loaded) + " / " + fmtSize(total) + "）");
       },
     });
     await clearSession().catch(() => {});
+    S.editor?.dispose();
+    S.editor = null;
     toast("已保存，正在排队处理", "ok");
     location.href = "/project.html?id=" + encodeURIComponent(pid);
   } catch (e) {
-    toastError(e);
-    byId("save-hint").textContent = S.savePid
-      ? "保存未完成，但工程已经建好；录音仍在浏览器里。点「保存」重试会复用该工程，不会重复创建。"
-      : "保存未完成；录音仍在浏览器里，可直接重试。";
+    S.editor?.setError(
+      S.savePid
+        ? "保存未完成，工程已创建；录音草稿仍在浏览器里。可原地重试，不会重复建工程。"
+        : "保存未完成；录音草稿仍在浏览器里，可原地重试。",
+    );
     setPhase("stopped");
+    throw e;
   }
 }
 
@@ -1079,7 +1119,9 @@ async function reset() {
   S.liveStatus = "off";
   S.level = 0;
   S.err = "";
-  S.panelShown = false;
+  S.editor?.dispose();
+  S.editor = null;
+  S.editorChunks = [];
   byId("save-panel").classList.add("hidden");
   setPhase("idle");
 }
@@ -1111,19 +1153,20 @@ function wire() {
   byId("btn-live").addEventListener("click", () => {
     setLiveIntent(!S.liveIntent);
   });
-  byId("btn-discard").addEventListener("click", () => {
-    if (!window.confirm("放弃这段录音？已经录到的内容会丢掉（云端已产生的费用不退）。")) return;
-    void reset().then(() => toast("已放弃这段录音", "info"));
+  byId("btn-review").addEventListener("click", () => {
+    if (S.editor) S.editor.open();
+    else void showSavePanel();
   });
-  byId("btn-cancel-save").addEventListener("click", () => {
-    if (!window.confirm("丢弃这段录音？已经录到的内容会丢掉。")) return;
-    void reset();
+  byId("btn-discard-recording").addEventListener("click", () => {
+    if (!window.confirm("丢弃这段录音？本地录音草稿会被删除。")) return;
+    void reset().then(() => toast("已丢弃这段录音", "info"));
   });
-  byId("btn-save").addEventListener("click", () => { void save(); });
   // 录到一半关页面 = 白录，拦一下（浏览器只允许弹自己的确认框）
   window.addEventListener("beforeunload", (e) => {
-    if (S.phase === "recording" || S.phase === "paused" || S.phase === "stopping" ||
-        (S.phase === "stopped" && S.captured > 0)) {
+    if (S.captured > 0 && (
+      S.phase === "recording" || S.phase === "paused" || S.phase === "stopping"
+      || S.phase === "stopped" || S.phase === "saving"
+    )) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -1170,23 +1213,16 @@ async function restorePendingSession() {
     S.savePid = pending.savePid || "";
     S.pid = pending.pid || S.pid;
     S.captured = chunks.reduce((n, c) => n + c.length, 0);
-    // 旧版本可能把分块放在内存数组里；恢复后只把它作为上传来源，不常驻渲染。
     S.chunks = [];
     S.pending = [];
+    S.editorChunks = chunks;
+    S.editor = null;
     S.phase = "stopped";
     setPhase("stopped");
-    const when = pending.updatedAt ? new Date(pending.updatedAt).toLocaleString() : "上次";
-    byId("rec-status").textContent =
-      "检测到一段未保存的录音（" + when + "，约 " + fmtClock(S.captured / TARGET_RATE * 1000) +
-      "）。可点「保存为工程」继续，或点「丢弃这段录音」。";
-    byId("save-hint").textContent =
-      "浏览器本地已保留完整录音分块；保存失败可重试" +
-      (S.savePid ? "，重试会复用已创建的工程。" : "。");
     byId("save-panel").classList.remove("hidden");
-    byId("btn-save").disabled = false;
-    byId("rec-target").textContent = S.savePid
-      ? "保存目标：已创建的工程（恢复会话）"
-      : (S.pid ? "保存目标：当前工程（恢复会话）" : "保存为「" + defaultName() + "」（恢复会话）");
+    byId("save-hint").textContent =
+      "检测到一段未保存录音。先听剪确认，之后才会创建工程。";
+    void showSavePanel();
   } catch {
     /* IndexedDB 不可用：按正常空闲页启动，不挡住录音 */
   }

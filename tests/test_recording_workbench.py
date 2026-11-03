@@ -122,3 +122,38 @@ def test_editor_never_creates_project_by_itself() -> None:
     assert "createEmptyProject" not in js
     assert "importAudio" not in js
     assert "onConfirm" in js
+
+
+def test_record_flow_uses_trim_editor_before_creating_project() -> None:
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    assert 'from "/js/record-editor.js"' in js
+    assert 'from "/js/record-trim.js"' in js
+    assert "openRecordingEditor({" in js
+    show = js.split("async function showSavePanel()", 1)[1].split(
+        "function defaultName()", 1
+    )[0]
+    assert "loadChunks(" in show
+    assert "buildWavBlob(" in show
+    assert "createEmptyProject(" not in show
+    assert "importAudio(" not in show
+
+
+def test_save_sends_selected_format_and_keeps_draft_on_failure() -> None:
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    save = js.split("async function save(result)", 1)[1].split("async function reset()", 1)[0]
+    assert 'fd.append("storage_format", result.format);' in save
+    assert 'fd.append("mp3_bitrate_kbps", String(result.mp3BitrateKbps));' in save
+    assert "sliceChunksByRanges(" in save
+    assert "buildWavBlob(" in save
+    assert "await clearSession().catch(() => {});" in save
+    assert "S.editor?.setError(" in save
+
+
+def test_recovery_enters_trim_editor_before_save() -> None:
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    restore = js.split("async function restorePendingSession()", 1)[1].split(
+        "wire();", 1
+    )[0]
+    assert "void showSavePanel();" in restore
+    assert "createEmptyProject(" not in restore
+    assert "importAudio(" not in restore

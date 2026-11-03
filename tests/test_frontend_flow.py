@@ -577,7 +577,7 @@ def test_record_target_chunk_recovery_and_save_retry_contract() -> None:
     assert "async function restorePendingSession()" in record
     assert "S.savePid = pending.savePid || \"\"" in record
 
-    save_body = record.split("async function save()", 1)[1].split(
+    save_body = record.split("async function save(result)", 1)[1].split(
         "async function reset()", 1
     )[0]
     assert "let pid = S.savePid || S.pid;" in save_body
@@ -587,9 +587,11 @@ def test_record_target_chunk_recovery_and_save_retry_contract() -> None:
     panel_body = record.split("async function showSavePanel()", 1)[1].split(
         "function defaultName()", 1
     )[0]
-    assert panel_body.count("resumeSession();") == 1, (
-        "保存面板只能归档一次实时文本；连续调用会把同一段字重复拼进 baseText"
-    )
+    assert "openRecordingEditor({" in panel_body
+    assert "resumeSession();" not in panel_body, "实时预览文字不进入正式保存链路"
+    assert 'byId("btn-review").addEventListener("click"' in record
+    assert 'byId("btn-discard-recording").addEventListener("click"' in record
+    assert "S.editor = openRecordingEditor({" in record
 
 
 def test_recording_db_self_heals_missing_object_stores() -> None:
