@@ -73,6 +73,13 @@ const FIELDS = [
       ["es", "西班牙语 Español"], ["ru", "俄语 Русский"], ["pt", "葡萄牙语 Português"],
       ["it", "意大利语 Italiano"], ["ar", "阿拉伯语 العربية"]],
     hint: "在工程页第一次点「开启双语」时预选的语言。默认英语；不影响已经开启的工程。" },
+  { key: "mp3_bitrate_kbps", label: "录音 MP3 码率", type: "select",
+    options: [["32", "32 kbps（体积最小，复杂语音质量下降明显）"],
+      ["64", "64 kbps（默认）"],
+      ["96", "96 kbps（更稳妥）"],
+      ["128", "128 kbps（体积更大）"]],
+    hint: "只在录制结束后选择 MP3 时使用；默认 64 kbps。只影响之后生成的新工程，已有工程不会重新编码。",
+    effect: "next_task" },
   { key: "keep_minimal_slices", label: "只保留必要切片", type: "bool",
     hint: "开启后才允许「立即清理」删掉老工程里的派生文件（旧逐句切片 / 波形缓存 / 旧归一化音频）。默认关；关着时清理按钮会被后端直接拒绝。" },
   { key: "disk_warn_gb", label: "磁盘告警阈值（GB）", type: "float", step: "1", min: 0, max: 10000,
@@ -160,6 +167,7 @@ const GROUPS = [
     { keys: ["monthly_budget_yuan"] },
   ] },
   { form: "form-storage", group: "storage", blocks: [
+    { title: "录音与音频", keys: ["mp3_bitrate_kbps"] },
     { keys: ["keep_minimal_slices", "disk_warn_gb"] },
   ] },
 ];

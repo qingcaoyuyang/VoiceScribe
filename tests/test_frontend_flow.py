@@ -1262,3 +1262,11 @@ def test_project_list_toolbar_is_one_row_with_tag_view() -> None:
     assert "恢复自动配色" in js, "要能一键交回自动配色"
     assert 'applyColor(t, "")' in js, "「自动配色」走的是「传空色值给后端重算」这条路"
     assert "await VS.patchProjectTag(t.id, { color })" in js, "改色要真的调后端并落库"
+
+
+def test_settings_exposes_recording_mp3_bitrate() -> None:
+    source = (WEB / "js" / "settings.js").read_text(encoding="utf-8")
+    assert 'key: "mp3_bitrate_kbps"' in source
+    assert '"32"' in source and '"64"' in source and '"96"' in source and '"128"' in source
+    assert "默认 64" in source
+    assert 'keys: ["mp3_bitrate_kbps"]' in source
