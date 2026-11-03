@@ -29,7 +29,8 @@ PAGES = [
 ]
 JS_FILES = ["api.js", "theme.js", "list.js", "project.js", "settings.js", "speakers.js",
             "player.js", "progress.js", "transcript.js", "annotate.js",
-            "undo.js", "glossary.js", "record.js", "match_ui.js", "promptedit.js",
+            "undo.js", "glossary.js", "record.js", "record-trim.js", "record-editor.js",
+            "match_ui.js", "promptedit.js",
             "taskdock.js", "knowledge.js", "commandpalette.js", "graph.js"]
 
 
