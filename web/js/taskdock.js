@@ -7,7 +7,7 @@
  */
 "use strict";
 
-import { VS, el, fmtDur, toast, toastError } from "./api.js";
+import { VS, dialog, el, fmtDur, toast, toastError } from "./api.js";
 
 const POLL_MS = 2500;
 const KIND_LABEL = {
@@ -86,6 +86,7 @@ export function initTaskDock() {
   const body = el("div", { class: "taskdock-body", id: "taskdock-body" });
   const runningCount = el("b", { text: "0" });
   const historyCount = el("b", { text: "0" });
+  const pendingCount = el("b", { text: "0" });
   const tabRunning = el("button", {
     class: "taskdock-tab active", type: "button", role: "tab",
     "aria-selected": "true", "data-tab": "running",
@@ -94,9 +95,13 @@ export function initTaskDock() {
     class: "taskdock-tab", type: "button", role: "tab",
     "aria-selected": "false", "data-tab": "history",
   }, [el("span", { text: "最近记录" }), historyCount]);
+  const tabPending = el("button", {
+    class: "taskdock-tab", type: "button", role: "tab",
+    "aria-selected": "false", "data-tab": "pending",
+  }, [el("span", { text: "待生成" }), pendingCount]);
   const tabs = el("div", {
     class: "taskdock-tabs", role: "tablist", "aria-label": "后台任务视图",
-  }, [tabRunning, tabHistory]);
+  }, [tabRunning, tabPending, tabHistory]);
   const close = el("button", {
     class: "modal-close taskdock-close", type: "button", "aria-label": "关闭后台任务",
     text: "✕",
@@ -123,6 +128,7 @@ export function initTaskDock() {
   const state = {
     open: false,
     items: [],
+    pending: null,
     tab: "running",
     failuresSeen: new Set(),
     firstSnapshot: true,
@@ -154,12 +160,14 @@ export function initTaskDock() {
 
   function paintButton(items) {
     const running = items.filter(isRunning);
+    const pending = Number(state.pending && state.pending.summary
+      ? state.pending.summary.total : 0);
     const pct = running.length
       ? Math.round(running.reduce((sum, t) => sum + Number(t.progress || 0), 0) / running.length * 100)
       : 0;
     const label = running.length
       ? `后台任务 ${running.length} · ${pct}%`
-      : "后台任务 · 空闲";
+      : pending ? `待生成 · ${pending}` : "后台任务 · 空闲";
     const labelNode = button.querySelector(".taskdock-button-text");
     if (labelNode.textContent !== label) labelNode.textContent = label;
     const meter = button.querySelector(".taskdock-meter > i");
@@ -167,11 +175,16 @@ export function initTaskDock() {
     if (meter.style.width !== width) meter.style.width = width;
     button.title = running.length
       ? `${running.length} 项后台任务运行中，平均 ${pct}%。点击查看阶段与详情`
-      : "当前没有运行中的后台任务，点击可查看最近记录";
+      : pending
+        ? `${pending} 项纪要/画像等待确认生成，点击查看来源与费用`
+        : "当前没有运行中的后台任务，点击可查看最近记录";
     button.classList.toggle("meter-active", running.length > 0);
-    button.classList.toggle("idle", running.length === 0);
+    button.classList.toggle("idle", running.length === 0 && pending === 0);
     button.classList.toggle("running", running.length > 0);
-    count.textContent = running.length ? `${running.length} 项运行中` : "空闲";
+    button.classList.toggle("has-pending", running.length === 0 && pending > 0);
+    count.textContent = running.length
+      ? `${running.length} 项运行中`
+      : pending ? `${pending} 项待生成` : "空闲";
   }
 
   function actionRow(task) {
@@ -294,17 +307,218 @@ export function initTaskDock() {
     }
   }
 
+  function moneyRange(item) {
+    const cost = item && item.cost;
+    if (!cost) return "费用待配置";
+    if (!cost.priced) return "Provider 未填单价";
+    return `预计 ¥${Number(cost.est_cost_yuan || 0).toFixed(3)}–¥${Number(cost.est_cost_max_yuan || 0).toFixed(3)}`;
+  }
+
+  function sourceProjects(item) {
+    const rows = Array.isArray(item.source_projects) ? item.source_projects : [];
+    const host = el("div", { class: "taskdock-source-list" });
+    for (const source of rows) {
+      host.appendChild(el("a", {
+        class: "taskdock-source",
+        href: `/project.html?id=${encodeURIComponent(source.project_id)}`,
+        title: "打开这个来源工程",
+      }, [
+        el("span", { text: source.name || source.project_id }),
+        el("span", { class: "muted", text: ` · ${Number(source.sentences || 0)} 句` }),
+        source.is_new ? el("span", { class: "tag candidate", text: "新" }) : null,
+      ]));
+    }
+    return host;
+  }
+
+  async function generateOne(item, button) {
+    if (!item.eligible) {
+      toast(item.disabled_reason || "当前任务不可生成", "info");
+      return;
+    }
+    if (button) button.disabled = true;
+    try {
+      if (item.kind === "notes") {
+        await VS.createNote(item.project_id, {});
+      } else if (item.kind === "profile") {
+        await VS.createProfile(item.speaker_id, {});
+      } else {
+        throw new Error("未知待生成任务类型");
+      }
+      toast(`${item.kind_label}「${item.title}」已确认生成`, "ok");
+      await refresh();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function showBatchResult(results) {
+    const ok = results.filter((row) => row.ok);
+    const failed = results.filter((row) => !row.ok);
+    const body = el("div");
+    body.appendChild(el("p", {
+      text: failingText(ok.length, failed.length),
+    }));
+    const list = el("div", { class: "taskdock-result-list" });
+    for (const row of results) {
+      list.appendChild(el("div", {
+        class: "taskdock-result " + (row.ok ? "ok" : "failed"),
+      }, [
+        el("strong", { text: row.item.kind_label }),
+        el("span", { text: " · " + row.item.title }),
+        el("div", { class: "small muted", text: row.ok ? "已进入后台队列" : (row.message || "生成失败") }),
+      ]));
+    }
+    body.appendChild(list);
+    const d = dialog("一键生成结果", body, {
+      wide: true,
+      footer: [el("button", { class: "btn primary", text: "知道了", onclick: () => d.close() })],
+    });
+  }
+
+  function failingText(okCount, failedCount) {
+    if (!failedCount) return `已成功确认生成 ${okCount} 项。`;
+    if (!okCount) return `全部 ${failedCount} 项都没有成功，请查看逐项原因后重试。`;
+    return `部分失败：成功 ${okCount} 项，失败 ${failedCount} 项。成功项已在后台运行，失败项可按原因重试。`;
+  }
+
+  async function generateAll(data, button) {
+    const eligible = data.items.filter((item) => item.eligible && item.cost);
+    const skipped = data.items.filter((item) => !item.eligible || !item.cost);
+    if (!eligible.length) {
+      toast("当前没有可生成的任务；先处理 Provider 或不可生成原因", "info");
+      return;
+    }
+    const providerText = data.provider
+      ? `${data.provider.name} / ${data.provider.model}`
+      : "未配置";
+    const itemLines = eligible.map((item, idx) =>
+      `${idx + 1}. ${item.kind_label}｜${item.title}｜${moneyRange(item)}`);
+    const skipText = skipped.length
+      ? `\n\n将跳过 ${skipped.length} 项：\n` + skipped.map((item) =>
+        `- ${item.kind_label}｜${item.title}：${item.disabled_reason || "缺少费用信息"}`).join("\n")
+      : "";
+    const total = `预计合计 ¥${Number(data.summary.est_cost_yuan || 0).toFixed(3)}`
+      + `–¥${Number(data.summary.est_cost_max_yuan || 0).toFixed(3)}`;
+    const msg = `将使用 Provider：${providerText}\n${total}\n\n` + itemLines.join("\n") + skipText
+      + "\n\n确认后逐项进入现有后台队列；部分失败不会隐藏成功项。";
+    if (!window.confirm(msg)) return;
+    if (button) button.disabled = true;
+    const results = [];
+    for (const item of eligible) {
+      try {
+        if (item.kind === "notes") await VS.createNote(item.project_id, {});
+        else if (item.kind === "profile") await VS.createProfile(item.speaker_id, {});
+        else throw new Error("未知待生成任务类型");
+        results.push({ item, ok: true });
+      } catch (err) {
+        results.push({
+          item,
+          ok: false,
+          message: err && err.message ? err.message : String(err),
+        });
+      }
+    }
+    try {
+      await refresh();
+      showBatchResult(results);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function pendingCard(item, data, generateAllButton) {
+    const disabled = !item.eligible;
+    const btn = el("button", {
+      class: "btn xs primary", type: "button", text: "确认生成", disabled,
+      title: disabled ? (item.disabled_reason || "当前不可生成") : "确认后进入后台队列",
+    });
+    btn.addEventListener("click", () => generateOne(item, btn));
+    return el("section", { class: "taskdock-pending-card" }, [
+      el("div", { class: "taskdock-pending-head" }, [
+        el("span", { class: "taskdock-kind", text: item.kind === "notes" ? "记" : "人" }),
+        el("div", { class: "grow" }, [
+          el("strong", { text: item.title }),
+          el("div", { class: "small muted", text: item.reason || "" }),
+        ]),
+        el("span", { class: "tag " + (disabled ? "candidate" : "auto"),
+          text: disabled ? "不可生成" : "待确认" }),
+      ]),
+      el("div", { class: "taskdock-pending-meta" }, [
+        el("span", { text: item.sentences ? `${item.sentences} 句语料` : "" }),
+        el("span", { text: moneyRange(item) }),
+        el("span", { text: `Provider：${data.provider ? data.provider.name : "未配置"}` }),
+      ]),
+      el("div", { class: "taskdock-source-label", text: "来源工程" }),
+      sourceProjects(item),
+      item.disabled_reason ? el("div", { class: "small taskdock-disabled",
+        text: item.disabled_reason }) : null,
+      el("div", { class: "taskdock-pending-actions" }, [
+        el("a", {
+          class: "btn xs ghost",
+          href: item.kind === "profile"
+            ? `/speakers.html?profile=${encodeURIComponent(item.speaker_id)}`
+            : `/project.html?id=${encodeURIComponent(item.project_id)}`,
+          text: item.kind === "profile" ? "查看人物" : "查看工程",
+        }),
+        el("span", { style: { flex: "1" } }),
+        btn,
+      ]),
+    ]);
+  }
+
+  function renderPending(data) {
+    body.removeAttribute("data-empty-state");
+    const items = Array.isArray(data.items) ? data.items : [];
+    const summary = data.summary || {};
+    if (!items.length) {
+      body.replaceChildren(el("div", { class: "taskdock-empty" }, [
+        el("div", { class: "taskdock-empty-icon", text: "✓" }),
+        el("strong", { text: "没有待生成的纪要和画像" }),
+        el("span", { class: "small muted",
+          text: "工程完成、画像有新语料或生成失败时，会在这里等用户确认，不会自动扣费。" }),
+      ]));
+      return;
+    }
+    const eligibleCount = Number(summary.eligible || 0);
+    const head = el("div", { class: "taskdock-pending-toolbar" }, [
+      el("div", { class: "grow" }, [
+        el("strong", { text: `待生成 · ${items.length} 项` }),
+        el("div", { class: "small muted",
+          text: `可生成 ${eligibleCount} 项 · 预计 ¥${Number(summary.est_cost_yuan || 0).toFixed(3)}`
+            + `–¥${Number(summary.est_cost_max_yuan || 0).toFixed(3)}`
+            + ` · ${data.provider ? data.provider.name : "未配置 Provider"}` }),
+      ]),
+    ]);
+    const all = el("button", {
+      class: "btn sm primary", type: "button", text: "一键生成全部",
+      disabled: eligibleCount === 0,
+    });
+    all.addEventListener("click", () => generateAll(data, all));
+    head.appendChild(all);
+    const cards = items.map((item) => pendingCard(item, data, all));
+    body.replaceChildren(head, ...cards);
+  }
+
   function switchTab(tab) {
-    state.tab = tab === "history" ? "history" : "running";
+    state.tab = tab === "history" || tab === "pending" ? tab : "running";
     render();
   }
   tabRunning.addEventListener("click", () => switchTab("running"));
+  tabPending.addEventListener("click", () => switchTab("pending"));
   tabHistory.addEventListener("click", () => switchTab("history"));
 
   function renderTabs(running, history) {
+    const pending = Number(state.pending && state.pending.summary
+      ? state.pending.summary.total : 0);
     runningCount.textContent = String(running.length);
     historyCount.textContent = String(history.length);
-    for (const [tab, node] of [["running", tabRunning], ["history", tabHistory]]) {
+    pendingCount.textContent = String(pending);
+    for (const [tab, node] of [
+      ["running", tabRunning], ["pending", tabPending], ["history", tabHistory],
+    ]) {
       const active = state.tab === tab;
       node.classList.toggle("active", active);
       node.setAttribute("aria-selected", active ? "true" : "false");
@@ -364,6 +578,15 @@ export function initTaskDock() {
     const history = state.items.filter((task) => !isRunning(task));
     paintButton(state.items);
     renderTabs(running, history);
+    if (state.tab === "pending") {
+      const data = state.pending || { items: [], summary: {}, provider: null };
+      const total = Number(data.summary && data.summary.total ? data.summary.total : 0);
+      summary.textContent = total
+        ? `${total} 项待生成 · 只有你确认后才会调用模型计费`
+        : "没有等待确认的纪要或画像";
+      renderPending(data);
+      return;
+    }
     const visible = state.tab === "history" ? history : running;
     if (state.tab === "history") {
       summary.textContent = history.length
@@ -377,6 +600,9 @@ export function initTaskDock() {
         ? `${running.length} 项运行中 · 平均 ${avg}%`
         : "当前没有运行中的任务";
     }
+    for (const node of body.querySelectorAll(
+      ":scope > .taskdock-pending-toolbar, :scope > .taskdock-pending-card",
+    )) node.remove();
     if (!visible.length) renderEmpty(state.tab, history);
     else syncCards(visible);
   }
@@ -408,10 +634,19 @@ export function initTaskDock() {
     if (state.busy) return;
     state.busy = true;
     try {
-      const data = await VS.activeTasks();
-      state.items = Array.isArray(data.items) ? data.items : [];
-      noteNewFailures(state.items);
-      pruneCardViews(state.items);
+      const [activeResult, pendingResult] = await Promise.allSettled([
+        VS.activeTasks(),
+        VS.pendingGeneration(),
+      ]);
+      if (activeResult.status === "fulfilled") {
+        const data = activeResult.value;
+        state.items = Array.isArray(data.items) ? data.items : [];
+        noteNewFailures(state.items);
+        pruneCardViews(state.items);
+      }
+      if (pendingResult.status === "fulfilled") {
+        state.pending = pendingResult.value || { items: [], summary: {}, provider: null };
+      }
       render();
     } catch {
       // 服务短暂不可用时保留上次内容；健康灯会独立报告服务状态。

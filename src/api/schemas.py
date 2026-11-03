@@ -252,6 +252,7 @@ class GroupSplitBody(BaseModel):
     """POST /api/speakers/groups/{pid}/{raw}/split：把某组的部分句子拆成新编号。"""
 
     uids: list[str] | None = None
+    relabel: bool = True
 
 
 class UttEnrollBody(BaseModel):

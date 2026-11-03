@@ -91,13 +91,13 @@ const FIELDS = [
     editor: true,
     hint: "同一份逐字稿、同一次生成里的第二份产物：只要会议基本信息 / 会议结论 / 核心内容 / 待办事项（最明确的几项），正文 300~600 字。留空用内置默认；留空不影响详细纪要。" },
   // ---- S8a 新增 ----
-  { key: "auto_notes", label: "处理完成自动整理纪要", type: "bool",
-    hint: "上传/导入/录制的音频跑完 8 阶段后，自动用默认 Provider 生成一份会议纪要（按你的 token 计费）。没配 Provider 则静默跳过。默认开；想省钱或只要逐字稿可关。" },
+  { key: "auto_notes", label: "新会议自动加入待生成纪要", type: "bool",
+    hint: "音频跑完后只把会议纪要放进后台任务坞的「待生成」，不会调用模型、不会计费。你查看来源工程与费用区间并点「确认生成」后才开始。默认开。" },
   // ---- S7-new2 新增（人物画像的长期积累）----
-  { key: "profile_auto_update", label: "工程定稿后自动更新人物画像", type: "bool",
-    hint: "工程认完声纹、状态变成「已定稿」时，自动把这场里涉及到的、**已经有画像**的人的画像重算一版（按 token 计费）。选这个时机是因为定稿后声音归属才稳定，之前重算等于白花钱。默认开。" },
-  { key: "profile_auto_create", label: "定稿时连没画像的人也自动建档", type: "bool",
-    hint: "开启后，定稿的工程里如果有人还没做过画像，也会自动生成一份 —— 花更多钱，但画像库会自动长大。默认关：不确定要不要给每个人做人格分析时，先在声纹库点「一键补跑历史」。语料不足（<180 秒或 <20 句）的人一律不调用模型。" },
+  { key: "profile_auto_update", label: "新语料自动加入待生成画像", type: "bool",
+    hint: "工程定稿后，把已有画像但出现新工程/新语料的人加入「待生成」。不会自动重算，也不会计费；确认时才汇总全部来源工程生成新版。" },
+  { key: "profile_auto_create", label: "没有画像的人自动加入待生成", type: "bool",
+    hint: "定稿工程里尚未生成画像的确认人物会进入待生成清单。语料不足（<180 秒或 <20 句）时只显示原因、不提供生成；任何模型调用都要你确认。" },
 ];
 
 const EFFECT_LABEL = {
@@ -115,9 +115,9 @@ const FIELD_EFFECTS = {
   llm_calls_keep: "next_task",
   notes_prompt_template: "next_task",
   notes_brief_prompt_template: "next_task",
-  auto_notes: "next_task",
-  profile_auto_update: "next_task",
-  profile_auto_create: "next_task",
+  auto_notes: "immediate",
+  profile_auto_update: "immediate",
+  profile_auto_create: "immediate",
 };
 for (const field of FIELDS) field.effect ||= FIELD_EFFECTS[field.key] || "immediate";
 

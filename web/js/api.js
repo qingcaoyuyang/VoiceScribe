@@ -300,9 +300,10 @@ export const VS = {
   separationReport: (pid) => api.get(`/api/projects/${pid}/separation-report`),
   /** 并组：a、b 是本录音内的 speaker_raw 编号（不是声纹库 id）。 */
   groupMerge: (pid, a, b) => api.post(`/api/speakers/groups/${pid}/merge`, { a, b }),
-  /** 拆组：uids 为空则后端现算 2-means 建议；uids 是被拆出去那一侧。 */
-  groupSplit: (pid, raw, uids) =>
-    api.post(`/api/speakers/groups/${pid}/${raw}/split`, uids ? { uids } : {}),
+  /** 拆组：uids 为空则后端现算 2-means 建议；relabel=false 时新组保持未认名。 */
+  groupSplit: (pid, raw, uids, relabel = true) =>
+    api.post(`/api/speakers/groups/${pid}/${raw}/split`,
+      uids ? { uids, relabel } : { relabel }),
   /** 把一组里「还没认名」的句子整体独立成新编号（收尾 AB 混组：撤销认名后找不到「说话人2」）。
    *  只搬未认名的句子，已认名的一律不动；新组 corrected=0，后续仍可重认/建档。 */
   detachUnnamed: (pid, raw) =>
@@ -361,6 +362,8 @@ export const VS = {
 
   progress: (pid) => api.get(`/api/projects/${pid}/progress`),
   activeTasks: () => api.get("/api/tasks/active"),
+  /** 纪要/画像待生成清单：只读推导，不会自行创建付费任务。 */
+  pendingGeneration: () => api.get("/api/tasks/pending"),
   task: (tid) => api.get(`/api/tasks/${tid}`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),
   cancelTask: (tid) => api.post(`/api/tasks/${tid}/cancel`, {}),

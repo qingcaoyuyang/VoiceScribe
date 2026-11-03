@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from src.api.schemas import ok, vs
 from src.constants import TaskKind, TaskStatus
 from src.logging_setup import get_logger
+from src.pending_generation import pending_generation
 from src.pipeline.errors import ProjectNotFound, TaskNotFound
 from src.storage import repo_projects
 
@@ -71,6 +72,13 @@ async def active_tasks(request: Request) -> dict[str, Any]:
         "running": running,
         "queue_size": st.orchestrator.snapshot_all()["queue_size"],
     })
+
+
+@router.get("/api/tasks/pending")
+async def get_pending_tasks(request: Request) -> dict[str, Any]:
+    """待生成摘要：纯只读，用户确认前不创建任何付费作业。"""
+
+    return ok(pending_generation(vs(request).settings))
 
 
 @router.get("/api/tasks/{tid}")

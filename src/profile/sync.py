@@ -19,7 +19,7 @@ from src.constants import TaskKind
 from src.logging_setup import get_logger
 from src.profile import runner as profile_runner
 from src.profile import stats
-from src.storage import repo_llm, repo_profiles, repo_projects, repo_speakers, repo_utterances
+from src.storage import repo_profiles, repo_projects, repo_speakers, repo_utterances
 
 log = get_logger(__name__)
 
@@ -231,6 +231,52 @@ def overview(*, include_archived: bool = False) -> dict[str, Any]:
     }
 
 
+def profile_candidates() -> list[dict[str, Any]]:
+    """待生成画像候选：把每个人的全部来源工程一次算清，纯读、零费用。
+
+    任务坞必须让用户看到“这个人来自哪几场会议”再决定是否生成；只给总数不够，
+    因为同一人的旧画像可能已覆盖部分工程，只有新工程才是本次要确认的范围。
+    """
+
+    items: list[dict[str, Any]] = []
+    for sp in repo_speakers.list_speakers(include_archived=False):
+        cov = coverage(sp.id)
+        state = profile_state(sp.id, cov=cov)
+        if state["state"] not in ("missing", "stale", "failed"):
+            continue
+        new_ids = {
+            str(p.get("project_id"))
+            for p in state.get("new_projects") or []
+            if isinstance(p, dict)
+        }
+        sources: list[dict[str, Any]] = []
+        for pid in cov["project_ids"]:
+            proj = repo_projects.get_project(pid)
+            sources.append({
+                "project_id": pid,
+                "name": str(proj.name) if proj and proj.name else pid,
+                "sentences": int(cov["per_project"].get(pid, 0)),
+                "seconds": round(int(cov["ms_per_project"].get(pid, 0)) / 1000),
+                "is_new": state["state"] == "missing" or pid in new_ids,
+            })
+        items.append({
+            "speaker_id": sp.id,
+            "name": str(sp.name),
+            "color": sp.color,
+            "state": state["state"],
+            "reason": state.get("reason") or STATE_LABEL.get(state["state"], state["state"]),
+            "sentences": int(state.get("sentences") or 0),
+            "seconds": int(state.get("seconds") or 0),
+            "chars": int(state.get("chars") or 0),
+            "enough": bool(state.get("enough")),
+            "source_projects": sources,
+            "new_project_ids": sorted(new_ids),
+        })
+    order = {"failed": 0, "stale": 1, "missing": 2}
+    items.sort(key=lambda x: (order.get(str(x["state"]), 9), -int(x["sentences"]), x["name"]))
+    return items
+
+
 async def enqueue_profile(st: Any, sid: str, *, provider_id: str | None = None) -> str | None:
     """给一个人排一次画像作业。有语料门槛与「已在跑」双重闸门 → 返回 task_id，否则 None。
 
@@ -297,13 +343,42 @@ async def batch(st: Any, *, scope: str = "needs_work", provider_id: str | None =
             "enqueued_count": len(enqueued), "skipped_count": len(skipped)}
 
 
+def estimate_profile_cost(state: dict[str, Any], settings: Any, provider: Any) -> dict[str, Any]:
+    """按单个人当前语料量估算画像成本；任务坞与批量预演共用同一口径。"""
+
+    from src.llm.cost import compute_cost_yuan
+
+    chars = int(state.get("chars") or 0)
+    chunks = max(1, (chars + settings.notes_chunk_chars - 1) // settings.notes_chunk_chars)
+    calls_lo = chunks + 1 if chunks > 1 else 1
+    calls_hi = calls_lo * 2
+    prompt_tokens = max(1, int(chars / 1.6)) + 900
+    lo = compute_cost_yuan(
+        prompt_tokens=prompt_tokens * calls_lo,
+        completion_tokens=1800 * calls_lo,
+        price_in=provider.price_in,
+        price_out=provider.price_out,
+    )
+    hi = compute_cost_yuan(
+        prompt_tokens=prompt_tokens * calls_hi,
+        completion_tokens=1800 * calls_hi,
+        price_in=provider.price_in,
+        price_out=provider.price_out,
+    )
+    return {
+        "est_cost_yuan": lo,
+        "est_cost_max_yuan": hi,
+        "est_calls": [calls_lo, calls_hi],
+        "priced": bool(provider.price_in or provider.price_out),
+    }
+
+
 def estimate_batch(
     st: Any, *, scope: str = "needs_work", provider_id: str | None = None
 ) -> dict[str, Any]:
     """批量补跑的**入队前**费用预览：不写库、不排队、不调用模型。"""
 
     from src.llm import registry as llm_registry
-    from src.llm.cost import compute_cost_yuan
 
     want = {"needs_work": ("missing", "stale", "failed"),
             "missing": ("missing",),
@@ -324,25 +399,13 @@ def estimate_batch(
                           "skip": state.get("reason") or "语料不足"})
             continue
         # 画像与纪要共用分段阈值；每段一次 map + 一次 reduce，另留一次重试余量。
-        chars = int(state.get("chars") or 0)
-        chunks = max(1, (chars + st.settings.notes_chunk_chars - 1)
-                     // st.settings.notes_chunk_chars)
-        calls_lo = chunks + 1 if chunks > 1 else 1
-        calls_hi = calls_lo * 2
-        prompt_tokens = max(1, int(chars / 1.6)) + 900
-        lo = compute_cost_yuan(
-            prompt_tokens=prompt_tokens * calls_lo, completion_tokens=1800 * calls_lo,
-            price_in=provider.price_in, price_out=provider.price_out,
-        )
-        hi = compute_cost_yuan(
-            prompt_tokens=prompt_tokens * calls_hi, completion_tokens=1800 * calls_hi,
-            price_in=provider.price_in, price_out=provider.price_out,
-        )
+        cost = estimate_profile_cost(state, st.settings, provider)
+        lo = float(cost["est_cost_yuan"])
+        hi = float(cost["est_cost_max_yuan"])
         total_lo += lo
         total_hi += hi
         items.append({"speaker_id": sp.id, "name": str(sp.name),
-                      "est_cost_yuan": lo, "est_cost_max_yuan": hi,
-                      "est_calls": [calls_lo, calls_hi]})
+                      **cost})
     return {
         "items": items,
         "eligible": sum(1 for x in items if "est_cost_yuan" in x),
@@ -356,63 +419,29 @@ def estimate_batch(
     }
 
 
-def _speakers_in_project(pid: str) -> list[str]:
-    """这个工程里所有「已认名到某个声纹档案」的人（去重）。"""
-
-    seen: list[str] = []
-    for r in repo_utterances.all_by_project(pid):
-        sid = str(r.speaker_id or "")
-        if sid and sid not in seen:
-            seen.append(sid)
-    return seen
-
-
 async def on_project_finalized(st: Any, pid: str) -> dict[str, Any]:
-    """工程定稿（声纹认完了）→ 把它涉及的每个人的画像排队刷新。
+    """工程定稿后只刷新“待生成”视图，不再自动调用模型。
 
-    为什么选「定稿」这个时机：认名还在来回改的时候重算，语料下一秒就变了，钱等于白花；
-    定稿意味着这一场的声音归属已经稳定，正好并进画像。
-
-    两道开关（设置页可关）：profile_auto_update 更新已有画像的人；
-    profile_auto_create 连没有画像的人也一起建档。都没开 → 什么都不做。
+    画像是否需要重算由 ``profile_candidates()`` 在读取任务坞时实时推导。这里保留
+    异步钩子的形状，是为了兼容标注接口现有的 fire-and-forget 调用，同时明确返回
+    ``enqueued=[]``：任何模型调用都必须等用户确认。
     """
 
-    auto_update = bool(getattr(st.settings, "profile_auto_update", True))
-    auto_create = bool(getattr(st.settings, "profile_auto_create", False))
-    if not (auto_update or auto_create):
-        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0}
     proj = repo_projects.get_project(pid)
     if proj is None or str(proj.status) != "finalized":
-        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0}
-    if repo_llm.get_default_provider() is None and not repo_llm.list_providers():
-        return {"enqueued": [], "skipped": [], "enqueued_count": 0, "skipped_count": 0,
-                "reason": "还没有配置模型（Provider），自动更新跳过"}
-
-    enqueued: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    for sid in _speakers_in_project(pid):
-        sp = repo_speakers.get_speaker(sid)
-        if sp is None or sp.archived:
-            continue
-        state = profile_state(sid)
-        if state["state"] in ("pending", "running"):
-            continue
-        if state["state"] == "ok":
-            continue
-        if state["state"] == "missing" and not auto_create:
-            skipped.append({"speaker_id": sid, "name": str(sp.name),
-                            "reason": "还没有画像（未开启自动建档）"})
-            continue
-        if state["state"] == "insufficient" and not state.get("enough"):
-            continue
-        tid = await enqueue_profile(st, sid)
-        if tid:
-            enqueued.append({"speaker_id": sid, "name": str(sp.name),
-                             "task_id": tid, "from": state["state"]})
-    if enqueued:
-        log.info("工程定稿触发画像更新 project=%s 入队=%d", pid, len(enqueued))
-    return {"enqueued": enqueued, "skipped": skipped,
-            "enqueued_count": len(enqueued), "skipped_count": len(skipped)}
+        return {"enqueued": [], "pending": [], "enqueued_count": 0, "skipped_count": 0}
+    pending = [
+        item for item in profile_candidates()
+        if any(src["project_id"] == pid for src in item["source_projects"])
+    ]
+    log.info("工程定稿刷新待生成画像 project=%s 候选=%d（未入队、未计费）",
+             pid, len(pending))
+    return {
+        "enqueued": [],
+        "pending": pending,
+        "enqueued_count": 0,
+        "skipped_count": 0,
+    }
 
 
 def kick_on_finalized(pid: str) -> None:

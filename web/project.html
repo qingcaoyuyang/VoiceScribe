@@ -138,6 +138,8 @@
             <button class="btn primary sm" id="btn-play">▶ 播放</button>
             <button class="btn ghost sm" id="btn-back5">↺ 5s</button>
             <button class="btn ghost sm" id="btn-fwd5">5s ↻</button>
+            <button class="btn ghost sm" id="btn-follow-current" type="button"
+              title="把正在播放的句子滚回视野中央，并重新开启自动滚动">回到播放</button>
             <span class="time-now"><b id="t-cur">00:00</b> / <span id="t-dur">00:00</span></span>
             <span class="spacer" style="flex:1;"></span>
             <label class="chip"><input type="checkbox" id="opt-karaoke" checked style="margin-right:5px;" />逐词跟随</label>
@@ -172,6 +174,8 @@
             <span class="small" id="sel-count">已选 0 句</span>
             <button class="btn xs primary" id="btn-bulk-assign">批量改派</button>
             <button class="btn xs ghost" id="btn-bulk-confirm">批量确认</button>
+            <button class="btn xs ghost" id="btn-bulk-split"
+              title="把选中的句子按原说话人分组，各自拆到一个新的未认名编号；可 Cmd+Z 撤销">拆成新说话人</button>
             <button class="btn xs ghost" id="btn-bulk-noneed"
               title="旁听者/路人：标「无需识别」，不建档、不算待确认">批量标无需识别</button>
             <button class="btn xs ghost" id="btn-sel-all">全选可见</button>

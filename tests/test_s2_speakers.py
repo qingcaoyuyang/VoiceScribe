@@ -265,6 +265,26 @@ def test_split_then_merge_keeps_group_count(client: TestClient, golden_copy: dic
     assert len(rep3['groups']) == len(rep['groups'])
 
 
+def test_manual_split_keeps_new_group_unnamed(client: TestClient, golden_copy: dict[str, Any]) -> None:
+    """手工拆出的新组必须停在未认名，不能立刻被声纹库自动认回原人。"""
+
+    pid = golden_copy['pid']
+    rep = _data(client.get(f'/api/projects/{pid}/separation-report'))
+    target = max(rep['groups'], key=lambda g: g['enrollable_count'])
+    raw = target['speaker_raw']
+    take = _raw_uids(pid, raw)[:2]
+    r = _data(client.post(
+        f'/api/speakers/groups/{pid}/{raw}/split',
+        json={'uids': take, 'relabel': False},
+    ))
+    assert r['moved'] == len(take)
+    assert r['relabeled'] == {}
+    new_rows = repo_utterances.rows_by_speaker_raw(pid, r['new_raw'])
+    assert {row.id for row in new_rows} == set(take)
+    assert all(row.speaker_id is None for row in new_rows)
+    assert all(row.match_state == MatchState.NEW.value for row in new_rows)
+
+
 def test_split_rejects_group_it_cannot_split(client: TestClient, golden_copy: dict[str, Any]) -> None:
     """不能拆的组 → 400 明确说明，而不是默默拆坏。"""
     pid = golden_copy['pid']

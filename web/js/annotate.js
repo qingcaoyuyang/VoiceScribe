@@ -439,9 +439,17 @@ export async function openSpeakerDialog(o) {
   const card = o.card;
   const raw = card.speaker_raw;
   const seg = createSegmentPlayer(pid);
-  const cands = Array.isArray(card.candidates) ? card.candidates : [];
   const reps = Array.isArray(card.representatives) ? card.representatives : [];
   const lib = (o.speakerIndex || []).filter((s) => !s.archived);
+  let matchData = null;
+  try {
+    matchData = await VS.speakerMatches(pid, raw, card.kind === "unnamed");
+  } catch {
+    // 排行只是辅助证据；失败时仍可确认原归属或直接建档。
+  }
+  const cands = Array.isArray(matchData && matchData.items)
+    ? matchData.items
+    : (Array.isArray(card.candidates) ? card.candidates : []);
 
   // 初始选择（优化点4：<30% 不替你猜）：
   //   已认名 → 预选该人；
@@ -530,27 +538,57 @@ export async function openSpeakerDialog(o) {
   }
   body.appendChild(repHost);
 
-  // ---- 候选人（带百分比 + 试听对比）----
+  // ---- 全库声纹排行：搜索 + 相似度/相对概率 + 试听 + 确认身份 ----
   body.appendChild(el("div", { class: "divider" }));
   const radioName = "vs-annotate-" + raw;
-  const candHost = el("div");
-  if (cands.length) {
-    candHost.appendChild(el("div", { class: "small muted", style: { marginBottom: "6px" },
-      text: "系统猜测（百分比 = 相对可能性，已计入「这个人不在库里」的参照；越低越可能是新人）" }));
-    if (!mode) {
-      candHost.appendChild(el("div", { class: "small", style: {
-        marginBottom: "8px", padding: "6px 10px", borderRadius: "6px",
-        background: "rgba(245,158,11,0.12)", color: "var(--warn-fg, #f5c14e)",
-      }, text: "相似度太低（Top-1 仅 " + topPct.toFixed(0) + "%），系统不替你猜。请先听上面的代表片段，再决定是下面某个人还是新建档。" }));
+  const workbench = el("div", { class: "speaker-workbench" });
+  workbench.appendChild(el("div", { class: "row", style: { marginBottom: "6px" } }, [
+    el("strong", { text: "全库声纹排行" }),
+    el("span", { spacer: "", style: { flex: "1" } }),
+    el("span", { class: "small muted",
+      text: "库内 " + (matchData ? matchData.library_size : lib.length) + " 人 · 只读比对 ¥0" }),
+  ]));
+  workbench.appendChild(el("div", { class: "small muted", style: { marginBottom: "8px" },
+    text: "先听代表片段；相似度较高就直接确认身份。找不到合适的人，再到下方新建人员声纹档案。" }));
+  const searchInput = el("input", {
+    type: "search",
+    class: "speaker-search",
+    placeholder: "检索姓名（模糊匹配）",
+    "aria-label": "检索姓名",
+  });
+  workbench.appendChild(searchInput);
+  if (!mode && topPct && topPct < MIN_PRESELECT_PCT) {
+    workbench.appendChild(el("div", { class: "small", style: {
+      marginTop: "8px", padding: "6px 10px", borderRadius: "6px",
+      background: "rgba(245,158,11,0.12)", color: "var(--warn-fg, #f5c14e)",
+    }, text: "最相似的人也只有 " + topPct.toFixed(0)
+      + "% 相对可能性，系统不替你猜。请试听比较，或直接建档。" }));
+  }
+  const rankHost = el("div", { class: "speaker-rank-list" });
+  workbench.appendChild(rankHost);
+
+  function renderRanking() {
+    const q = String(searchInput.value || "").trim().toLowerCase();
+    const shown = cands.filter((c) => !q || String(c.name || "").toLowerCase().includes(q));
+    rankHost.replaceChildren();
+    if (!shown.length) {
+      rankHost.appendChild(el("div", { class: "small muted", style: { padding: "10px 0" },
+        text: cands.length ? "没有匹配这个姓名的声纹，可在下方新建档案。" : "声纹库还没有人可比，请在下方建档。" }));
+      return;
     }
-    for (const c of cands) {
+    shown.forEach((c, idx) => {
       const radio = el("input", { type: "radio", name: radioName, value: c.speaker_id });
-      const row = el("label", { class: "listen-row", style: { cursor: "pointer" } }, [
+      if (mode === "confirm" && choice === c.speaker_id) radio.checked = true;
+      const row = el("label", {
+        class: "listen-row speaker-rank-row" + (idx === 0 && !q ? " best" : ""),
+        style: { cursor: "pointer" },
+      }, [
         radio,
         el("i", { class: "swatch", style: { background: c.color || "#3b82f6" } }),
         el("div", { class: "grow" }, [
           el("strong", { text: c.name || "（未命名）" }),
-          el("div", { class: "txt", text: "声纹相似度 " + (Number(c.score || 0)).toFixed(3) }),
+          el("div", { class: "txt", text: "声纹相似度 " + (Number(c.score || 0)).toFixed(3)
+            + " · 相对可能性 " + (Number(c.pct || 0) * 100).toFixed(0) + "%" }),
         ]),
         pctWidget(c.pct),
       ]);
@@ -571,10 +609,10 @@ export async function openSpeakerDialog(o) {
             cmpState.textContent = "";
             return;
           }
-          // 播放顺序必须在 UI 上明示（TC-055）
           await playCompare(pid, reps[0], sampleUrl, {
             onStep: (step) => {
-              cmpState.textContent = step === "current" ? "▶ 当前片段" : step === "candidate" ? "▶ 历史样本" : "✓ 播完";
+              cmpState.textContent = step === "current" ? "▶ 当前片段"
+                : step === "candidate" ? "▶ 历史样本" : "✓ 播完";
               row.classList.toggle("playing", step !== "done");
               if (step === "done") setTimeout(() => { cmpState.textContent = ""; }, 1600);
             },
@@ -589,28 +627,12 @@ export async function openSpeakerDialog(o) {
       });
       row.append(cmpBtn, cmpState);
       radio.addEventListener("change", () => { mode = "confirm"; choice = c.speaker_id; });
-      if (mode === "confirm" && choice === c.speaker_id) radio.checked = true;
-      candHost.appendChild(row);
-    }
-  } else {
-    candHost.appendChild(el("div", { class: "small muted",
-      text: "声纹库里还没有这个人（首次使用时会这样）—— 请在下方建档。" }));
+      rankHost.appendChild(row);
+    });
   }
-  body.appendChild(candHost);
-
-  // ---- 库里其他人（不在候选里的）----
-  const others = lib.filter((s) => !cands.some((c) => c.speaker_id === s.id));
-  if (others.length) {
-    body.appendChild(el("div", { class: "divider" }));
-    const sel = el("select", {});
-    for (const s of others) sel.appendChild(el("option", { value: s.id, text: s.name }));
-    const otherRadio = el("input", { type: "radio", name: radioName, value: "__other__" });
-    sel.addEventListener("change", () => { mode = "confirm"; choice = sel.value; otherRadio.checked = true; });
-    otherRadio.addEventListener("change", () => { mode = "confirm"; choice = sel.value; });
-    body.appendChild(el("label", { class: "listen-row" }, [
-      otherRadio, el("span", { text: "改判给库里其他人：" }), sel,
-    ]));
-  }
+  searchInput.addEventListener("input", renderRanking);
+  renderRanking();
+  body.appendChild(workbench);
 
   // ---- 新人建档 ----
   body.appendChild(el("div", { class: "divider" }));
@@ -662,7 +684,7 @@ export async function openSpeakerDialog(o) {
   body.appendChild(el("label", { class: "listen-row" }, [
     newRadio,
     el("div", { class: "grow" }, [
-      el("div", { text: "这是新的人 → 建档到本地声纹库" }),
+      el("div", { text: "新建人员声纹档案" }),
       nameInput,
       dupHint,
       el("div", { class: "small muted", style: { marginTop: "8px" },
@@ -673,37 +695,61 @@ export async function openSpeakerDialog(o) {
     ]),
   ]));
 
-  // ---- 撤销认名 ----
-  const unRadio = el("input", { type: "radio", name: radioName, value: "__unassign__" });
-  unRadio.addEventListener("change", () => { mode = "unassign"; });
-  body.appendChild(el("label", { class: "listen-row" }, [
-    unRadio,
-    el("div", { class: "grow" }, [
-      el("div", { text: "撤销认名（改回「新说话人」，并剔除已污染的声纹样本）" }),
-      // bug2 指引（v0.16.6 更新）：撤销认名后这些句子仍与同组其余句子共用一个编号，
-      // 但现在右侧会补出一张「说话人 N」卡（虚线左边框）代表这批句子，可直接给它认名/建档；
-      // 想把它们彻底分出来，再用卡片上的「⧉ 独立成新说话人」拎成新编号。
-      el("div", { class: "small muted",
-        text: "提示：撤销后这些句子仍与同组其余句子共用一个编号 —— 右侧会补出一张"
-          + "「说话人 N」卡（虚线边框）代表这批没认名的句子，点它即可单独认名或建档；"
-          + "若要把它们彻底分出去，再用那批句子所在卡片上的「⧉ 独立成新说话人」。" }),
-    ]),
-  ]));
-
-  // ---- 无需识别（T-202）----
-  // 旁听者/路人只说了一两句：不建档、不算待确认 —— 与 unassign 的区别是这是
-  // **终局判定**（corrected=1，机器重认不再碰），工程因此能正常定稿。
-  // 不写声纹库 → 不需要知情同意。
-  const nnRadio = el("input", { type: "radio", name: radioName, value: "__no_need__" });
-  nnRadio.addEventListener("change", () => { mode = "no_need"; });
-  body.appendChild(el("label", { class: "listen-row" }, [
-    nnRadio,
-    el("div", { class: "grow" }, [
-      el("div", { text: "无需识别（旁听者/路人：不建档、不算待确认，工程可直接定稿）" }),
-      el("div", { class: "small muted",
-        text: "适合只说了一两句、你不关心是谁的人 —— 若之前误认给了某人，会一并撤销其声纹样本。" }),
-    ]),
-  ]));
+  // ---- 次要操作：不把低频动作和主流程混在一起 ----
+  body.appendChild(el("div", { class: "divider" }));
+  const secondary = el("div", { class: "speaker-secondary" }, [
+    el("strong", { text: "次要操作" }),
+    el("div", { class: "small muted", style: { marginTop: "4px" },
+      text: "没有合适身份、要撤回，或这一组本身就混了多个人时，从这里处理。" }),
+  ]);
+  const secondaryRow = el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap", marginTop: "8px" } });
+  if (!card.speaker_id || card.kind === "unnamed") {
+    const btnNoNeed = el("button", { class: "btn xs ghost", type: "button", text: "无需识别" });
+    btnNoNeed.addEventListener("click", () => { mode = "no_need"; choice = ""; syncSaveLabel(); });
+    secondaryRow.appendChild(btnNoNeed);
+  }
+  if (card.speaker_id) {
+    const btnUnassign = el("button", {
+      class: "btn xs ghost", type: "button", text: "撤销认名",
+      title: "改回新说话人，并剔除已污染的声纹样本",
+    });
+    btnUnassign.addEventListener("click", () => { mode = "unassign"; choice = ""; syncSaveLabel(); });
+    secondaryRow.appendChild(btnUnassign);
+  }
+  if (card.speaker_id && unnamedN > 0) {
+    const btnDetach = el("button", {
+      class: "btn xs ghost", type: "button", text: "拆出组内未认名句子",
+      title: "把本组里还没认名的句子独立成一个新编号，已认名句子不动",
+    });
+    btnDetach.addEventListener("click", async () => {
+      btnDetach.disabled = true;
+      try {
+        const fn = o.onDetachUnnamed || (() => VS.detachUnnamed(pid, raw));
+        const result = await fn();
+        d.close();
+        toast("已拆出 " + (result.moved || unnamedN) + " 句到「说话人 "
+          + (result.new_raw || "?") + "」，可继续认名或建档", "ok", 6000);
+        if (o.onSaved) await o.onSaved();
+      } catch (err) {
+        toastError(err);
+      } finally {
+        btnDetach.disabled = false;
+      }
+    });
+    secondaryRow.appendChild(btnDetach);
+  }
+  const btnManualSplit = el("button", {
+    class: "btn xs ghost", type: "button", text: "拆分手动选中的句子",
+    title: "先在逐字稿勾选混在一起的多个人发言，再执行拆分",
+  });
+  btnManualSplit.addEventListener("click", () => {
+    d.close();
+    const splitBtn = document.getElementById("btn-bulk-split");
+    if (splitBtn) splitBtn.click();
+  });
+  secondaryRow.appendChild(btnManualSplit);
+  secondary.appendChild(secondaryRow);
+  body.appendChild(secondary);
 
   // ---- 应用范围 ----
   const applyBox = el("input", { type: "checkbox", style: { marginRight: "6px" } });
@@ -721,7 +767,16 @@ export async function openSpeakerDialog(o) {
     consentBox, document.createTextNode("已获得该说话人同意，其声音可存入本地声纹库"),
   ]));
 
-  const btnSave = el("button", { class: "btn primary", text: "保存" });
+  const btnSave = el("button", { class: "btn primary", text: "请选择处理方式" });
+  function syncSaveLabel() {
+    btnSave.textContent = mode === "new" ? "建档并认名"
+      : mode === "unassign" ? "确认撤销认名"
+        : mode === "no_need" ? "标为无需识别"
+          : mode === "confirm" ? "确认身份" : "请选择处理方式";
+  }
+  body.addEventListener("change", syncSaveLabel);
+  body.addEventListener("input", syncSaveLabel);
+  syncSaveLabel();
   const d = dialog(title, body, {
     wide: true,
     footer: [el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }), btnSave],

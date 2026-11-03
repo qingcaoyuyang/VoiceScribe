@@ -565,6 +565,16 @@ export function createTranscript(o) {
     return true;
   }
 
+  /** 「回到播放」：强制定位当前高亮句，并恢复自动滚动。 */
+  function scrollToCurrent() {
+    if (!activeId) return false;
+    const idx = view.findIndex((x) => x.id === activeId);
+    if (idx < 0) return false;
+    follow = true;
+    userScrolledAt = 0;
+    return scrollToPx(tops[idx], { center: true, force: true });
+  }
+
   function currentIndex() {
     if (activeId) {
       const hit = view.findIndex((u) => u.id === activeId);
@@ -613,6 +623,7 @@ export function createTranscript(o) {
     setQuery,
     onTime,
     scrollToUtt,
+    scrollToCurrent,
     stepCurrent,
     editCurrent,
     currentId: () => activeId,

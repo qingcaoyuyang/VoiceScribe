@@ -146,10 +146,10 @@ class Settings:
     # S8a R8-5：流水线跑到终态后自动排一个纪要作业（没配 Provider 就静默跳过）
     auto_notes: bool = True
 
-    # S7-new2：工程定稿（声纹认完）后自动把涉及的人的画像排队刷新。
-    # 默认只更新「已经有画像」的人 —— 自动建档会在用户没打算做人格分析时也花钱，所以默认关。
+    # S7-new2：工程定稿后把涉及的人加入“待生成画像”。
+    # 这里只控制清单可见性，不自动调用模型；真正计费必须由用户逐项确认。
     profile_auto_update: bool = True
-    profile_auto_create: bool = False
+    profile_auto_create: bool = True
 
     # A2：双语逐字稿。目标语言默认英语；展示默认为原文 + 译文上下对照。
     # auto = 有语音 API Key 时优先火山机器翻译，失败句回退默认 Provider。
@@ -312,7 +312,7 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         asr_channel=_env("VS_ASR_CHANNEL", "standard"),
         auto_notes=_as_bool(_env("VS_AUTO_NOTES", "true"), True),
         profile_auto_update=_as_bool(_env("VS_PROFILE_AUTO_UPDATE", "true"), True),
-        profile_auto_create=_as_bool(_env("VS_PROFILE_AUTO_CREATE", "false"), False),
+        profile_auto_create=_as_bool(_env("VS_PROFILE_AUTO_CREATE", "true"), True),
         translation_engine=_env("VS_TRANSLATION_ENGINE", "auto").lower(),
         translation_default_lang=_env("VS_TRANSLATION_DEFAULT_LANG", "en"),
         translation_display_mode=_env("VS_TRANSLATION_DISPLAY_MODE", "bilingual"),

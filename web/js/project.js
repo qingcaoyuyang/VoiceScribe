@@ -20,7 +20,7 @@ import { createPlayer } from "./player.js";
 import { createJobStack, createProgressPanel } from "./progress.js";
 import { createTranscript } from "./transcript.js";
 import { openSpeakerDialog, openTextDialog, openUttDialog, paletteColorAt } from "./annotate.js";
-import { openMatchAnalysisDialog, openMatchesDialog } from "./match_ui.js";
+import { openMatchAnalysisDialog } from "./match_ui.js";
 import { createUndo } from "./undo.js";
 import { openGlossaryDialog } from "./glossary.js";
 
@@ -588,6 +588,12 @@ function speakerDialogOpts(card, label) {
     pid: PID, card, speakerIndex: libSpeakers(),
     // 在这个弹窗里「撤销认名」后，把这批句子所在的「说话人 N」卡滚到眼前（弹窗侧回调）。
     onUnassign: () => revealUnnamedCard(card.speaker_raw),
+    onDetachUnnamed: () => S.undo.capture(
+      "独立未认名句子",
+      groupUids(card.speaker_raw),
+      RAW_MATCH_FIELDS,
+      () => VS.detachUnnamed(PID, card.speaker_raw),
+    ),
     run: (body) => S.undo.capture(label, cardUids(card), MATCH_FIELDS,
       () => VS.resolveSpeaker(PID, card.speaker_raw,
         unnamed ? { ...body, only_unnamed: true } : body)),
@@ -640,6 +646,63 @@ async function bulkReassign(action, speakerId, label) {
       + (action === "unassign" && r.changed ? "；右侧已定位到对应的「说话人 N」卡" : ""), "ok",
       action === "unassign" && r.changed ? 6000 : 3000);
   } catch (err) { toastError(err); }
+}
+
+/**
+ * 多人七嘴八舌被识别成同一个 speaker_raw 时，把用户勾选的句子按原编号分组，
+ * 每组各拆出一个新的未认名编号。用户重复操作即可继续把混组拆细。
+ */
+function splitSelectedToNewGroups() {
+  const uids = S.list ? S.list.selectedIds() : [];
+  if (!uids.length) { toast("先勾选要拆分的句子", "error"); return; }
+  const rows = rowsForUids(uids);
+  const byRaw = new Map();
+  for (const u of rows) {
+    const raw = Number(u.speaker_raw);
+    if (!Number.isFinite(raw)) continue;
+    if (!byRaw.has(raw)) byRaw.set(raw, []);
+    byRaw.get(raw).push(u.id);
+  }
+  if (!byRaw.size) { toast("选中的句子没有可拆分的说话人编号", "error"); return; }
+  const groups = [...byRaw.entries()].sort((a, b) => a[0] - b[0]);
+  const lines = groups.map(([raw, ids]) => "说话人 " + raw + "：" + ids.length + " 句");
+  const btnSplit = el("button", { class: "btn primary", text: "确认拆成新说话人" });
+  const body = el("div", {}, [
+    el("p", { text: "把以下选中的句子从原编号拆到一个新的未认名编号：" }),
+    el("div", { class: "small mono", style: { whiteSpace: "pre-line", marginBottom: "10px" },
+      text: lines.join("\n") }),
+    el("p", { class: "small muted", text: "拆出的新组不会自动猜人，右侧会出现「说话人 N」卡片；"
+      + "你可以在统一认名弹窗里继续声纹匹配或建档。拆错可 Cmd+Z 撤销。" }),
+  ]);
+  const d = dialog("拆分手动选中的句子", body, {
+    footer: [
+      el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
+      btnSplit,
+    ],
+  });
+  btnSplit.addEventListener("click", async () => {
+    btnSplit.disabled = true;
+    try {
+      const result = await S.undo.capture("手动拆分混组", uids, RAW_MATCH_FIELDS, async () => {
+        const splits = [];
+        for (const [raw, ids] of groups) {
+          splits.push(await VS.groupSplit(PID, raw, ids, false));
+        }
+        return { splits };
+      });
+      d.close();
+      const splits = (result && result.splits) || [];
+      const moved = splits.reduce((sum, item) => sum + Number(item.moved || 0), 0);
+      const newRaws = splits.map((item) => item.new_raw).filter((raw) => raw !== undefined);
+      toast("已拆出 " + splits.length + " 个新说话人、移动 " + moved
+        + " 句；右侧已定位到新卡片，可继续认名/建档", "ok", 6500);
+      revealUnnamedCard(newRaws);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      btnSplit.disabled = false;
+    }
+  });
 }
 
 /** 批量改派：选一个人，把这批句子一次认给他/她。 */
@@ -816,12 +879,22 @@ function wireBulk() {
   byId("btn-sel-none").addEventListener("click", () => S.list && S.list.clearSelection());
   byId("btn-bulk-confirm").addEventListener("click",
     () => bulkReassign("confirm", undefined, "批量确认认名"));
+  byId("btn-bulk-split").addEventListener("click", () => splitSelectedToNewGroups());
   // T-202：勾选的句子里混着旁听者 → 一键标「无需识别」（不建档、不算待确认）
   byId("btn-bulk-noneed").addEventListener("click",
     () => bulkReassign("no_need", undefined, "批量标无需识别"));
   byId("btn-bulk-assign").addEventListener("click", () => openBulkAssignDialog());
   // T-201：按编码区间批量改派（与是否勾选无关，任何时候都能用）
   byId("btn-range-assign").addEventListener("click", () => openRangeDialog());
+  byId("btn-follow-current").addEventListener("click", () => {
+    if (!S.list || !S.list.scrollToCurrent()) {
+      toast("还没有正在播放的句子，或当前句被筛选隐藏了", "info");
+      return;
+    }
+    const follow = byId("opt-follow");
+    if (follow) follow.checked = true;
+    S.list.setFollow(true);
+  });
 }
 
 function shortcutBlocked(e) {
@@ -1319,10 +1392,10 @@ function speakerCard(c) {
   const acts = el("div", { class: "acts" });
   const btnMain = el("button", {
     class: "btn sm " + (c.speaker_id ? "ghost" : "primary"),
-    text: unnamed ? "给这 " + c.utterance_count + " 句认名/建档"
-      : (c.speaker_id ? "改标注" : (c.candidates && c.candidates.length ? "确认身份" : "建档命名")),
-    title: unnamed ? "只处理这一组里还没归属的 " + c.utterance_count + " 句；已认名的句子不受影响"
-      : null,
+    text: unnamed ? "确认身份 / 建档"
+      : (c.speaker_id ? "调整归属" : "确认身份 / 建档"),
+    title: "统一入口：搜索姓名、查看全库声纹排行与试听，或新建人员档案；"
+      + (unnamed ? "只处理这一组里还没归属的 " + c.utterance_count + " 句" : "也可处理无需识别与撤销"),
   });
   btnMain.addEventListener("click", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   acts.appendChild(btnMain);
@@ -1334,36 +1407,6 @@ function speakerCard(c) {
       : { kind: "raw", value: c.speaker_raw });
   });
   acts.appendChild(btnJump);
-  // 声纹匹配排行（T-199）：把这一组和声纹库里**每个人**比一遍（降序），用户按排行直接指定。
-  // 只读接口，¥0；「认给他」才走写库（含撤销栈与知情同意）。这是「说话人 2」那类
-  // 「库里明明有这个人，但机器没认出来」的最近出路 —— 不必先听 40 段再手工比对。
-  const btnMatch = el("button", { class: "btn sm ghost", text: "🔍 声纹匹配",
-    title: "和声纹库里每个人比一遍，按相似度降序排行，可直接指定这一组属于谁（只读、不花钱）" });
-  btnMatch.addEventListener("click", () => openMatchesDialog({
-    pid: PID, card: c, onlyUnnamed: unnamed, onApply: assignByMatch,
-  }));
-  acts.appendChild(btnMatch);
-  // T-202：旁听者只说了一两句 → 整组标「无需识别」。用户原话：「偶尔的一句话可能是
-  // 某位在场的听众而已，我也不知道他的名字，无需保存声纹」—— 不建档、不算待确认，
-  // 工程因此能正常定稿。可 Cmd+Z 撤销（撤销栈会还原认名三列）。
-  if (!c.speaker_id && (c.match_state === "candidate" || c.match_state === "new")) {
-    const btnNoNeed = el("button", { class: "btn sm ghost", text: "无需识别",
-      title: unnamed
-        ? "这批句子里若有旁听者/路人：只标这 " + c.utterance_count + " 句，已认名的句子不动（可 Cmd+Z 撤销）"
-        : "旁听者/路人：不建声纹档、不算待确认，整组标记后工程可正常定稿（可 Cmd+Z 撤销）" });
-    btnNoNeed.addEventListener("click", async () => {
-      try {
-        await S.undo.capture("标无需识别", cardUids(c), MATCH_FIELDS,
-          () => VS.resolveSpeaker(PID, c.speaker_raw, unnamed
-            ? { action: "no_need", apply_all: true, only_unnamed: true }
-            : { action: "no_need", apply_all: true }));
-        toast(unnamed
-          ? "已把这 " + c.utterance_count + " 句标为无需识别"
-          : "已把「说话人 " + c.speaker_raw + "」标为无需识别", "ok");
-      } catch (err) { toastError(err); }
-    });
-    acts.appendChild(btnNoNeed);
-  }
   // 画像入口（S7-new2）：认过名的人才有画像可看。画像住在声纹库里（跨工程累积的，
   // 不属于单个工程），所以开新标签过去并自动弹开 —— 不打断正在核对逐字稿的上下文。
   if (c.speaker_id) {

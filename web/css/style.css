@@ -2471,3 +2471,124 @@ body.drawer-open { overflow: hidden; }
     animation: none !important; transition: none !important;
   }
 }
+
+/* 说话人确认工作台：搜索、全库排行、建档、次要动作在同一弹窗内完成。 */
+.speaker-workbench {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel) 88%, var(--accent) 12%);
+}
+.speaker-search { width: 100%; }
+.speaker-rank-list {
+  display: grid;
+  gap: 5px;
+  max-height: min(36vh, 380px);
+  margin-top: 8px;
+  overflow: auto;
+}
+.speaker-rank-row {
+  margin: 0;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+.speaker-rank-row:hover { background: var(--hover); }
+.speaker-rank-row.best {
+  border-color: color-mix(in srgb, var(--ok) 42%, var(--line));
+  background: color-mix(in srgb, var(--ok) 7%, transparent);
+}
+.speaker-secondary {
+  padding: 9px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 9px;
+  background: var(--panel-2, var(--panel));
+}
+@media (max-width: 650px) {
+  .speaker-rank-list { max-height: 30vh; }
+  .speaker-rank-row { flex-wrap: wrap; }
+}
+
+.taskdock-toggle.has-pending {
+  border-color: color-mix(in srgb, var(--warn) 46%, var(--line));
+  color: var(--text);
+}
+.taskdock-pending-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 10px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+}
+.taskdock-pending-card {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 9px;
+  padding: 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.taskdock-pending-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.taskdock-pending-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.taskdock-source-label {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+}
+.taskdock-source-list {
+  display: grid;
+  gap: 3px;
+}
+.taskdock-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+  font-size: 11px;
+  text-decoration: none;
+}
+.taskdock-source:hover { color: var(--accent); }
+.taskdock-disabled {
+  padding: 6px 8px;
+  border-radius: 7px;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+.taskdock-pending-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.taskdock-result-list {
+  display: grid;
+  gap: 7px;
+  max-height: min(54vh, 500px);
+  overflow: auto;
+}
+.taskdock-result {
+  padding: 8px 9px;
+  border-left: 3px solid var(--ok);
+  border-radius: 0 7px 7px 0;
+  background: var(--panel-2, var(--panel));
+}
+.taskdock-result.failed { border-left-color: var(--bad); }
+@media (max-width: 650px) {
+  .taskdock-pending-toolbar { align-items: stretch; flex-direction: column; }
+  .taskdock-pending-toolbar .btn { width: 100%; }
+  .taskdock-pending-actions { flex-wrap: wrap; }
+  .taskdock-pending-actions .btn.primary { width: 100%; }
+}

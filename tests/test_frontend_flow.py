@@ -918,6 +918,62 @@ def test_knowledge_graph_has_evidence_backed_interactions() -> None:
     assert ".graph-workbench-layout" in css and "@media (max-width: 900px)" in css
 
 
+def test_pending_generation_taskdock_is_confirmed_and_cost_visible() -> None:
+    """纪要/画像先进入“待生成”，用户确认后才逐项调用现有付费接口。"""
+
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    dock = (WEB / "js" / "taskdock.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert "pendingGeneration: () => api.get(\"/api/tasks/pending\")" in api
+    assert "待生成" in dock
+    assert '"pending"' in dock and "tabPending" in dock
+    assert "source_projects" in dock and "来源工程" in dock
+    assert "一键生成全部" in dock and "确认生成" in dock
+    assert "VS.createNote" in dock and "VS.createProfile" in dock
+    assert "disabled_reason" in dock and "est_cost_max_yuan" in dock
+    assert "provider" in dock and "部分失败" in dock
+    assert ".taskdock-pending" in css or ".taskdock-source-list" in css
+
+
+def test_speaker_confirmation_is_one_searchable_ranking_workbench() -> None:
+    """认名说法收敛：搜索 + 全库排行/试听 + 建档，次要动作单独收口。"""
+
+    ann = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert "VS.speakerMatches" in ann
+    assert "检索姓名" in ann
+    assert "全库声纹排行" in ann
+    assert "新建人员声纹档案" in ann
+    assert "确认身份" in ann
+    assert "次要操作" in ann
+    assert "拆分手动选中的句子" in ann or "手动拆分" in ann
+    assert "调整归属" in project
+    assert "openMatchesDialog({" not in project, "卡片不再另开一套排行弹窗"
+    assert ".speaker-workbench" in css
+
+
+def test_playback_return_and_manual_group_split_are_first_class_actions() -> None:
+    """播放中可一键回到当前句；多选句子可一键拆成新说话人并保留撤销。"""
+
+    html = (WEB / "project.html").read_text(encoding="utf-8")
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    transcript = (WEB / "js" / "transcript.js").read_text(encoding="utf-8")
+
+    assert 'id="btn-follow-current"' in html and "回到播放" in html
+    assert "scrollToCurrent" in transcript
+    assert "userScrolledAt = 0" in transcript
+    assert "scrollToCurrent()" in project
+    assert "opt-follow" in project
+    assert 'id="btn-bulk-split"' in html and "拆成新说话人" in html
+    assert "splitSelectedToNewGroups" in project
+    assert "groupSplit(PID, raw, ids, false)" in project
+    assert "relabel = true" in (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert 'S.undo.capture("手动拆分混组"' in project
+
+
 def test_knowledge_page_separates_search_and_graph_workflows() -> None:
     """图谱检索用双页签分离「检索问答」与「关系图谱」，并保留独立查询心智。"""
 

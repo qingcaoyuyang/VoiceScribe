@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -528,8 +527,8 @@ def test_estimate_batch_says_unpriced_when_provider_has_no_price(
     assert out["est_cost_yuan"] == 0 and out["est_cost_max_yuan"] == 0
 
 
-def test_on_project_finalized_gates_on_status_and_switches(s7_env: dict[str, Any]) -> None:
-    """自动更新只在「已定稿」动作；没开自动建档时，没画像的人只被记一笔跳过原因。"""
+def test_on_project_finalized_only_refreshes_pending_view(s7_env: dict[str, Any]) -> None:
+    """定稿后只更新待生成视图，不再因为历史自动开关产生付费作业。"""
 
     sid = _attribution(s7_env, name="甲", raw=RAW_MAIN)
     pid = s7_env["pid"]
@@ -542,17 +541,13 @@ def test_on_project_finalized_gates_on_status_and_switches(s7_env: dict[str, Any
     repo_projects.set_status(pid, "finalized")
     out = asyncio.run(profile_sync.on_project_finalized(st, pid))
     assert out["enqueued_count"] == 0
-    assert [s["speaker_id"] for s in out["skipped"]] == [sid]
-    assert "自动建档" in out["skipped"][0]["reason"]
-
-    st2 = _FakeState(dataclasses.replace(s7_env["settings"], profile_auto_create=True))
-    out2 = asyncio.run(profile_sync.on_project_finalized(st2, pid))
-    assert [e["speaker_id"] for e in out2["enqueued"]] == [sid]
-    assert out2["enqueued"][0]["from"] == "missing"
+    assert [item["speaker_id"] for item in out["pending"]] == [sid]
+    assert st.orchestrator.calls == []
+    assert repo_profiles.get_profile(sid) is None
 
 
-def test_on_project_finalized_refreshes_only_stale_ones(s7_env: dict[str, Any]) -> None:
-    """已有画像且是最新的不动它；有新语料的才重算（不为「保险」无脑烧钱）。"""
+def test_on_project_finalized_lists_only_stale_ones(s7_env: dict[str, Any]) -> None:
+    """已有画像且是最新的不进待生成；有新语料的只等待用户确认。"""
 
     stale_sid = _attribution(s7_env, name="该重算", raw=RAW_MAIN)
     fresh_sid = _attribution(s7_env, name="已最新", raw=RAW_OTHER)
@@ -567,13 +562,12 @@ def test_on_project_finalized_refreshes_only_stale_ones(s7_env: dict[str, Any]) 
     st = _FakeState(s7_env["settings"])
     out = asyncio.run(profile_sync.on_project_finalized(st, pid))
 
-    assert [e["speaker_id"] for e in out["enqueued"]] == [stale_sid]
-    assert out["enqueued"][0]["from"] == "stale"
-    assert [c["ref_id"] for c in st.orchestrator.calls] == [stale_sid]
+    assert [item["speaker_id"] for item in out["pending"]] == [stale_sid]
+    assert st.orchestrator.calls == []
 
 
-def test_on_project_finalized_skips_when_no_provider(s7_env: dict[str, Any]) -> None:
-    """一个模型都没配 → 什么都不做，只回一句原因（而不是排队等一次必然的失败）。"""
+def test_on_project_finalized_never_needs_provider_or_enqueues(s7_env: dict[str, Any]) -> None:
+    """定稿钩子不解析 Provider、不排队；Provider 缺失由待生成接口统一标记。"""
 
     sid = _attribution(s7_env, name="甲", raw=RAW_MAIN)
     for p in repo_llm.list_providers():
@@ -581,7 +575,9 @@ def test_on_project_finalized_skips_when_no_provider(s7_env: dict[str, Any]) -> 
     repo_projects.set_status(s7_env["pid"], "finalized")
     st = _FakeState(s7_env["settings"])
     out = asyncio.run(profile_sync.on_project_finalized(st, s7_env["pid"]))
-    assert out["enqueued_count"] == 0 and "Provider" in out["reason"]
+    assert out["enqueued_count"] == 0
+    assert [item["speaker_id"] for item in out["pending"]] == [sid]
+    assert st.orchestrator.calls == []
     assert repo_profiles.get_profile(sid) is None
 
 

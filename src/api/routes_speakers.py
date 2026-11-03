@@ -1088,7 +1088,9 @@ async def split_group(
     moved = repo_utterances.move_group(pid, from_raw=raw, to_raw=new_raw, uids=uids)
     if moved == 0:
         raise InvalidRequest("给的句子不属于这一组，没有可拆的")
-    relabeled = _relabel_groups(pid, [raw, new_raw], st.settings)
+    # 建议拆分/整组拆分沿用自动重认；用户手工划出“这是另一个人”时必须保持未认名，
+    # 否则新组会立刻被当前声纹库认回原说话人，等于否定用户刚做的拆分。
+    relabeled = _relabel_groups(pid, [raw, new_raw], st.settings) if body.relabel else {}
     _refresh_status(pid)
     log.info("拆组 project=%s %d->%d 句数=%d", pid, raw, new_raw, moved)
     repo_audit.record(
