@@ -400,8 +400,10 @@ export function initTaskDock() {
       ? `\n\n将跳过 ${skipped.length} 项：\n` + skipped.map((item) =>
         `- ${item.kind_label}｜${item.title}：${item.disabled_reason || "缺少费用信息"}`).join("\n")
       : "";
-    const total = `预计合计 ¥${Number(data.summary.est_cost_yuan || 0).toFixed(3)}`
-      + `–¥${Number(data.summary.est_cost_max_yuan || 0).toFixed(3)}`;
+    const total = data.summary.priced
+      ? `预计合计 ¥${Number(data.summary.est_cost_yuan || 0).toFixed(3)}`
+        + `–¥${Number(data.summary.est_cost_max_yuan || 0).toFixed(3)}`
+      : `费用无法估算：Provider 未填写单价（${Number(data.summary.unpriced || 0)} 项）`;
     const msg = `将使用 Provider：${providerText}\n${total}\n\n` + itemLines.join("\n") + skipText
       + "\n\n确认后逐项进入现有后台队列；部分失败不会隐藏成功项。";
     if (!window.confirm(msg)) return;
@@ -487,8 +489,10 @@ export function initTaskDock() {
       el("div", { class: "grow" }, [
         el("strong", { text: `待生成 · ${items.length} 项` }),
         el("div", { class: "small muted",
-          text: `可生成 ${eligibleCount} 项 · 预计 ¥${Number(summary.est_cost_yuan || 0).toFixed(3)}`
-            + `–¥${Number(summary.est_cost_max_yuan || 0).toFixed(3)}`
+          text: `可生成 ${eligibleCount} 项 · ` + (summary.priced
+            ? `预计 ¥${Number(summary.est_cost_yuan || 0).toFixed(3)}`
+              + `–¥${Number(summary.est_cost_max_yuan || 0).toFixed(3)}`
+            : `费用无法估算（${Number(summary.unpriced || 0)} 项未填单价）`)
             + ` · ${data.provider ? data.provider.name : "未配置 Provider"}` }),
       ]),
     ]);

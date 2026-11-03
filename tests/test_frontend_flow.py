@@ -932,6 +932,7 @@ def test_pending_generation_taskdock_is_confirmed_and_cost_visible() -> None:
     assert "一键生成全部" in dock and "确认生成" in dock
     assert "VS.createNote" in dock and "VS.createProfile" in dock
     assert "disabled_reason" in dock and "est_cost_max_yuan" in dock
+    assert "summary.priced" in dock and "费用无法估算" in dock
     assert "provider" in dock and "部分失败" in dock
     assert ".taskdock-pending" in css or ".taskdock-source-list" in css
 

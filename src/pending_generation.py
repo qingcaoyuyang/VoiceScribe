@@ -164,6 +164,7 @@ def pending_generation(settings: Any) -> dict[str, Any]:
     notes = sum(1 for item in items if item["kind"] == TaskKind.NOTES.value)
     profiles = sum(1 for item in items if item["kind"] == TaskKind.PROFILE.value)
     eligible = [item for item in items if item["eligible"] and item["cost"]]
+    unpriced = sum(1 for item in eligible if not item["cost"]["priced"])
     return {
         "items": items,
         "provider": provider_view,
@@ -173,6 +174,8 @@ def pending_generation(settings: Any) -> dict[str, Any]:
             "profiles": profiles,
             "eligible": len(eligible),
             "blocked": len(items) - len(eligible),
+            "priced": bool(eligible) and unpriced == 0,
+            "unpriced": unpriced,
             "est_cost_yuan": round(
                 sum(float(item["cost"]["est_cost_yuan"]) for item in eligible), 6
             ),

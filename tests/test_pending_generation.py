@@ -162,6 +162,8 @@ def test_pending_endpoint_is_read_only_and_lists_project_sources(
     assert by_project[pending_env["p3"]]["sentences"] == 1
     assert profile["eligible"] is True
     assert data["provider"]["name"] == "测试模型"
+    assert data["summary"]["priced"] is True
+    assert data["summary"]["unpriced"] == 0
     assert data["summary"]["est_cost_max_yuan"] >= data["summary"]["est_cost_yuan"] > 0
 
 
@@ -189,6 +191,22 @@ def test_pending_hides_running_jobs_and_marks_no_provider(
     assert data["summary"]["eligible"] == 0
     assert all(item["eligible"] is False for item in data["items"])
     assert all("Provider" in item["disabled_reason"] for item in data["items"])
+
+
+def test_unpriced_provider_is_not_reported_as_free(pending_env: dict[str, Any]) -> None:
+    """单价为 0/未填时，汇总必须明确为“无法估算”，不能显示成 ¥0 免费。"""
+
+    repo_llm.update_provider(pending_env["provider"], price_in=0, price_out=0)
+    with TestClient(create_app(pending_env["settings"])) as api:
+        data = api.get("/api/tasks/pending").json()["data"]
+    assert data["summary"]["eligible"] > 0
+    assert data["summary"]["priced"] is False
+    assert data["summary"]["unpriced"] == data["summary"]["eligible"]
+    assert all(
+        item["cost"]["priced"] is False
+        for item in data["items"]
+        if item["eligible"]
+    )
 
 
 def test_auto_switches_do_not_enqueue_paid_profile_jobs(
