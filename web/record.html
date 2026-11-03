@@ -24,61 +24,86 @@
   <main class="wrap">
     <div class="page-head">
       <div>
-        <h1>实时录制</h1>
-        <p class="sub">
-          对着麦克风说话，这里实时出字；结束保存成工程，再统一走 8 阶段处理（认名、复核、纪要）。<br />
-          <b>实时只出字、不出说话人名</b> —— 谁在说，要等保存成工程后的声纹比对（S6）。
-          费用：流式转写 <b>1.0 元/小时</b>，按说出的时长计；保存后文件转写另按 0.8 元/小时。
-        </p>
+        <h1>新建会议录音</h1>
+        <p class="sub">默认只录音；实时转写可按需开启，但转写故障不会停止录音。</p>
       </div>
       <span class="spacer"></span>
       <a class="btn ghost" href="/">返回工程列表</a>
     </div>
 
-    <div class="card">
-      <div class="row" style="gap:10px;">
-        <button class="btn primary" id="btn-start">🎙️ 开始录制</button>
-        <button class="btn ghost" id="btn-pause" disabled>⏸ 暂停</button>
-        <button class="btn bad" id="btn-stop" disabled>⏹ 结束</button>
-        <button class="btn ghost" id="btn-discard" disabled>放弃</button>
-        <!-- T-214：上行断了录音不停；自动重连失手后用户可以在这里手动再试（平时是灰的） -->
-        <button class="btn ghost" id="btn-retry" disabled>↻ 重试转写</button>
-        <span class="spacer" style="flex:1;"></span>
-        <span class="time-now" id="rec-timer">00:00</span>
-        <!-- 文案由 record.js render() 填：T-190 起默认隐藏金额，这里不能写死一个数，免得闪一下 -->
-        <span class="small muted" id="rec-cost"></span>
+    <section class="card record-workbench" aria-labelledby="record-workbench-title">
+      <div class="record-workbench-head">
+        <div>
+          <h2 id="record-workbench-title">录音工作台</h2>
+          <p>结束并完成听剪后，才会创建工程并进入文件转写。</p>
+        </div>
+        <div class="record-state-pill" id="rec-state-pill">待录制</div>
       </div>
 
-      <div class="row" style="margin-top:12px;">
-        <span class="small muted">麦克风电平</span>
-        <div class="progress" style="flex:1;min-width:180px;"><i id="rec-level"></i></div>
+      <div class="record-setup-row">
+        <label class="record-field" for="record-device">
+          <span>录音设备</span>
+          <span class="record-select-wrap">
+            <select id="record-device" aria-describedby="device-hint">
+              <option value="">系统默认麦克风</option>
+            </select>
+          </span>
+        </label>
+        <button class="btn ghost sm" id="btn-detect-device" type="button">检测设备</button>
+        <div class="record-live-control">
+          <span>实时转写</span>
+          <button class="record-switch" id="btn-live" type="button"
+                  aria-pressed="false" aria-describedby="live-state">关</button>
+          <span class="small muted" id="live-state">默认关闭 · 不计流式费用</span>
+        </div>
+      </div>
+      <div class="small muted" id="device-hint">首次使用请点“检测设备”授权并显示麦克风名称。</div>
+
+      <div class="record-stage">
+        <button class="record-primary" id="btn-start" type="button">
+          <span class="record-primary-icon">●</span>
+          <b>开始录制</b>
+        </button>
+        <div class="record-time" id="rec-timer">00:00</div>
+        <div class="record-level-row">
+          <span>麦克风电平</span>
+          <div class="progress"><i id="rec-level"></i></div>
+        </div>
+        <div class="record-actions">
+          <button class="btn ghost" id="btn-pause" disabled>⏸ 暂停</button>
+          <button class="btn bad" id="btn-stop" disabled>⏹ 结束</button>
+          <button class="btn ghost" id="btn-retry" hidden>↻ 重试实时转写</button>
+        </div>
       </div>
 
-      <div class="small" id="rec-status" style="margin-top:10px;">
-        点「开始录制」，浏览器会请求麦克风权限。录音只在你说话时上行，本地同时留一份，随时可中止。
-      </div>
-      <div class="small muted" id="rec-target" style="margin-top:4px;"></div>
-    </div>
+      <div class="record-message" id="rec-status"></div>
+      <div class="small muted" id="rec-target"></div>
+      <div class="small muted" id="rec-cost"></div>
+    </section>
 
-    <div class="card hidden" id="save-panel" style="margin-top:14px;">
-      <div class="row">
-        <b>这段录音怎么处理？</b>
-        <span class="spacer" style="flex:1;"></span>
-        <button class="btn primary" id="btn-save">保存为工程并开始处理</button>
-        <button class="btn ghost" id="btn-cancel-save">丢弃这段录音</button>
-      </div>
-      <div class="small muted" id="save-hint" style="margin-top:8px;"></div>
-    </div>
-
-    <div class="card" style="margin-top:14px;">
+    <section class="card hidden record-live-panel" id="live-panel">
       <div class="row">
         <b>实时文字</b>
-        <span class="small muted">灰色是还没定型的部分，云端随时可能改写；保存成工程后会重新转写一遍（更准，且带说话人）。</span>
+        <span class="small muted">仅录制预览，不会写入正式工程</span>
       </div>
-      <div id="live-text" style="margin-top:10px;line-height:1.9;font-size:15px;min-height:120px;white-space:pre-wrap;">
-        <span class="muted">（还没有文字）</span>
+      <div id="live-text"><span class="muted">（还没有文字）</span></div>
+    </section>
+
+    <section class="card hidden" id="save-panel">
+      <div class="row">
+        <div>
+          <b>录音已结束，等待听剪确认</b>
+          <div class="small muted" id="save-hint"></div>
+        </div>
+        <span class="spacer"></span>
+        <button class="btn primary" id="btn-review">继续听剪</button>
+        <button class="btn ghost" id="btn-discard-recording">丢弃录音</button>
       </div>
-    </div>
+      <!-- 兼容恢复旧录音的过渡入口；新流程只从听剪弹窗确认保存。 -->
+      <button id="btn-save" hidden type="button">保存为工程并开始处理</button>
+      <button id="btn-cancel-save" hidden type="button">丢弃这段录音</button>
+      <button id="btn-discard" hidden type="button">放弃</button>
+    </section>
   </main>
 
   <!-- 采集用 AudioWorklet 源码：内联成 text/plain，运行时转 Blob URL 加载（H7：不引入外部资源） -->
@@ -115,6 +140,7 @@ class VSRecorder extends AudioWorkletProcessor {
 registerProcessor("vs-recorder", VSRecorder);
   </script>
 
+  <script src="/vendor/wavesurfer.min.js"></script>
   <script type="module" src="/js/record.js"></script>
 </body>
 </html>

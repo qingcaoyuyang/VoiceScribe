@@ -27,8 +27,87 @@ const TARGET_RATE = 16000;               // 流式识别只认 16k/16bit/单声�
 const FRAME_MS = 200;                    // 与后端 realtime_client.FRAME_MS 同口径
 const PRICE_YUAN_PER_HOUR = 1.0;
 const TAIL_MAX_MS = 12000;               // 收尾等待上限（超过就按已收到的结果走）
+const DEVICE_KEY = "vs_record_device_id";
 
 const byId = (id) => document.getElementById(id);
+
+function selectedDeviceId() {
+  return byId("record-device") ? byId("record-device").value : "";
+}
+
+function rememberDevice(deviceId) {
+  try {
+    if (deviceId) localStorage.setItem(DEVICE_KEY, deviceId);
+    else localStorage.removeItem(DEVICE_KEY);
+  } catch (e) {
+    /* localStorage 不可用不影响录音 */
+  }
+}
+
+function rememberedDevice() {
+  try {
+    return localStorage.getItem(DEVICE_KEY) || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+async function refreshDeviceOptions({ promptPermission = false } = {}) {
+  const select = byId("record-device");
+  if (!select) return [];
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    byId("device-hint").textContent = "这个浏览器不支持麦克风设备选择，将使用系统默认设备。";
+    return [];
+  }
+  if (promptPermission) {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((track) => track.stop());
+  }
+  const devices = (await navigator.mediaDevices.enumerateDevices())
+    .filter((device) => device.kind === "audioinput");
+  const preferred = select.value || rememberedDevice();
+  const staleChoice = Boolean(preferred) &&
+    !devices.some((device) => device.deviceId === preferred);
+  select.replaceChildren();
+  const auto = document.createElement("option");
+  auto.value = "";
+  auto.textContent = "系统默认麦克风";
+  select.appendChild(auto);
+  devices.forEach((device, index) => {
+    const option = document.createElement("option");
+    option.value = device.deviceId;
+    option.textContent = device.label || "麦克风 " + (index + 1);
+    select.appendChild(option);
+  });
+  const canRestore = devices.some((device) => device.deviceId === preferred);
+  select.value = canRestore ? preferred : "";
+  if (staleChoice) rememberDevice("");
+  byId("device-hint").textContent = devices.some((device) => !!device.label)
+    ? "已检测到 " + devices.length + " 个输入设备；USB 与已配对蓝牙麦克风都可选择。"
+    : "已找到输入设备，但浏览器尚未授予名称权限；点“检测设备”后可显示名称。";
+  if (staleChoice) {
+    byId("device-hint").textContent =
+      "上次选择的麦克风已不可用，已切回系统默认；请重新选择输入设备。";
+  }
+  return devices;
+}
+
+function captureErrorMessage(err) {
+  const name = String((err && err.name) || "");
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return "麦克风权限被拒绝。请允许麦克风权限；页面必须从 localhost 或 https 打开。";
+  }
+  if (name === "NotFoundError") {
+    return "所选麦克风已不可用。请点“检测设备”后重新选择，系统不会悄悄改用其他设备。";
+  }
+  if (name === "OverconstrainedError") {
+    return "所选麦克风不满足当前采集参数。请重新检测并选择另一台输入设备。";
+  }
+  if (name === "NotReadableError") {
+    return "麦克风正被其他应用占用，或系统暂时无法读取。请关闭占用程序后重试。";
+  }
+  return "无法开始录音：" + String((err && err.message) || err);
+}
 
 const S = {
   phase: "idle",        // idle | starting | recording | paused | stopping | stopped | saving
@@ -307,10 +386,23 @@ function setPhase(phase) {
   const rec = phase === "recording";
   const paused = phase === "paused";
   byId("btn-start").disabled = phase !== "idle";
+  byId("btn-start").classList.toggle("recording", rec || paused);
+  const primaryLabel = byId("btn-start").querySelector("b");
+  if (primaryLabel) primaryLabel.textContent = rec ? "正在录制" : paused ? "已暂停" : "开始录制";
+  const pill = byId("rec-state-pill");
+  if (pill) {
+    pill.textContent = {
+      idle: "待录制", starting: "准备中", recording: "录制中",
+      paused: "已暂停", stopping: "收尾中", stopped: "待听剪", saving: "保存中",
+    }[phase] || phase;
+    pill.classList.toggle("live", rec || paused);
+  }
   byId("btn-pause").disabled = !(rec || paused);
   byId("btn-pause").textContent = paused ? "▶ 继续" : "⏸ 暂停";
   byId("btn-stop").disabled = !(rec || paused);
   byId("btn-discard").disabled = !(rec || paused);
+  byId("record-device").disabled = !(phase === "idle" || phase === "stopped");
+  byId("btn-detect-device").disabled = !(phase === "idle" || phase === "stopped");
   const busy = phase === "saving";
   byId("btn-save").disabled = busy;
   byId("btn-cancel-save").disabled = busy;
@@ -590,9 +682,24 @@ function sendPcm(int16) {
 // ---------------- 采集 ----------------
 
 async function startCapture() {
+  const selectedId = selectedDeviceId();
   S.stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: {
+      deviceId: selectedId ? { exact: selectedId } : undefined,
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
   });
+  const track = S.stream.getAudioTracks()[0];
+  if (track) {
+    track.addEventListener("ended", () => {
+      if (S.phase !== "recording") return;
+      S.err = "录音设备已断开，已保留断开前的声音。";
+      void finishAfterHardwareStop();
+    }, { once: true });
+  }
   // 直接向浏览器要 16k：由浏览器做重采样（自带抗混叠滤波），比 JS 里朴素抽取干净得多
   S.ctx = new AudioContext({ sampleRate: TARGET_RATE });
   const srcText = byId("worklet-src").textContent;
@@ -687,7 +794,7 @@ async function begin() {
     await startCapture();
   } catch (e) {
     await stopCapture();
-    S.err = "拿不到麦克风权限：" + String((e && e.message) || e);
+    S.err = captureErrorMessage(e);
     setPhase("idle");
     toastError(new Error(S.err));
     return;
@@ -763,6 +870,15 @@ async function stopRecording() {
   S.tailGuard = setTimeout(() => {
     if (S.phase === "stopping") void showSavePanel();
   }, TAIL_MAX_MS);
+}
+
+async function finishAfterHardwareStop() {
+  if (S.phase !== "recording" && S.phase !== "paused") return;
+  stopReconnect();
+  await stopCapture();
+  finishCaptureOnServer();
+  setPhase("stopping");
+  await showSavePanel();
 }
 
 function finishCaptureOnServer() {
@@ -887,6 +1003,20 @@ async function reset() {
 }
 
 function wire() {
+  byId("record-device").addEventListener("change", () => {
+    rememberDevice(selectedDeviceId());
+  });
+  byId("btn-detect-device").addEventListener("click", () => {
+    void refreshDeviceOptions({ promptPermission: true }).catch((err) => {
+      byId("device-hint").textContent = captureErrorMessage(err);
+      toastError(err);
+    });
+  });
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener("devicechange", () => {
+      void refreshDeviceOptions().catch(() => {});
+    });
+  }
   byId("btn-start").addEventListener("click", () => { void begin(); });
   byId("btn-pause").addEventListener("click", () => { void pauseOrResume(); });
   byId("btn-stop").addEventListener("click", () => { void stopRecording(); });
@@ -975,4 +1105,5 @@ async function restorePendingSession() {
 wire();
 setPhase("idle");
 void initChrome();
+void refreshDeviceOptions().catch(() => {});
 void loadTarget().then(restorePendingSession);
