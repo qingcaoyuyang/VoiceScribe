@@ -93,3 +93,32 @@ def test_realtime_errors_are_isolated_from_recording() -> None:
     assert "S.liveIntent = false;" in stop
     assert "await showSavePanel();" in stop
     assert "TAIL_MAX_MS" not in stop
+
+
+def test_editor_has_required_controls_and_original_audio_only() -> None:
+    js = (WEB / "js" / "record-editor.js").read_text(encoding="utf-8")
+    for marker in (
+        'id: "editor-play"',
+        'id: "editor-cut"',
+        'id: "editor-undo"',
+        'id: "editor-redo"',
+        'id: "editor-reset"',
+        'id: "editor-confirm"',
+        'id: "editor-format-wav"',
+        'id: "editor-format-mp3"',
+        "WaveSurfer.create",
+        "record-cut-zone",
+        "record-cut-handle",
+        "record-editor-modal",
+    ):
+        assert marker in js
+    assert "原音试听" in js
+    assert "成品试听" not in js
+    assert "MIN_KEEP_MS" in js
+
+
+def test_editor_never_creates_project_by_itself() -> None:
+    js = (WEB / "js" / "record-editor.js").read_text(encoding="utf-8")
+    assert "createEmptyProject" not in js
+    assert "importAudio" not in js
+    assert "onConfirm" in js

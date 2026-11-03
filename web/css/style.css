@@ -2705,3 +2705,138 @@ body.drawer-open { overflow: hidden; }
   .record-setup-row .btn { min-height: 40px; }
   .record-switch { width: 52px; min-height: 36px; }
 }
+
+/* ---------- 录制结束听剪 ---------- */
+.record-editor { display: flex; flex-direction: column; gap: 12px; }
+.record-editor-wave-shell {
+  overflow-x: auto;
+  border: 1px solid var(--wash-accent-line);
+  border-radius: 10px;
+  background: rgba(37, 99, 235, .13);
+}
+.record-editor-canvas { position: relative; min-width: 100%; }
+.record-editor-wave {
+  position: relative;
+  min-width: 100%;
+  background: linear-gradient(180deg, rgba(37, 99, 235, .16), rgba(37, 99, 235, .08));
+}
+.record-editor-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+.record-cut-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(220, 38, 38, .34);
+  border-inline: 2px solid var(--bad);
+  pointer-events: none;
+}
+.record-cut-handle {
+  position: absolute;
+  top: 50%;
+  z-index: 6;
+  width: 12px;
+  height: 34px;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(0, 0, 0, .25);
+  border-radius: 4px;
+  background: var(--bad);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ew-resize;
+}
+.record-editor-toolbar,
+.record-editor-columns,
+.record-editor-stats,
+.record-editor-cut-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.record-editor-toolbar { flex-wrap: wrap; }
+.record-zoom-label { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.record-editor-stats > * { flex: 1; }
+.record-editor-stat {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.record-editor-stat span { display: block; color: var(--muted); font-size: 11px; }
+.record-editor-stat b { font-variant-numeric: tabular-nums; }
+.record-editor-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(220px, .8fr);
+  align-items: start;
+}
+.record-editor-columns > section {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.record-format-option {
+  display: block;
+  width: 100%;
+  margin-top: 7px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.record-format-option.on {
+  border-color: var(--accent);
+  background: var(--wash-accent);
+}
+.record-editor-error { color: var(--bad); min-height: 20px; }
+.record-editor-cuts { margin-top: 8px; display: grid; gap: 7px; }
+.record-editor-cut-row {
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+}
+.record-cut-swatch {
+  width: 9px;
+  height: 26px;
+  flex: 0 0 auto;
+  border-radius: 3px;
+  background: rgba(220, 38, 38, .55);
+}
+@media (max-width: 720px) {
+  .record-editor-columns { grid-template-columns: 1fr; }
+  .record-editor-stats { flex-direction: column; align-items: stretch; }
+  .record-zoom-label { margin-left: 0; width: 100%; }
+  .record-zoom-label input { flex: 1; min-width: 0; }
+  .record-editor-mask { padding: 0; }
+  .record-editor-modal {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .record-editor-modal > .record-editor {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .record-editor-modal > .modal-footer {
+    position: sticky;
+    bottom: -14px;
+    margin: 12px -14px -14px;
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+}
