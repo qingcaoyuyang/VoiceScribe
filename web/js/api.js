@@ -364,6 +364,8 @@ export const VS = {
   activeTasks: () => api.get("/api/tasks/active"),
   /** 纪要/画像待生成清单：只读推导，不会自行创建付费任务。 */
   pendingGeneration: () => api.get("/api/tasks/pending"),
+  /** 取消待生成候选；只隐藏当前指纹，有新语料/工程后会重新出现。 */
+  cancelPendingGeneration: (body) => api.post("/api/tasks/pending/cancel", body),
   task: (tid) => api.get(`/api/tasks/${tid}`),
   retryTask: (tid) => api.post(`/api/tasks/${tid}/retry`, {}),
   cancelTask: (tid) => api.post(`/api/tasks/${tid}/cancel`, {}),

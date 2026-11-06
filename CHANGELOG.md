@@ -4,6 +4,35 @@
 界面右上角与 GitHub Release 都读它。发版请用 `./release.sh "说明"`，不要手改版本号。
 
 
+## [0.23.0] - 2026-11-06
+
+录音页全新控制台设计并消除录音缓存误报，待生成任务支持取消且仅在工程完成后出现
+
+### 本次改动
+
+```
+ 25 files changed, 1057 insertions(+), 218 deletions(-)
+新增文件 1 个
+```
+
+### 提交
+
+- feat: require trim confirmation before project creation (6014955)
+- feat: add post-recording trim editor (609293a)
+- feat: make realtime transcription optional and failure-isolated (e38d820)
+- feat: add recording device picker and workbench (bb220ca)
+- feat: expose recording MP3 bitrate setting (ae1902b)
+- feat: support WAV and MP3 recording storage (fa69ef4)
+- feat: add recording trim model (e546a43)
+- docs: plan recording workbench implementation (6f9e8c4)
+- docs: design recording workbench workflow (56a836b)
+
+### 校验
+
+- 门禁：ruff / mypy / node --check / 凭据扫描 / pytest 全绿
+- 界面版本：右上角显示 `v0.23.0`（与本次 Release 对应）
+
+
 ## [0.22.1] - 2026-11-03
 
 待生成任务未配置模型单价时明确提示费用无法估算

@@ -54,6 +54,7 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "knowledge_connector_config",
     "knowledge_index_state",
     "knowledge_index_docs",
+    "pending_generation_dismissals",
 )
 
 
@@ -351,6 +352,14 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "M-30e",
         "CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_status "
         "ON knowledge_index_docs(status, updated_at DESC)",
+    ),
+    # v0.23：待生成任务取消。只存“用户不想再看到当前这一版候选”的指纹；
+    # 新工程/新增确认语料会改变指纹，从而让任务自动重新出现，不丢业务事实。
+    (
+        "M-31a",
+        "CREATE TABLE IF NOT EXISTS pending_generation_dismissals ("
+        "candidate_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     ),
 )
 

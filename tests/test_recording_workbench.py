@@ -44,6 +44,37 @@ def test_record_page_has_device_picker_and_live_toggle() -> None:
     assert 'id="editor-wave"' not in html, "听剪波形必须由结束后的弹窗动态创建"
 
 
+def test_record_page_uses_a_recording_console_instead_of_a_red_dot() -> None:
+    """录音主按钮是带波形与监视器的控制台，不再使用实心红圆点。"""
+
+    html = (WEB / "record.html").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'class="record-console"' in html
+    assert 'class="record-signal"' in html and html.count("<i></i>") >= 5
+    assert 'id="rec-persistence"' in html
+    assert "record-primary-icon" not in html
+    assert ".record-primary-display" in css and ".record-signal i" in css
+    assert "record-signal 0.92s" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
+
+
+def test_recording_db_fallback_is_inline_and_does_not_reuse_an_open_connection() -> None:
+    """持久化降级只在页内说明；再次开录前先释放旧连接，避免自愈升级被自己阻塞。"""
+
+    js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
+    begin = js.split("async function begin()", 1)[1].split(
+        "async function pauseOrResume()", 1
+    )[0]
+
+    assert begin.index("closeRecordingDb();") < begin.index("openRecordingDb();")
+    assert "await clearSession();" not in begin
+    assert "showPersistenceFallback(err);" in begin
+    assert 'toast("本机录音持久化不可用' not in js
+    assert "repairAttempts >= 3" in js
+    assert "db.onversionchange = () => db.close();" in js
+
+
 def test_record_device_enumeration_and_exact_constraint() -> None:
     js = (WEB / "js" / "record.js").read_text(encoding="utf-8")
     assert 'const DEVICE_KEY = "vs_record_device_id";' in js
@@ -97,6 +128,7 @@ def test_realtime_errors_are_isolated_from_recording() -> None:
 
 def test_editor_has_required_controls_and_original_audio_only() -> None:
     js = (WEB / "js" / "record-editor.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
     for marker in (
         'id: "editor-play"',
         'id: "editor-cut"',
@@ -110,8 +142,11 @@ def test_editor_has_required_controls_and_original_audio_only() -> None:
         "record-cut-zone",
         "record-cut-handle",
         "record-editor-modal",
+        "wrapper.appendChild(overlay)",
+        "shadowRoot instanceof ShadowRoot",
     ):
         assert marker in js
+    assert ".record-editor-wave-shell {\n  flex: 0 0 auto;" in css
     assert "原音试听" in js
     assert "成品试听" not in js
     assert "MIN_KEEP_MS" in js

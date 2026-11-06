@@ -172,6 +172,7 @@ def s7_env(pristine_golden: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
     db.close_thread_connection()
     db.init_db(pristine_golden["settings"].db_path)
+    repo_projects.set_status(pristine_golden["pid"], "finalized")
     _provider(pristine_golden["settings"])      # 画像作业要先有 Provider（默认这一个）
     yield pristine_golden
     db.close_thread_connection()

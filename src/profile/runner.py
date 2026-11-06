@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
-from src.constants import STAGE_PROFILE
+from src.constants import STABLE_PROJECT_STATUSES, STAGE_PROFILE
 from src.llm import prompts as llm_prompts
 from src.llm.client import ChatResult, chat
 from src.llm.registry import resolve
@@ -46,10 +46,20 @@ def _group_by_project(speaker_id: str) -> dict[str, list[Any]]:
     """这个人出现在哪些工程 → 每个工程取**全量**逐字稿。
 
     取全量而不是只取这个人的：话语占比与对话邻接都要跟同场的其他人比对才算得出来。
+    只纳入已完成/已定稿工程，避免用户仍在确认认名时提前固化画像证据。
     """
 
     mine = repo_utterances.all_by_speaker(speaker_id)
-    pids = list(dict.fromkeys(str(r.project_id) for r in mine))
+    pids: list[str] = []
+    seen: set[str] = set()
+    for row in mine:
+        pid = str(row.project_id)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        project = repo_projects.get_project(pid)
+        if project is not None and str(project.status) in STABLE_PROJECT_STATUSES:
+            pids.append(pid)
     return {pid: repo_utterances.all_by_project(pid) for pid in pids}
 
 
@@ -63,6 +73,9 @@ def anchor_project(speaker_id: str) -> str:
     counts: dict[str, int] = {}
     for r in repo_utterances.all_by_speaker(speaker_id):
         pid = str(r.project_id)
+        project = repo_projects.get_project(pid)
+        if project is None or str(project.status) not in STABLE_PROJECT_STATUSES:
+            continue
         counts[pid] = counts.get(pid, 0) + 1
     if not counts:
         return ""

@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from src.constants import TaskKind
+from src.constants import STABLE_PROJECT_STATUSES, TaskKind
 from src.logging_setup import get_logger
 from src.profile import runner as profile_runner
 from src.profile import stats
@@ -26,7 +26,6 @@ log = get_logger(__name__)
 # 与 stats 同门槛：过不了就别排作业（否则只是白写一行「语料不足」）
 MIN_CORPUS_MS = stats.MIN_CORPUS_MS
 MIN_UTTERANCES = stats.MIN_UTTERANCES
-
 STALE_CORPUS_RATIO = 1.2     # 有效语料量（语音时长 / 字符数）增长 20% → 该重算
 
 STATE_LABEL = {
@@ -40,10 +39,25 @@ STATE_LABEL = {
 }
 
 
-def coverage(sid: str) -> dict[str, Any]:
-    """这个人的当前语料覆盖：工程集合 + 句数 + 时长 + 文本量。"""
+def coverage(sid: str, *, stable_only: bool = False) -> dict[str, Any]:
+    """这个人的当前语料覆盖：工程集合 + 句数 + 时长 + 文本量。
+
+    ``stable_only`` 供待生成与画像作业使用：工程仍在待确认时，用户可能继续改认名，
+    提前汇总既会让画像来源不稳定，也会违背“工程完成后再出现待生成任务”的产品约定。
+    """
 
     rows = repo_utterances.all_by_speaker(sid)
+    if stable_only:
+        status_cache: dict[str, str] = {}
+        stable_rows = []
+        for row in rows:
+            pid = str(row.project_id)
+            if pid not in status_cache:
+                project = repo_projects.get_project(pid)
+                status_cache[pid] = str(project.status) if project is not None else ""
+            if status_cache[pid] in STABLE_PROJECT_STATUSES:
+                stable_rows.append(row)
+        rows = stable_rows
     per_project: dict[str, int] = {}
     ms_per_project: dict[str, int] = {}
     chars_per_project: dict[str, int] = {}
@@ -240,7 +254,11 @@ def profile_candidates() -> list[dict[str, Any]]:
 
     items: list[dict[str, Any]] = []
     for sp in repo_speakers.list_speakers(include_archived=False):
-        cov = coverage(sp.id)
+        cov = coverage(sp.id, stable_only=True)
+        if not cov["project_ids"]:
+            # 没有已完成/已定稿工程时，画像没有可用语料；不要把一个
+            # “来源工程 0 个项目”的无效候选塞进待生成列表。
+            continue
         state = profile_state(sp.id, cov=cov)
         if state["state"] not in ("missing", "stale", "failed"):
             continue
@@ -284,7 +302,7 @@ async def enqueue_profile(st: Any, sid: str, *, provider_id: str | None = None) 
     用户在设置里选的默认 Provider，不会因为「没人在旁边点按钮」而用错模型。
     """
 
-    cov = coverage(sid)
+    cov = coverage(sid, stable_only=True)
     if not cov["enough"]:
         return None
     row = repo_profiles.get_profile(sid)
@@ -325,7 +343,7 @@ async def batch(st: Any, *, scope: str = "needs_work", provider_id: str | None =
     enqueued: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for sp in repo_speakers.list_speakers():
-        state = profile_state(sp.id)
+        state = profile_state(sp.id, cov=coverage(sp.id, stable_only=True))
         if state["state"] not in want:
             continue
         if not state.get("enough"):

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VoiceScribe · 实时录制</title>
+  <title>VoiceScribe · 新建会议录音</title>
   <link rel="stylesheet" href="/css/style.css" />
   <script src="/js/theme.js"></script>
 </head>
@@ -32,53 +32,74 @@
     </div>
 
     <section class="card record-workbench" aria-labelledby="record-workbench-title">
-      <div class="record-workbench-head">
-        <div>
-          <h2 id="record-workbench-title">录音工作台</h2>
-          <p>结束并完成听剪后，才会创建工程并进入文件转写。</p>
+      <header class="record-workbench-head">
+        <div class="record-workbench-heading">
+          <span class="record-section-mark"><i aria-hidden="true"></i>LOCAL RECORDER</span>
+          <h2 id="record-workbench-title">会议录音室</h2>
+          <p>先完成采集与听剪，再创建工程。录音默认只保存在本机。</p>
         </div>
         <div class="record-state-pill" id="rec-state-pill">待录制</div>
-      </div>
+      </header>
 
-      <div class="record-setup-row">
-        <label class="record-field" for="record-device">
-          <span>录音设备</span>
-          <span class="record-select-wrap">
-            <select id="record-device" aria-describedby="device-hint">
-              <option value="">系统默认麦克风</option>
-            </select>
-          </span>
-        </label>
-        <button class="btn ghost sm" id="btn-detect-device" type="button">检测设备</button>
-        <div class="record-live-control">
-          <span>实时转写</span>
-          <button class="record-switch" id="btn-live" type="button"
-                  aria-pressed="false" aria-describedby="live-state">关</button>
-          <span class="small muted" id="live-state">默认关闭 · 不计流式费用</span>
+      <div class="record-console">
+        <div class="record-setup-strip">
+          <label class="record-field" for="record-device">
+            <span class="record-control-label"><small>INPUT</small><b>录音设备</b></span>
+            <span class="record-select-wrap">
+              <select id="record-device" aria-describedby="device-hint">
+                <option value="">系统默认麦克风</option>
+              </select>
+            </span>
+          </label>
+          <button class="btn ghost sm record-scan-button" id="btn-detect-device" type="button">检测设备</button>
+          <div class="record-live-control">
+            <span class="record-control-label"><small>OPTION</small><b>实时转写</b></span>
+            <button class="record-switch" id="btn-live" type="button"
+                    aria-pressed="false" aria-describedby="live-state">关</button>
+            <span class="small muted" id="live-state">默认关闭 · 不计流式费用</span>
+          </div>
+        </div>
+        <div class="record-device-hint" id="device-hint">首次使用请点“检测设备”授权并显示麦克风名称。</div>
+
+        <div class="record-stage">
+          <button class="record-primary" id="btn-start" type="button">
+            <span class="record-primary-display" aria-hidden="true">
+              <span class="record-signal"><i></i><i></i><i></i><i></i><i></i></span>
+              <span class="record-primary-kicker">REC</span>
+            </span>
+            <span class="record-primary-copy">
+              <b>开始录制</b>
+              <small>默认仅保存在本机</small>
+            </span>
+          </button>
+
+          <div class="record-monitor">
+            <div class="record-monitor-head">
+              <span>SESSION 01</span>
+              <span class="record-monitor-mode">LOCAL FIRST</span>
+            </div>
+            <div class="record-time" id="rec-timer">00:00</div>
+            <div class="record-level-row">
+              <span>麦克风电平</span>
+              <div class="progress" role="meter" aria-label="麦克风电平"><i id="rec-level"></i></div>
+            </div>
+            <div class="record-actions">
+              <button class="btn ghost" id="btn-pause" disabled>暂停</button>
+              <button class="btn bad" id="btn-stop" disabled>结束并听剪</button>
+              <button class="btn ghost" id="btn-retry" hidden>重试实时转写</button>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="small muted" id="device-hint">首次使用请点“检测设备”授权并显示麦克风名称。</div>
 
-      <div class="record-stage">
-        <button class="record-primary" id="btn-start" type="button">
-          <span class="record-primary-icon">●</span>
-          <b>开始录制</b>
-        </button>
-        <div class="record-time" id="rec-timer">00:00</div>
-        <div class="record-level-row">
-          <span>麦克风电平</span>
-          <div class="progress"><i id="rec-level"></i></div>
-        </div>
-        <div class="record-actions">
-          <button class="btn ghost" id="btn-pause" disabled>⏸ 暂停</button>
-          <button class="btn bad" id="btn-stop" disabled>⏹ 结束</button>
-          <button class="btn ghost" id="btn-retry" hidden>↻ 重试实时转写</button>
+      <div class="record-storage-note hidden" id="rec-persistence" role="status"></div>
+      <div class="record-footer-grid">
+        <div class="record-message" id="rec-status"></div>
+        <div class="record-footnote-stack">
+          <div class="small muted" id="rec-target"></div>
+          <div class="small muted" id="rec-cost"></div>
         </div>
       </div>
-
-      <div class="record-message" id="rec-status"></div>
-      <div class="small muted" id="rec-target"></div>
-      <div class="small muted" id="rec-cost"></div>
     </section>
 
     <section class="card hidden record-live-panel" id="live-panel">

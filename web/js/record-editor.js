@@ -342,7 +342,44 @@ export function openRecordingEditor({
 
   wavesurfer.on("ready", () => {
     const wrapper = wavesurfer.getWrapper();
+    const shadowRoot = wrapper.getRootNode();
     wrapper.style.position = "relative";
+    // 图层跟随 wavesurfer 的 wrapper，缩放和滚动后才能与波形共用坐标系。
+    // wrapper 位于 Shadow DOM，因此交互样式必须一并注入。
+    if (shadowRoot instanceof ShadowRoot) {
+      shadowRoot.appendChild(el("style", {
+        text: `
+          .record-editor-overlay {
+            position: absolute;
+            inset: 0;
+            z-index: 7;
+            pointer-events: none;
+          }
+          .record-cut-zone {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            background: rgba(220, 38, 38, .34);
+            border-inline: 2px solid #dc2626;
+            pointer-events: none;
+          }
+          .record-cut-handle {
+            position: absolute;
+            top: 50%;
+            z-index: 8;
+            width: 14px;
+            height: 34px;
+            transform: translate(-50%, -50%);
+            border: 1px solid rgba(0, 0, 0, .25);
+            border-radius: 4px;
+            background: #dc2626;
+            pointer-events: auto;
+            touch-action: none;
+            cursor: ew-resize;
+          }
+        `,
+      }));
+    }
     wrapper.appendChild(overlay);
     zoom.disabled = false;
     paint();

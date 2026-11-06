@@ -12,11 +12,11 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
-from src.api.schemas import ok, vs
+from src.api.schemas import PendingCancelBody, ok, vs
 from src.constants import TaskKind, TaskStatus
 from src.logging_setup import get_logger
-from src.pending_generation import pending_generation
-from src.pipeline.errors import ProjectNotFound, TaskNotFound
+from src.pending_generation import cancel_pending_generation, pending_generation
+from src.pipeline.errors import InvalidRequest, ProjectNotFound, TaskNotFound
 from src.storage import repo_projects
 
 log = get_logger(__name__)
@@ -79,6 +79,21 @@ async def get_pending_tasks(request: Request) -> dict[str, Any]:
     """待生成摘要：纯只读，用户确认前不创建任何付费作业。"""
 
     return ok(pending_generation(vs(request).settings))
+
+
+@router.post("/api/tasks/pending/cancel")
+async def cancel_pending_tasks(
+    request: Request, body: PendingCancelBody
+) -> dict[str, Any]:
+    """取消当前待生成候选；只写取消指纹，不删业务数据、不触发计费。"""
+
+    if not body.all and not body.keys:
+        raise InvalidRequest("请至少选择一个待生成任务，或选择全部取消")
+    return ok(cancel_pending_generation(
+        vs(request).settings,
+        keys=body.keys,
+        cancel_all=body.all,
+    ))
 
 
 @router.get("/api/tasks/{tid}")

@@ -1,20 +1,19 @@
 /**
- * record.js —— 麦克风实时转写（S8b / 《06》T-179+T-180）。
+ * record.js —— 新建会议录音工作台（设备选择 / 可选实时转写 / 结束听剪）。
  *
  * 数据链路：getUserMedia → AudioWorklet（每 200ms 一块 Float32）→ 主线程转 16k/16bit/单声道
- * 裸 PCM → 同源 WebSocket /ws/realtime 上行 → 云端逐帧回文字 → 这里上屏。
+ * 裸 PCM → IndexedDB 分块持久化；只有用户开启实时转写时，同一份 PCM 才旁路上行到
+ * 同源 WebSocket /ws/realtime。录音结束并完成听剪确认后，才生成工程。
  *
  * 四条产品约定（与库里其它页面一致的口径）：
  *   1) **实时只出字、不出说话人名** —— 认名要等保存成工程后的声纹比对；文案里说清楚，
  *      免得用户以为「它认得我」；
- *   2) **本地始终留一份 WAV**：云端断了、鉴权没过、用户中途暂停，录到的音频都不丢，
- *      随时能「保存为工程」补走 8 阶段流水线；
- *   3) 费用按**说出的话**算（暂停不计），1.0 元/小时；T-190 起默认收起（设置页可打开），
- *      不再让金额一直占着屏幕。
+ *   2) **本地始终保留录音草稿**：云端断了、鉴权没过、用户中途暂停，录到的音频都不丢；
+ *      关闭听剪弹窗也不会创建或删除工程；
+ *   3) 实时转写默认关闭；开启后按实际上行时长计费 1.0 元/小时（暂停不计），普通录音不上传；
  *   4) **T-214 录制韧性**：流式转写只是「顺带出字」的加速器，不是录音的前提。上行断了
- *      （等包超时 45000081、网络抖动、服务端繁忙）自动指数退避重连，**采集与本地 WAV 一秒
- *      都不停**；重连不成也不弹保存面板 —— 用户可以点「↻ 重试转写」，或直接结束，保存后
- *      由文件转写把逐字稿补齐（实时文字缺的那一小段不会丢，它在本地音频里）。
+ *      （等包超时 45000081、网络抖动、服务端繁忙）自动指数退避重连，**采集一秒都不停**；
+ *      重连不成也不打断录音 —— 用户可以点「↻ 重试转写」，或直接结束，确认后由文件转写补齐。
  *
  * 为什么不用 MediaRecorder：它输出的是压缩容器（webm/ogg），而流式识别要的是裸 PCM，
  * 转码反而多一道失真；AudioWorklet 直接拿原始采样，最干净。
@@ -203,12 +202,37 @@ function ensureRecordingStores(db, tx) {
 function recordingDbErrorMessage(err) {
   const raw = String((err && err.message) || err || "未知错误");
   if (/object store was not found|NotFoundError/i.test(raw)) {
-    return "录音缓存库结构异常，自动修复仍未完成。请关闭其他 VoiceScribe 标签页后刷新页面再试。";
+    return "浏览器暂时无法恢复本机录音缓存";
   }
   if (/blocked|占用|version/i.test(raw)) {
-    return "录音缓存库正在被其他 VoiceScribe 标签页占用。关闭其他页面后刷新即可继续。";
+    return "本机录音缓存正被其他 VoiceScribe 页面占用";
   }
   return raw;
+}
+
+function closeRecordingDb() {
+  if (!S.db) return;
+  try { S.db.close(); } catch (e) { /* 已关闭 */ }
+  S.db = null;
+}
+
+function showPersistenceFallback(err) {
+  const host = byId("rec-persistence");
+  if (!host) return;
+  S.persistError = recordingDbErrorMessage(err);
+  const title = document.createElement("b");
+  title.textContent = "本次录音使用临时内存缓存。";
+  const detail = document.createElement("span");
+  detail.textContent = " " + S.persistError + "；录音不会中断，但完成前请不要刷新或关闭本页。";
+  host.replaceChildren(title, detail);
+  host.classList.remove("hidden");
+}
+
+function hidePersistenceFallback() {
+  const host = byId("rec-persistence");
+  if (!host) return;
+  host.classList.add("hidden");
+  host.replaceChildren();
 }
 
 function openRecordingDb() {
@@ -237,6 +261,7 @@ function openRecordingDb() {
       req.onupgradeneeded = () => ensureRecordingStores(req.result, req.transaction);
       req.onsuccess = () => {
         const db = req.result;
+        db.onversionchange = () => db.close();
         if (!recordingDbNeedsRepair(db)) {
           succeed(db);
           return;
@@ -245,18 +270,18 @@ function openRecordingDb() {
         // 仅按固定版本打开会永远跳过 onupgradeneeded，于是每次录音都在这里降级到内存。
         const nextVersion = db.version + 1;
         db.close();
-        if (repairAttempts >= 1) {
+        if (repairAttempts >= 3) {
           fail(new Error("录音缓存库结构修复失败，请关闭其他 VoiceScribe 标签页后刷新"));
           return;
         }
         repairAttempts += 1;
-        open(nextVersion);
+        setTimeout(() => open(nextVersion), 0);
       };
       req.onerror = () => fail(req.error || new Error("IndexedDB 打开失败"));
       req.onblocked = () => {
         setTimeout(() => {
           fail(new Error("录音缓存库正在被其他标签页占用，请关闭其他 VoiceScribe 页面后重试"));
-        }, 5000);
+        }, 4000);
       };
     };
     open(0);
@@ -342,7 +367,7 @@ async function flushPending() {
       } catch (err) {
         // 落盘失败不能阻断录音：退回内存，保存时仍能拿到这段声音。
         S.pending.unshift(...batch);
-        S.persistError = String((err && err.message) || err);
+        showPersistenceFallback(err);
         const bytes = S.chunks.reduce((n, c) => n + c.length * 2, 0);
         if (bytes > CHUNK_MEMORY_WARN) {
           S.persistError += "；内存缓冲已超过 32MB，请尽快结束并保存";
@@ -373,7 +398,7 @@ async function clearSession(sessionId = S.sessionId) {
 }
 
 // ---------------- T-214 重连状态机 ----------------
-// 只影响「出字」，不影响「采集」：上行断了照样录，本地 WAV 一秒不停。
+// 只影响「出字」，不影响「采集」：上行断了照样录，本地草稿一秒不停。
 const RW = { running: false, wake: null, tries: 0, awaitingText: false };
 const RECONNECT_MAX_TRIES = 6;   // 1+2+4+8+8+8 ≈ 31 秒连续尝试，足够跨过大多数网络抖动
 const RECONNECT_BASE_MS = 1000;
@@ -382,12 +407,12 @@ let wsConn = null;               // 当前那条 /ws/realtime 连接（断线时
 // ---------------- 视图 ----------------
 
 const HINT = {
-  idle: "点「开始录制」，浏览器会请求麦克风权限。录音只在你说话时上行，本地同时留一份，随时可中止。",
-  starting: "正在连接语音服务…",
+  idle: "点「开始录制」，浏览器会请求麦克风权限。默认只在本机录音；开启实时转写后才会上传音频。",
+  starting: "正在准备麦克风…",
   recording: "正在录制：说慢一点、离麦克风近一点。灰色文字是还没定型的部分。",
-  paused: "已暂停（这期间不产生费用）。点「继续」接着录，前后文字会自动接上。",
+  paused: "已暂停。点「继续」接着录；开启实时转写时，前后文字会自动接上。",
   stopping: "正在收尾：等云端把最后一句定型，最多等 12 秒。",
-  stopped: "录制已结束。下面选「保存为工程」或「丢弃」。",
+  stopped: "录制已结束。请试听并完成裁剪，确认后才会生成工程。",
   saving: "正在保存确认后的录音…",
 };
 
@@ -421,9 +446,16 @@ function setPhase(phase) {
   const rec = phase === "recording";
   const paused = phase === "paused";
   byId("btn-start").disabled = phase !== "idle";
-  byId("btn-start").classList.toggle("recording", rec || paused);
+  byId("btn-start").classList.toggle("recording", rec);
+  byId("btn-start").classList.toggle("paused-mode", paused);
   const primaryLabel = byId("btn-start").querySelector("b");
   if (primaryLabel) primaryLabel.textContent = rec ? "正在录制" : paused ? "已暂停" : "开始录制";
+  const primaryHint = byId("btn-start").querySelector("small");
+  if (primaryHint) {
+    primaryHint.textContent = rec
+      ? "正在采集，可暂停或结束"
+      : paused ? "采集已暂停，继续后接着录" : "默认仅保存在本机";
+  }
   const pill = byId("rec-state-pill");
   if (pill) {
     pill.textContent = {
@@ -433,7 +465,7 @@ function setPhase(phase) {
     pill.classList.toggle("live", rec || paused);
   }
   byId("btn-pause").disabled = !(rec || paused);
-  byId("btn-pause").textContent = paused ? "▶ 继续" : "⏸ 暂停";
+  byId("btn-pause").textContent = paused ? "继续录制" : "暂停";
   byId("btn-stop").disabled = !(rec || paused);
   byId("record-device").disabled = !(phase === "idle" || phase === "stopped");
   byId("btn-detect-device").disabled = !(phase === "idle" || phase === "stopped");
@@ -459,7 +491,7 @@ function updateRetryButton() {
   const btn = byId("btn-retry");
   if (!btn) return;
   btn.disabled = !(canRetryLive() && !RW.running);
-  btn.textContent = RW.running ? "↻ 正在重连…" : "↻ 重试转写";
+  btn.textContent = RW.running ? "正在重连实时转写…" : "重试实时转写";
   byId("btn-retry").hidden = !canRetryLive();
 }
 
@@ -870,17 +902,16 @@ async function begin() {
   S.err = "";
   byId("save-panel").classList.add("hidden");
   setPhase("starting");
+  closeRecordingDb();
+  S.sessionId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  S.chunkSeq = 0;
   try {
     S.db = await openRecordingDb();
-    S.sessionId = S.sessionId || (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
-    S.chunkSeq = 0;
-    await clearSession();
     await saveSession({ startedAt: Date.now(), captured: 0, chunkCount: 0, pid: S.pid });
+    hidePersistenceFallback();
   } catch (err) {
-    S.db = null;
-    S.sessionId = S.sessionId || (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
-    S.persistError = recordingDbErrorMessage(err);
-    toast("本机录音持久化不可用，本次只保存在内存：" + S.persistError, "error", 8000);
+    closeRecordingDb();
+    showPersistenceFallback(err);
   }
   try {
     await startCapture();
@@ -1119,6 +1150,8 @@ async function reset() {
   S.liveStatus = "off";
   S.level = 0;
   S.err = "";
+  S.persistError = "";
+  hidePersistenceFallback();
   S.editor?.dispose();
   S.editor = null;
   S.editorChunks = [];
@@ -1193,7 +1226,9 @@ async function loadTarget() {
 /** 页面刷新/崩溃后恢复最近一次未保存录音：分块在 IndexedDB，不依赖内存。 */
 async function restorePendingSession() {
   try {
+    closeRecordingDb();
     S.db = await openRecordingDb();
+    hidePersistenceFallback();
     const sessions = await new Promise((resolve, reject) => {
       const tx = S.db.transaction(REC_STORE, "readonly");
       const req = tx.objectStore(REC_STORE).getAll();

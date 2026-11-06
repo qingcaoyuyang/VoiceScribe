@@ -39,7 +39,7 @@
 | 页面 | 地址 |
 |---|---|
 | 首页（上传 / 工程列表） | http://127.0.0.1:8787 |
-| 实时录制 | http://127.0.0.1:8787/record.html |
+| 新建录音 | http://127.0.0.1:8787/record.html |
 | 声纹库 | http://127.0.0.1:8787/speakers.html |
 | 设置（费用 / 清理 / 开关） | http://127.0.0.1:8787/settings.html |
 
@@ -48,7 +48,8 @@
 页发言人卡片上的「🧠 画像」按钮就是这么跳的）。画像总览里「一键补跑历史」会把还没做 / 过期的
 人排队生成一次（语料不足的人不排队、不花钱）。日常更推荐从顶栏后台任务坞的「待生成」页签进入：
 纪要和画像都会列出目标、全部来源工程、句数、Provider 与费用区间；点「确认生成」才调用模型，
-也可在顶部「一键生成全部」。工程定稿或新增项目只会刷新这张清单，不会自动扣费。
+也可在顶部「一键生成全部」。只有已完成/已定稿工程会进入清单；每项可单独取消，也可「全部取消」，
+取消不删除已有结果也不扣费，新工程或新确认语料到来时会自动重新出现。
 
 **改完代码页面还是老样子？先看清是哪种旧。** 后端改动必须重启（`./stop.sh && ./preview.sh`）；
 纯前端改动不需要重启，正常情况下刷新页面就能看到。若刷新也没变，先确认服务发的是不是新文件
@@ -76,6 +77,8 @@
 |---|---|
 | `uv run pytest tests -q` | 全量测试（条数以 `--collect-only` 为准，离线） |
 | `uv run pytest tests/test_realtime.py -q` | 只跑某个文件 |
+| `.venv/bin/python -m pytest tests/test_recording_workbench.py -q` | 录音设备、可选实时转写、听剪与保存契约 |
+| `node --test tests/js/record_trim.test.mjs` | 听剪区间、PCM 切片与 WAV 头算法测试 |
 | `uv run ruff check src tests scripts` | 静态检查 |
 | `uv run mypy src` | 类型检查（strict） |
 | `uv run python scripts/check_no_secrets.py` | 凭据泄漏扫描（提交前必过） |

@@ -100,6 +100,14 @@ def pending_env(tmp_db: Any, test_settings: Settings) -> Iterator[dict[str, Any]
         color="#3B82F6",
         model_version="test",
     )
+    empty_sid = new_id()
+    repo_speakers.create_speaker(
+        sid=empty_sid,
+        name="无稳定语料",
+        center=numpy.zeros(EMBED_DIM, dtype=numpy.float32),
+        color="#64748B",
+        model_version="test",
+    )
     _utterances(p1.id, sid, 12)
     _utterances(p2.id, sid, 12)
     _utterances(p3.id, sid, 1)
@@ -118,6 +126,7 @@ def pending_env(tmp_db: Any, test_settings: Settings) -> Iterator[dict[str, Any]
         "p2": p2.id,
         "p3": p3.id,
         "sid": sid,
+        "empty_sid": empty_sid,
         "provider": provider.id,
     }
     repo_speakers.set_secret_box(None, required=False)
@@ -153,18 +162,67 @@ def test_pending_endpoint_is_read_only_and_lists_project_sources(
     assert len(profiles) == 1
     profile = profiles[0]
     assert profile["speaker_id"] == pending_env["sid"]
+    assert all(item["source_projects"] for item in profiles), "没有稳定来源的画像不应进入待生成"
+    assert pending_env["empty_sid"] not in {item["speaker_id"] for item in profiles}
     assert {src["project_id"] for src in profile["source_projects"]} == {
-        pending_env["p1"], pending_env["p2"], pending_env["p3"],
+        pending_env["p1"], pending_env["p2"],
     }
     by_project = {src["project_id"]: src for src in profile["source_projects"]}
     assert by_project[pending_env["p1"]]["sentences"] == 12
     assert by_project[pending_env["p2"]]["sentences"] == 12
-    assert by_project[pending_env["p3"]]["sentences"] == 1
+    assert pending_env["p3"] not in by_project, "待确认工程不能提前进入画像来源"
     assert profile["eligible"] is True
     assert data["provider"]["name"] == "测试模型"
     assert data["summary"]["priced"] is True
     assert data["summary"]["unpriced"] == 0
     assert data["summary"]["est_cost_max_yuan"] >= data["summary"]["est_cost_yuan"] > 0
+
+
+def test_pending_cancel_hides_until_new_evidence_and_never_deletes_business_data(
+    pending_env: dict[str, Any],
+) -> None:
+    """取消只记住当前候选指纹；新增确认语料后同一任务会自动重新出现。"""
+
+    before = _counts()
+    with TestClient(create_app(pending_env["settings"])) as api:
+        data = api.get("/api/tasks/pending").json()["data"]
+        note = next(
+            item for item in data["items"]
+            if item["kind"] == TaskKind.NOTES.value and item["project_id"] == pending_env["p1"]
+        )
+        cancelled = api.post(
+            "/api/tasks/pending/cancel",
+            json={"keys": [note["key"]], "all": False},
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["data"] == {"cancelled": 1, "remaining": 2}
+
+        visible = api.get("/api/tasks/pending").json()["data"]
+        note_keys = {
+            item["key"] for item in visible["items"] if item["kind"] == TaskKind.NOTES.value
+        }
+        assert note["key"] not in note_keys
+
+        _utterances(pending_env["p1"], pending_env["sid"], 1, start_seq=12)
+        reopened = api.get("/api/tasks/pending").json()["data"]
+        note_keys = {
+            item["key"] for item in reopened["items"] if item["kind"] == TaskKind.NOTES.value
+        }
+        assert note["key"] in note_keys
+
+        all_cancelled = api.post(
+            "/api/tasks/pending/cancel", json={"all": True, "keys": []}
+        )
+        assert all_cancelled.status_code == 200, all_cancelled.text
+        assert all_cancelled.json()["data"]["remaining"] == 0
+    assert _counts() == before
+
+
+def test_pending_cancel_rejects_empty_target(pending_env: dict[str, Any]) -> None:
+    with TestClient(create_app(pending_env["settings"])) as api:
+        response = api.post("/api/tasks/pending/cancel", json={"keys": [], "all": False})
+    assert response.status_code == 400
+    assert "至少选择一个" in response.json()["message"]
 
 
 def test_pending_hides_running_jobs_and_marks_no_provider(

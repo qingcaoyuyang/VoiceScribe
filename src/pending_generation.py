@@ -1,21 +1,23 @@
 """后台任务坞的“待生成”候选推导。
 
 候选只从现有业务事实实时计算，不建第二张任务表，也不写 note/profile/task/llm_call。
-用户确认后才调用既有单条接口，因此刷新页面、开关设置都不会产生费用。
+用户取消时只记录候选指纹到 ``pending_generation_dismissals``；用户确认后才调用既有
+单条接口，因此刷新页面、开关设置或取消都不会产生费用。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from src.api.routes_notes import estimate_note_cost
-from src.constants import TaskKind
+from src.constants import STABLE_PROJECT_STATUSES, TaskKind
 from src.llm import registry as llm_registry
 from src.pipeline.errors import VoiceScribeError
 from src.profile import sync as profile_sync
-from src.storage import repo_llm, repo_projects, repo_utterances
+from src.storage import repo_llm, repo_pending, repo_projects, repo_utterances
 
-STABLE_PROJECT_STATUSES = frozenset({"completed_named", "finalized"})
 NOTE_RUNNING_STATUSES = frozenset({"ok", "pending", "running"})
 
 
@@ -54,6 +56,15 @@ def _note_reason(note: repo_llm.NoteRow | None) -> str:
     if note.status == "partial":
         return "上次只生成了部分纪要产物，可重新生成"
     return "有新的会议纪要需要生成"
+
+
+def _fingerprint(payload: dict[str, Any]) -> str:
+    """候选内容的稳定指纹；任何来源语料或状态变化都应得到新值。"""
+
+    raw = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _note_items(settings: Any, provider: Any | None, disabled: str) -> list[dict[str, Any]]:
@@ -107,6 +118,14 @@ def _note_items(settings: Any, provider: Any | None, disabled: str) -> list[dict
             "eligible": provider is not None,
             "disabled_reason": disabled,
             "cost": cost,
+            "fingerprint": _fingerprint({
+                "kind": "notes",
+                "project_id": proj.id,
+                "sentences": sentence_count,
+                "chars": chars,
+                "note_id": note.id if note is not None else "",
+                "note_status": note.status if note is not None else "",
+            }),
         })
     return items
 
@@ -149,6 +168,22 @@ def _profile_items(settings: Any, provider: Any | None, disabled: str) -> list[d
             "eligible": provider is not None and enough,
             "disabled_reason": disabled_reason,
             "cost": cost,
+            "fingerprint": _fingerprint({
+                "kind": "profile",
+                "speaker_id": cand["speaker_id"],
+                "state": cand["state"],
+                "sentences": cand["sentences"],
+                "seconds": cand["seconds"],
+                "chars": cand["chars"],
+                "sources": [
+                    {
+                        "project_id": src["project_id"],
+                        "sentences": src["sentences"],
+                        "seconds": src.get("seconds", 0),
+                    }
+                    for src in cand["source_projects"]
+                ],
+            }),
         })
     return items
 
@@ -157,9 +192,14 @@ def pending_generation(settings: Any) -> dict[str, Any]:
     """返回任务坞完整快照；调用方只读展示，不在这里执行任何生成动作。"""
 
     provider, provider_view, disabled = _provider_snapshot(settings)
-    items = [
+    all_items = [
         *_note_items(settings, provider, disabled),
         *_profile_items(settings, provider, disabled),
+    ]
+    dismissed = repo_pending.dismissed_fingerprints()
+    items = [
+        item for item in all_items
+        if dismissed.get(str(item["key"])) != item["fingerprint"]
     ]
     notes = sum(1 for item in items if item["kind"] == TaskKind.NOTES.value)
     profiles = sum(1 for item in items if item["kind"] == TaskKind.PROFILE.value)
@@ -183,4 +223,29 @@ def pending_generation(settings: Any) -> dict[str, Any]:
                 sum(float(item["cost"]["est_cost_max_yuan"]) for item in eligible), 6
             ),
         },
+    }
+
+
+def cancel_pending_generation(
+    settings: Any,
+    *,
+    keys: list[str] | None = None,
+    cancel_all: bool = False,
+) -> dict[str, Any]:
+    """把当前候选移出“待生成”；不删除业务数据，也不产生任何模型调用。"""
+
+    before = pending_generation(settings)
+    visible = list(before["items"])
+    if cancel_all:
+        targets = visible
+    else:
+        wanted = set(keys or [])
+        targets = [item for item in visible if str(item["key"]) in wanted]
+    count = repo_pending.dismiss([
+        (str(item["key"]), str(item["fingerprint"])) for item in targets
+    ])
+    after = pending_generation(settings)
+    return {
+        "cancelled": count,
+        "remaining": int(after["summary"]["total"]),
     }

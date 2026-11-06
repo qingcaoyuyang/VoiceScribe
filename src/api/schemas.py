@@ -424,6 +424,17 @@ class ProfileSyncBody(BaseModel):
     dry_run: bool = False
 
 
+class PendingCancelBody(BaseModel):
+    """POST /api/tasks/pending/cancel：取消一个或多个待生成候选。
+
+    取消只隐藏当前候选指纹，不删除纪要/画像或调用记录；有新语料、新工程或状态变化时，
+    候选会自动重新出现。``all=true`` 忽略 keys，取消当前列表里的全部候选。
+    """
+
+    keys: list[str] = Field(default_factory=list, max_length=500)
+    all: bool = False
+
+
 class SettingsPutBody(BaseModel):
     """PUT /api/settings：只接受 TUNABLE_KEYS 白名单里的键（H5：阈值集中管理）。"""
 

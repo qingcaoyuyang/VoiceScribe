@@ -354,6 +354,19 @@ export function initTaskDock() {
     }
   }
 
+  async function cancelOne(item, button) {
+    if (button) button.disabled = true;
+    try {
+      await VS.cancelPendingGeneration({ keys: [item.key], all: false });
+      toast(`${item.kind_label}「${item.title}」已移出待生成`, "info");
+      await refresh();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   function showBatchResult(results) {
     const ok = results.filter((row) => row.ok);
     const failed = results.filter((row) => !row.ok);
@@ -431,30 +444,78 @@ export function initTaskDock() {
     }
   }
 
-  function pendingCard(item, data, generateAllButton) {
+  async function cancelAll(data, button) {
+    const total = Array.isArray(data.items) ? data.items.length : 0;
+    if (!total) return;
+    if (!window.confirm(
+      `将 ${total} 项任务移出“待生成”？\n\n`
+      + "不会删除已有纪要或画像，也不会产生费用；"
+      + "以后有新工程或新增确认语料时，它们会自动重新出现。",
+    )) return;
+    if (button) button.disabled = true;
+    try {
+      const result = await VS.cancelPendingGeneration({ all: true, keys: [] });
+      toast(`已取消 ${Number(result.cancelled || 0)} 项待生成任务`, "info");
+      await refresh();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function pendingMetric(label, value) {
+    return el("div", { class: "taskdock-pending-metric" }, [
+      el("span", { text: label }),
+      el("b", { text: value }),
+    ]);
+  }
+
+  function pendingCard(item, data) {
     const disabled = !item.eligible;
-    const btn = el("button", {
+    const confirm = el("button", {
       class: "btn xs primary", type: "button", text: "确认生成", disabled,
       title: disabled ? (item.disabled_reason || "当前不可生成") : "确认后进入后台队列",
     });
-    btn.addEventListener("click", () => generateOne(item, btn));
-    return el("section", { class: "taskdock-pending-card" }, [
+    confirm.addEventListener("click", () => generateOne(item, confirm));
+    const cancel = el("button", {
+      class: "btn xs ghost taskdock-pending-cancel", type: "button", text: "取消",
+      title: "移出待生成；有新语料时会自动重新出现",
+    });
+    cancel.addEventListener("click", () => cancelOne(item, cancel));
+    const sourceRows = Array.isArray(item.source_projects) ? item.source_projects : [];
+    const corpus = item.kind === "profile"
+      ? `${Number(item.seconds || 0)} 秒 · ${Number(item.sentences || 0)} 句`
+      : `${Number(item.sentences || 0)} 句 · ${Number(item.chars || 0)} 字`;
+    return el("section", {
+      class: "taskdock-pending-card" + (disabled ? " blocked" : ""),
+      "data-pending-key": item.key,
+    }, [
       el("div", { class: "taskdock-pending-head" }, [
         el("span", { class: "taskdock-kind", text: item.kind === "notes" ? "记" : "人" }),
-        el("div", { class: "grow" }, [
-          el("strong", { text: item.title }),
-          el("div", { class: "small muted", text: item.reason || "" }),
+        el("div", { class: "taskdock-pending-title" }, [
+          el("div", { class: "taskdock-pending-titleline" }, [
+            el("strong", { text: item.title }),
+            el("span", {
+              class: "tag " + (disabled ? "candidate" : "auto"),
+              text: disabled ? "不可生成" : "待确认",
+            }),
+          ]),
+          el("p", { text: item.reason || "" }),
         ]),
-        el("span", { class: "tag " + (disabled ? "candidate" : "auto"),
-          text: disabled ? "不可生成" : "待确认" }),
+      ]),
+      el("div", { class: "taskdock-source-block" }, [
+        el("div", { class: "taskdock-source-head" }, [
+          el("span", { text: "来源工程" }),
+          el("span", { class: "mono", text: `${sourceRows.length} 个项目` }),
+        ]),
+        sourceProjects(item),
       ]),
       el("div", { class: "taskdock-pending-meta" }, [
-        el("span", { text: item.sentences ? `${item.sentences} 句语料` : "" }),
-        el("span", { text: moneyRange(item) }),
-        el("span", { text: `Provider：${data.provider ? data.provider.name : "未配置"}` }),
+        pendingMetric("语料", corpus),
+        pendingMetric("费用", moneyRange(item)),
+        pendingMetric("Provider", data.provider ? data.provider.name : "未配置"),
       ]),
-      el("div", { class: "taskdock-source-label", text: "来源工程" }),
-      sourceProjects(item),
       item.disabled_reason ? el("div", { class: "small taskdock-disabled",
         text: item.disabled_reason }) : null,
       el("div", { class: "taskdock-pending-actions" }, [
@@ -465,8 +526,7 @@ export function initTaskDock() {
             : `/project.html?id=${encodeURIComponent(item.project_id)}`,
           text: item.kind === "profile" ? "查看人物" : "查看工程",
         }),
-        el("span", { style: { flex: "1" } }),
-        btn,
+        el("div", { class: "taskdock-pending-buttons" }, [cancel, confirm]),
       ]),
     ]);
   }
@@ -496,13 +556,20 @@ export function initTaskDock() {
             + ` · ${data.provider ? data.provider.name : "未配置 Provider"}` }),
       ]),
     ]);
-    const all = el("button", {
+    const generateAllButton = el("button", {
       class: "btn sm primary", type: "button", text: "一键生成全部",
       disabled: eligibleCount === 0,
     });
-    all.addEventListener("click", () => generateAll(data, all));
-    head.appendChild(all);
-    const cards = items.map((item) => pendingCard(item, data, all));
+    generateAllButton.addEventListener("click", () => generateAll(data, generateAllButton));
+    const cancelAllButton = el("button", {
+      class: "btn sm ghost taskdock-pending-cancel", type: "button", text: "全部取消",
+    });
+    cancelAllButton.addEventListener("click", () => cancelAll(data, cancelAllButton));
+    head.appendChild(el("div", { class: "taskdock-pending-toolbar-actions" }, [
+      cancelAllButton,
+      generateAllButton,
+    ]));
+    const cards = items.map((item) => pendingCard(item, data));
     body.replaceChildren(head, ...cards);
   }
 

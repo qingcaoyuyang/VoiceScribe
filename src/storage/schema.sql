@@ -492,3 +492,12 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_project
   ON knowledge_index_docs(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_knowledge_index_docs_status
   ON knowledge_index_docs(status, updated_at DESC);
+
+-- 待生成任务的显式取消（v0.23）：只记住用户取消时的候选指纹，不删纪要/画像原文，
+-- 也不影响计费事实。候选语料或状态变化后指纹变化，任务会自动重新出现。
+CREATE TABLE IF NOT EXISTS pending_generation_dismissals (
+  candidate_key TEXT PRIMARY KEY,
+  fingerprint   TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);

@@ -134,6 +134,12 @@ class ProjectStatus(StrEnum):
     FAILED = "failed"
 
 
+STABLE_PROJECT_STATUSES: Final[frozenset[str]] = frozenset({
+    ProjectStatus.COMPLETED_NAMED.value,
+    ProjectStatus.FINALIZED.value,
+})
+
+
 class TaskStatus(StrEnum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"

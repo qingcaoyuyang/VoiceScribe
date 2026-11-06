@@ -603,7 +603,10 @@ def test_recording_db_self_heals_missing_object_stores() -> None:
     assert "db.version + 1" in record
     assert "indexedDB.open(REC_DB)" in record
     assert "function recordingDbErrorMessage" in record
-    assert "关闭其他 VoiceScribe 标签页后刷新页面再试" in record
+    assert "repairAttempts >= 3" in record
+    assert "db.onversionchange = () => db.close();" in record
+    assert "showPersistenceFallback(err)" in record
+    assert 'toast("本机录音持久化不可用' not in record
 
 
 def test_project_list_paginates_and_poll_preserves_loaded_rows() -> None:
@@ -933,12 +936,16 @@ def test_pending_generation_taskdock_is_confirmed_and_cost_visible() -> None:
     assert "待生成" in dock
     assert '"pending"' in dock and "tabPending" in dock
     assert "source_projects" in dock and "来源工程" in dock
-    assert "一键生成全部" in dock and "确认生成" in dock
+    assert "一键生成全部" in dock and "全部取消" in dock
+    assert "确认生成" in dock and "cancelPendingGeneration" in api
     assert "VS.createNote" in dock and "VS.createProfile" in dock
     assert "disabled_reason" in dock and "est_cost_max_yuan" in dock
     assert "summary.priced" in dock and "费用无法估算" in dock
     assert "provider" in dock and "部分失败" in dock
     assert ".taskdock-pending" in css or ".taskdock-source-list" in css
+    assert "grid-template-columns: repeat(3, minmax(0, 1fr));" in css
+    assert ".taskdock-pending-actions {\n  display: flex;" in css
+    assert "border-top: 1px solid var(--line);" in css
 
 
 def test_speaker_confirmation_is_one_searchable_ranking_workbench() -> None:
