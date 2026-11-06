@@ -141,11 +141,13 @@ def _profile_items(settings: Any, provider: Any | None, disabled: str) -> list[d
         if not enabled:
             continue
         enough = bool(cand["enough"])
-        disabled_reason = disabled if provider is None else (
-            "" if enough else "语料不足（需 ≥180 秒且 ≥20 句已认名发言）"
-        )
+        # 语料不足的画像既不可能生成，也不该用一条“不可生成”任务反复打扰用户。
+        # 等这个人的已定稿语料达到门槛后，profile_candidates 会自然把它重新纳入。
+        if not enough:
+            continue
+        disabled_reason = disabled
         cost: dict[str, Any] | None = None
-        if provider is not None and enough:
+        if provider is not None:
             cost = profile_sync.estimate_profile_cost(cand, settings, provider)
         source_names = "、".join(src["name"] for src in cand["source_projects"])
         items.append({
@@ -165,7 +167,7 @@ def _profile_items(settings: Any, provider: Any | None, disabled: str) -> list[d
             "source_projects": cand["source_projects"],
             "source_label": source_names,
             "new_project_ids": cand["new_project_ids"],
-            "eligible": provider is not None and enough,
+            "eligible": provider is not None,
             "disabled_reason": disabled_reason,
             "cost": cost,
             "fingerprint": _fingerprint({

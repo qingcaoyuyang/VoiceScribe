@@ -967,6 +967,25 @@ def test_speaker_confirmation_is_one_searchable_ranking_workbench() -> None:
     assert ".speaker-workbench" in css
 
 
+def test_named_speaker_card_has_scoped_quick_confirm_and_identity_filter() -> None:
+    """已命名卡片可直接确认匹配；逐句/首段只筛当前 speaker_id，不串到同编号其他人。"""
+
+    project = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    matches = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert "openQuickConfirmDialog" in project and "确认匹配" in project
+    assert "only_speaker_id" in project and "speakerUids" in project
+    assert "firstMsForSpeaker" in project and 'kind: "speaker"' in project
+    assert 'f.kind === "speaker"' in project and "u.speaker_id === f.value" in project
+    assert "openQuickConfirmDialog" in matches and "only_speaker_id" in matches
+    assert "系统当前识别" in matches and "其他候选" in matches
+    assert "已获得该说话人同意" in matches
+    assert "speaker_id" in api and "q.set(\"speaker_id\", speakerId)" in api
+    assert ".quick-confirm-list" in css and ".quick-confirm-option.selected" in css
+
+
 def test_playback_return_and_manual_group_split_are_first_class_actions() -> None:
     """播放中可一键回到当前句；多选句子可一键拆成新说话人并保留撤销。"""
 
@@ -1193,8 +1212,12 @@ def test_unnamed_card_is_not_squeezed_out_of_the_rail() -> None:
     summary_rule = css.split(".spk-summary {", 1)[1].split("}", 1)[0]
     assert "display: block" in summary_rule, "摘要条写成 display:none 就等于把定位入口藏了"
 
-    # ④ 卡片里的按钮行/徽标行不许换行 —— 这一栏窄，换行就把卡片顶出栏外
-    for sel in (".spk-card .acts {", ".spk-card .stats {", ".spk-mini {"):
+    # ④ 按钮改成固定三列网格，避免五个按钮横滚时最后一个不可见；
+    #    徽标行仍不换行，防止窄栏把卡片继续撑高。
+    acts_rule = css.split(".spk-card .acts {", 1)[1].split("}", 1)[0]
+    assert "grid-template-columns: repeat(3, minmax(0, 1fr))" in acts_rule
+    assert "overflow-x" not in acts_rule
+    for sel in (".spk-card .stats {", ".spk-mini {"):
         rule = css.split(sel, 1)[1].split("}", 1)[0]
         assert "nowrap" in rule, f"{sel} 必须 flex-wrap: nowrap，否则卡片变高被挤出栏"
 

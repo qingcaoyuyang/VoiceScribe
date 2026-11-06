@@ -225,6 +225,72 @@ def test_pending_cancel_rejects_empty_target(pending_env: dict[str, Any]) -> Non
     assert "至少选择一个" in response.json()["message"]
 
 
+def test_pending_never_shows_profile_that_cannot_meet_the_corpus_threshold(
+    pending_env: dict[str, Any],
+) -> None:
+    """语料不足的画像不进入待生成：它不是可执行待办，只会制造无效打扰。"""
+
+    sid = new_id()
+    repo_speakers.create_speaker(
+        sid=sid,
+        name="语料不足的人",
+        center=numpy.zeros(EMBED_DIM, dtype=numpy.float32),
+        color="#64748B",
+        model_version="test",
+    )
+    _utterances(pending_env["p1"], sid, 7)
+
+    data = pending_generation(pending_env["settings"])
+    profiles = [item for item in data["items"] if item["kind"] == TaskKind.PROFILE.value]
+    assert sid not in {item["speaker_id"] for item in profiles}
+    assert data["summary"]["profiles"] == 1
+    assert all(item["eligible"] for item in profiles)
+
+
+def test_new_projects_extend_one_profile_candidate_instead_of_creating_duplicates(
+    pending_env: dict[str, Any],
+) -> None:
+    """同一人的新工程只扩充原画像任务的来源，不再生成第二条画像任务。"""
+
+    p3 = _project("项目丁", "finalized")
+    p4 = _project("项目戊", "completed_named")
+    repo_profiles.upsert_profile(
+        pending_env["sid"],
+        status="ok",
+        generation=1,
+        evidence_json={
+            "projects": [
+                {"project_id": pending_env["p1"], "sentences": 12,
+                 "corpus_ms": 120_000, "chars": 480},
+                {"project_id": pending_env["p2"], "sentences": 12,
+                 "corpus_ms": 120_000, "chars": 480},
+            ],
+        },
+        content_json={},
+    )
+
+    _utterances(p3.id, pending_env["sid"], 12)
+    first = pending_generation(pending_env["settings"])
+    profiles = [item for item in first["items"] if item["kind"] == TaskKind.PROFILE.value]
+    assert len(profiles) == 1
+    item = profiles[0]
+    key = item["key"]
+    assert {src["project_id"] for src in item["source_projects"]} == {
+        pending_env["p1"], pending_env["p2"], p3.id,
+    }
+    assert item["new_project_ids"] == [p3.id]
+
+    _utterances(p4.id, pending_env["sid"], 12)
+    second = pending_generation(pending_env["settings"])
+    profiles = [item for item in second["items"] if item["kind"] == TaskKind.PROFILE.value]
+    assert len(profiles) == 1, "新工程不能给同一个人再建第二条画像任务"
+    assert profiles[0]["key"] == key
+    assert {src["project_id"] for src in profiles[0]["source_projects"]} == {
+        pending_env["p1"], pending_env["p2"], p3.id, p4.id,
+    }
+    assert set(profiles[0]["new_project_ids"]) == {p3.id, p4.id}
+
+
 def test_pending_hides_running_jobs_and_marks_no_provider(
     pending_env: dict[str, Any],
 ) -> None:

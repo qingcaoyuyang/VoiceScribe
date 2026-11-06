@@ -204,6 +204,90 @@ def test_only_unnamed_unassign_does_not_clear_named_rows(
         assert r.speaker_id is None and r.match_state == "new" and bool(r.corrected)
 
 
+def test_quick_confirm_is_scoped_to_the_current_speaker_id(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """快速确认只锁当前人的句子；混组中的其他人、未认名句一句都不能被改写。"""
+
+    pid = pristine_golden["pid"]
+    sid_a = _make_speaker(pristine_client, pid, 1, "快速确认-甲")
+    sid_b = _make_speaker(pristine_client, pid, 3, "快速确认-乙")
+
+    raw_a_uids = _ids(pid, 1)
+    moved_to_b = raw_a_uids[:6]
+    _data(pristine_client.post(
+        f"/api/projects/{pid}/utterances/reassign",
+        json={"uids": moved_to_b, "action": "assign", "speaker_id": sid_b},
+    ))
+    keep_unnamed = raw_a_uids[6:9]
+    _data(pristine_client.post(
+        f"/api/projects/{pid}/utterances/reassign",
+        json={"uids": keep_unnamed, "action": "unassign"},
+    ))
+
+    b_before = {
+        uid: (_row(pid, uid).speaker_id, _row(pid, uid).match_state,
+              bool(_row(pid, uid).corrected))
+        for uid in moved_to_b
+    }
+    unnamed_before = {
+        uid: (_row(pid, uid).speaker_id, _row(pid, uid).match_state,
+              bool(_row(pid, uid).corrected))
+        for uid in keep_unnamed
+    }
+
+    response = _data(pristine_client.post(
+        f"/api/projects/{pid}/speakers/1/resolve",
+        json={
+            "action": "confirm",
+            "speaker_id": sid_a,
+            "apply_all": True,
+            "only_speaker_id": sid_a,
+            "consent": True,
+        },
+    ))
+    assert response["applied"] == len(raw_a_uids) - 9
+
+    a_rows = [r for r in repo_utterances.rows_by_speaker_raw(pid, 1)
+              if r.speaker_id == sid_a]
+    assert a_rows and all(r.match_state == "manual" and bool(r.corrected) for r in a_rows)
+    for uid, expected in b_before.items():
+        r = _row(pid, uid)
+        assert (r.speaker_id, r.match_state, bool(r.corrected)) == expected, uid
+    for uid, expected in unnamed_before.items():
+        r = _row(pid, uid)
+        assert (r.speaker_id, r.match_state, bool(r.corrected)) == expected, uid
+
+
+def test_matches_can_be_limited_to_one_speaker_inside_a_mixed_group(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """快速确认的匹配排行只使用当前人的句子，不被同编号的其他人稀释。"""
+
+    pid = pristine_golden["pid"]
+    _make_speaker(pristine_client, pid, 1, "匹配范围-甲")
+    sid_b = _make_speaker(pristine_client, pid, 3, "匹配范围-乙")
+    chosen = _ids(pid, 1)[:5]
+    _data(pristine_client.post(
+        f"/api/projects/{pid}/utterances/reassign",
+        json={"uids": chosen, "action": "assign", "speaker_id": sid_b},
+    ))
+
+    whole = _data(pristine_client.get(
+        f"/api/projects/{pid}/speakers/1/matches"
+    ))
+    scoped = _data(pristine_client.get(
+        f"/api/projects/{pid}/speakers/1/matches?speaker_id={sid_b}"
+    ))
+    expected_enrollable = sum(
+        1 for r in repo_utterances.rows_by_speaker_raw(pid, 1)
+        if r.speaker_id == sid_b and r.enrollable
+    )
+    assert scoped["enrollable_count"] == expected_enrollable
+    assert scoped["enrollable_count"] < whole["enrollable_count"]
+    assert all(item["speaker_id"] for item in scoped["items"])
+
+
 def test_whole_group_unassign_then_confirm_can_name_back(
     pristine_client: TestClient, pristine_golden: dict[str, Any]
 ) -> None:

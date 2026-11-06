@@ -233,6 +233,167 @@ export async function openMatchesDialog(o) {
 }
 
 /**
+ * 快速确认系统已经给出的人名：只确认当前 person 在工程里的那批句子。
+ *
+ * 与「调整归属 / 建档」分开：这里不提供撤销、建档、无需识别等复杂动作，
+ * 只显示系统当前识别结果、匹配百分比和其他候选，让用户二次确认以防误点。
+ */
+export async function openQuickConfirmDialog(o) {
+  const card = o.card;
+  const currentId = String(card && card.speaker_id ? card.speaker_id : "");
+  if (!currentId) {
+    toast("这张卡片还没有系统识别结果，请使用「确认身份 / 建档」", "info");
+    return null;
+  }
+
+  const host = el("div", {}, [
+    el("div", { class: "small muted", text: "正在读取这个人当前的声纹匹配…" }),
+  ]);
+  const consent = el("input", { type: "checkbox", id: "quick-confirm-consent" });
+  const confirm = el("button", {
+    class: "btn primary", type: "button", text: "确认匹配", disabled: true,
+  });
+  const selectionNote = el("span", { class: "quick-confirm-selection" });
+  const cancel = el("button", {
+    class: "btn ghost", type: "button", text: "取消",
+  });
+  const footer = [cancel, selectionNote, confirm];
+  const d = dialog("确认匹配 · " + (card.name || "当前识别结果"), host, { footer });
+  cancel.addEventListener("click", () => d.close());
+
+  let data;
+  try {
+    data = await VS.speakerMatches(o.pid, card.speaker_raw, false, currentId);
+  } catch (err) {
+    host.replaceChildren(el("div", { class: "quick-confirm-error" }, [
+      el("strong", { text: "暂时无法读取匹配结果" }),
+      el("span", { class: "small muted", text: (err && err.message) || "请稍后重试" }),
+    ]));
+    selectionNote.textContent = "读取失败";
+    return d;
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  const current = items.find((item) => item.speaker_id === currentId) || {
+    speaker_id: currentId,
+    name: card.name || "当前人员",
+    color: card.color,
+    score: Number(card.confidence || 0),
+    pct: 0,
+  };
+  const others = items.filter((item) => item.speaker_id !== currentId).slice(0, 5);
+  const candidates = [current, ...others];
+  let selectedId = currentId;
+
+  const list = el("div", {
+    class: "quick-confirm-list", role: "radiogroup", "aria-label": "声纹匹配候选",
+  });
+
+  function pct(cand) {
+    const value = Math.max(0, Math.min(1, Number(cand.pct) || 0));
+    return Math.round(value * 100);
+  }
+
+  function choose(speakerId) {
+    selectedId = speakerId;
+    const selected = candidates.find((item) => item.speaker_id === selectedId) || current;
+    selectionNote.textContent = selected.speaker_id === currentId
+      ? "将确认系统当前识别结果"
+      : "将把当前这批发言确认给所选人员";
+    confirm.textContent = selected.speaker_id === currentId
+      ? "确认当前匹配" : "确认并设为“" + (selected.name || "所选人员") + "”";
+    for (const node of list.querySelectorAll(".quick-confirm-option")) {
+      const on = node.dataset.speakerId === selectedId;
+      node.classList.toggle("selected", on);
+      const input = node.querySelector("input");
+      if (input) input.checked = on;
+    }
+  }
+
+  for (const cand of candidates) {
+    const input = el("input", {
+      type: "radio",
+      name: "quick-confirm-candidate",
+      value: cand.speaker_id,
+      checked: cand.speaker_id === currentId,
+    });
+    const option = el("label", {
+      class: "quick-confirm-option" + (cand.speaker_id === currentId ? " selected" : ""),
+      "data-speaker-id": cand.speaker_id,
+    }, [
+      input,
+      el("i", { class: "swatch", style: { background: cand.color || rawColor(card.speaker_raw) } }),
+      el("span", { class: "quick-confirm-person" }, [
+        el("strong", { text: cand.name || "（未命名）" }),
+        el("span", {
+          class: "small muted",
+          text: cand.speaker_id === currentId ? "系统当前识别" : "其他候选",
+        }),
+      ]),
+      el("span", { class: "quick-confirm-score" }, [
+        el("strong", { text: pct(cand) + "%" }),
+        el("span", {
+          class: "xs muted",
+          text: "相似度 " + Number(cand.score || 0).toFixed(3),
+        }),
+      ]),
+    ]);
+    input.addEventListener("change", () => choose(cand.speaker_id));
+    list.appendChild(option);
+  }
+
+  consent.addEventListener("change", () => {
+    confirm.disabled = !consent.checked;
+  });
+  confirm.addEventListener("click", async () => {
+    if (!consent.checked) return;
+    confirm.disabled = true;
+    try {
+      await o.onApply(card.speaker_raw, {
+        action: "confirm",
+        speaker_id: selectedId,
+        apply_all: true,
+        only_speaker_id: currentId,
+        consent: true,
+      });
+      toast("已确认「" + (card.name || current.name || "当前人员") + "」的匹配", "ok");
+      d.close();
+    } catch (err) {
+      toastError(err);
+      confirm.disabled = false;
+    }
+  });
+
+  const otherCount = Math.max(0, items.length - 1);
+  host.replaceChildren(
+    el("div", { class: "quick-confirm-lead" }, [
+      el("span", { class: "quick-confirm-check", "aria-hidden": "true", text: "✓" }),
+      el("div", {}, [
+        el("strong", { text: "系统识别为「" + (current.name || card.name || "当前人员") + "」" }),
+        el("p", {
+          text: "匹配度 " + pct(current) + "%"
+            + (otherCount ? "；下方列出另外 " + Math.min(otherCount, others.length) + " 位接近候选。" : "。"),
+        }),
+      ]),
+    ]),
+    el("div", { class: "quick-confirm-scope" }, [
+      el("strong", { text: "只确认当前这批发言" }),
+      el("span", {
+        text: "不会改动同一说话人编号下的其他人员或未认名句。"
+          + (Number(o.count || 0) ? " 本次涉及 " + Number(o.count) + " 句。" : ""),
+      }),
+    ]),
+    list,
+    el("label", { class: "quick-confirm-consent", for: "quick-confirm-consent" }, [
+      consent,
+      el("span", { text: "已获得该说话人同意，可将其声音写入本地声纹库" }),
+    ]),
+  );
+  choose(currentId);
+  return d;
+}
+
+/**
  * 整工程匹配分析弹窗（「重新认名」的新入口）：每个说话人组一段「排行 + 建议」。
  * @param {object} o
  * @param {string} o.pid

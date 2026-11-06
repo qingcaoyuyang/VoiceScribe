@@ -49,6 +49,9 @@ class ResolveBody(BaseModel):
     # 改写 —— 那正是「撤销认名」想避免的事（A、B 被切到同一个编号时会踩到）。
     # 与 apply_all=False 的区别：那是「只改最长的那一句」，这是「只改这一批（可能几十句）」。
     only_unnamed: bool = False
+    # 快速确认已有系统匹配时使用：只动当前编号下仍归属 old speaker_id 的那批句子。
+    # 混组里可能同时存在 A、B 两拨人，不能用整组作用域把 B 一起改写。
+    only_speaker_id: str | None = None
     name: str | None = None
     note: str = ""
     color: str | None = None

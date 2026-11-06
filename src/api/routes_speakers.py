@@ -379,7 +379,11 @@ def _match_view(
 
 @router.get("/api/projects/{pid}/speakers/{raw}/matches")
 async def speaker_matches(
-    request: Request, pid: str, raw: int, only_unnamed: bool = False
+    request: Request,
+    pid: str,
+    raw: int,
+    only_unnamed: bool = False,
+    speaker_id: str | None = None,
 ) -> dict[str, Any]:
     """某个说话人组与声纹库里**每个人**的匹配度排行（降序）。
 
@@ -390,10 +394,15 @@ async def speaker_matches(
     only_unnamed=1：只拿这一组里**还没归属**的那批句子去比 —— 右侧那张「说话人 N」卡
     用的就是它。否则排行会被同组已认给别人的几百句话语中心带偏，用户按排行指定就等于
     又一次把 A 认成 B（这正是用户抱怨「总是匹配错」的机制之一）。
+
+    speaker_id=<id>：只拿当前编号里已经归属这个人的句子去比。工程页的快速确认入口用它，
+    避免一个混组里的其他人员把当前人的匹配排行带偏。
     """
 
     st = vs(request)
     _require_project(pid)
+    if only_unnamed and speaker_id:
+        raise InvalidRequest("only_unnamed 与 speaker_id 不能同时使用")
     rows = repo_utterances.rows_by_speaker_raw(pid, raw)
     if not rows:
         raise InvalidRequest(f"工程内不存在说话人编号 {raw}")
@@ -401,9 +410,16 @@ async def speaker_matches(
         rows = [r for r in rows if r.speaker_id is None and r.match_state != MatchState.NO_NEED]
         if not rows:
             raise InvalidRequest(f"说话人 {raw} 里已经没有未认名的句子了")
+    elif speaker_id:
+        rows = [r for r in rows if r.speaker_id == speaker_id]
+        if not rows:
+            raise InvalidRequest(f"说话人 {raw} 下没有归属于该人员的句子")
     speakers, centers = repo_speakers.active_centers()
-    log.info("匹配排行 project=%s raw=%d 库内=%d 可建库=%d 仅未认名=%s", pid, raw, len(speakers),
-             sum(1 for r in rows if r.enrollable), only_unnamed)
+    log.info(
+        "匹配排行 project=%s raw=%d 库内=%d 可建库=%d 仅未认名=%s 限定人员=%s",
+        pid, raw, len(speakers), sum(1 for r in rows if r.enrollable),
+        only_unnamed, speaker_id or "-",
+    )
     return ok(_match_view(raw, rows, speakers, centers, st.settings))
 
 
@@ -497,6 +513,10 @@ async def resolve_speaker(
     rows = repo_utterances.rows_by_speaker_raw(pid, raw)
     if not rows:
         raise InvalidRequest(f"工程内不存在说话人编号 {raw}")
+    if body.only_unnamed and body.only_speaker_id:
+        raise InvalidRequest("only_unnamed 与 only_speaker_id 不能同时使用")
+    if body.only_speaker_id and body.action != "confirm":
+        raise InvalidRequest("only_speaker_id 只用于快速确认当前匹配")
 
     target: list[repo_utterances.UttRow] = rows
     single = None
@@ -520,7 +540,14 @@ async def resolve_speaker(
             raise InvalidRequest(
                 f"说话人 {raw} 里已经没有未认名的句子了（可能已被处理或标为无需识别）"
             )
+    elif body.only_speaker_id:
+        # 快速确认只处理“当前归属于这个人”的句子。混组里同编号可能还有别人或未认名句，
+        # 它们必须原样保留；否则一次快速确认就会变成隐形的整组改判。
+        target = [r for r in rows if r.speaker_id == body.only_speaker_id]
+        if not target:
+            raise InvalidRequest(f"说话人 {raw} 下没有归属于该人员的句子")
     only_unnamed = bool(body.only_unnamed) and single is None
+    only_speaker_id = body.only_speaker_id if single is None else None
 
     # T-162：confirm / new 都会把这段声音写进本地声纹库 —— 先要一句「已获得本人同意」。
     if body.action in ("confirm", "new") and not body.consent:
@@ -530,7 +557,7 @@ async def resolve_speaker(
 
     if body.action == "confirm":
         return ok(_do_confirm(pid, raw, target, body, single is not None,
-                              st.settings.emb_update_w, only_unnamed))
+                              st.settings.emb_update_w, only_unnamed, only_speaker_id))
     if body.action == "new":
         return ok(_do_new(pid, raw, target, body, st.settings.model_version, only_unnamed))
     if body.action == "unassign":
@@ -548,12 +575,16 @@ def _do_confirm(
     is_single: bool,
     emb_w: float,
     only_unnamed: bool = False,
+    only_speaker_id: str | None = None,
 ) -> dict[str, Any]:
     """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。
 
     only_unnamed=True（「说话人 N」那张卡）时只写这批未认名的句子：样本、中心增量、
     时长统计全部只取 target，不再按整组算 —— 否则「给这 25 句认名」会把同组另外 504 句
     一起喂进中心，等于把 A 的声音又写进 B 的档案（用户撤销认名要避免的正是这件事）。
+
+    only_speaker_id（工程页快速确认）时 target 已收窄为仍归属该人员的句子；
+    后续样本、中心增量与时长统计同样只取 target，绝不顺手改写同编号下的其他人。
     """
 
     if not body.speaker_id:
@@ -585,6 +616,17 @@ def _do_confirm(
                 confidence=None, candidates=[], corrected=False,
             )
         log.info("认名未认名子集 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, len(target))
+    elif only_speaker_id:
+        # 用户明确确认的是当前这个人的这一批声音：写 manual + corrected，避免机器重认再翻掉。
+        for u in target:
+            repo_utterances.update_utt(
+                u.id, speaker_id=sp.id, match_state=MatchState.MANUAL.value,
+                confidence=None, candidates=[], corrected=True,
+            )
+        log.info(
+            "快速确认匹配 project=%s raw=%d %s → %s（%d 句）",
+            pid, raw, only_speaker_id, sp.id, len(target),
+        )
     else:
         # ⚠️ skip_revoked：整组确认**不吞掉用户亲手撤销出来的句子**（corrected=1 且 NULL）。
         #   典型场景：A、B 被切成同一编号，用户把 B 的那批「撤销认名」（corrected=1、
@@ -600,7 +642,8 @@ def _do_confirm(
         log.info("批量确认 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, n)
 
     # 增量写回中心 + 入库样本（用整组加权中心，不逐段推 → 避免漂移）
-    group_rows = target if only_unnamed else repo_utterances.rows_by_speaker_raw(pid, raw)
+    scoped = only_unnamed or only_speaker_id is not None
+    group_rows = target if scoped else repo_utterances.rows_by_speaker_raw(pid, raw)
     centroid = group_centroid(group_rows)
     dur_added = 0
     if centroid is not None:
@@ -610,7 +653,7 @@ def _do_confirm(
             for r in group_rows if r.enrollable
         )
         repo_speakers.bump_center(sp.id, center=new_center, version=sp.center_version + 1,
-                                  add_dur_ms=0 if (is_single or only_unnamed) else dur_added)
+                                  add_dur_ms=0 if (is_single or scoped) else dur_added)
         added = _enroll_group(pid, sp.id, group_rows, SampleSource.USER_CONFIRMED.value)
         log.info("确认写回中心 speaker=%s cos=%.4f 新样本=%d",
                  sp.id, cos(sp.center, new_center), added)
