@@ -207,8 +207,9 @@ class RankedCandidate:
     speaker_id: str
     name: str
     color: str
-    score: float
-    pct: float
+    # None = 未比对（该组没有可建库片段，算不出相似度）——不是 0 分，前端要区分显示。
+    score: float | None
+    pct: float | None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -272,17 +273,20 @@ def rank_all(
         for i, p in zip(order, pcts, strict=False)
     ]
     top = items[0]
-    if top.score < s.threshold_low:
+    # 本函数的 items 全部带分数；None 只出现在「无可比片段」的兜底列表（routes 层），不进这里。
+    top_score = float(top.score or 0.0)
+    top_pct = float(top.pct or 0.0)
+    if top_score < s.threshold_low:
         return RankResult(
             items=items,
             reason="库里最高分都没到「可能是他」的下限 —— 建议新建档，别硬认",
         )
-    if top.score < s.threshold_high:
+    if top_score < s.threshold_high:
         return RankResult(
             items=items,
             reason="库里没有足够像的人（未达自动认名线）—— 交你听判后再定",
         )
-    if top.pct < s.auto_confirm_pct:
+    if top_pct < s.auto_confirm_pct:
         return RankResult(
             items=items,
             reason="库里有两个人分数接近 —— 别急着认，先试听对比",
@@ -290,7 +294,7 @@ def rank_all(
     return RankResult(
         items=items,
         suggestion=top,
-        reason=f"建议认给「{top.name}」：声纹相似度 {top.score:.2f}、相对概率 {top.pct * 100:.0f}%",
+        reason=f"建议认给「{top.name}」：声纹相似度 {top_score:.2f}、相对概率 {top_pct * 100:.0f}%",
     )
 
 

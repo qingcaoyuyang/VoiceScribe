@@ -353,9 +353,20 @@ def _match_view(
 
     gq = matcher.group_query(rows)
     if gq is None:
+        # 无可比片段 ≠ 把库藏起来：短句/环境差异让相似度算不出来，不代表这个人不在库里。
+        # 全库照列（score=None 表示「未比对」，绝不伪装成 0 分），用户听代表片段后仍可直接
+        # 指认已有人员 —— 否则弹窗只剩「新建档案」，逼用户给库里已有的人重复建档。
+        active = [sp for sp in speakers if not getattr(sp, "archived", False)]
         res = matcher.RankResult(
-            reason="这一组没有可建库的长片段（全是短句 / 无嵌入），声纹比对没有依据 —— "
-                   "先听代表片段人工指定",
+            items=[
+                matcher.RankedCandidate(
+                    speaker_id=str(sp.id), name=str(sp.name), color=str(sp.color),
+                    score=None, pct=None,
+                )
+                for sp in active
+            ],
+            reason="这一组没有可建库的长片段（全是短句 / 无嵌入），无法计算相似度。"
+                   "下面仍列出库里全部人员：请试听代表片段后直接指认，匹配不上不代表不是本人",
         )
     else:
         res = matcher.rank_all(gq[0], centers, speakers, s)

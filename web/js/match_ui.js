@@ -118,14 +118,16 @@ function compareButton(cand, opts) {
 
 /** 排行一行：名次 / 色块 / 姓名 / 原始余弦 / 全库相对概率 / 试听对比 / 认给他。 */
 function rankRow(cand, idx, opts) {
-  const row = el("div", { class: "match-row" + (idx === 0 ? " best" : "") });
+  // score=null → 未比对（该组全是短句，算不出相似度）：不显示 0 分假数字，仍可指认。
+  const scored = cand.score !== null && cand.score !== undefined;
+  const row = el("div", { class: "match-row" + (idx === 0 && scored ? " best" : "") });
   row.append(
     el("span", { class: "rank", text: "#" + (idx + 1) }),
     el("i", { class: "swatch", style: { background: cand.color || rawColor(idx + 1), width: "12px", height: "12px" } }),
     el("span", { class: "nm", text: cand.name || "（未命名）" }),
-    el("span", { class: "score", title: "原始余弦相似度：只说明像不像",
-      text: "相似度 " + (Number(cand.score) || 0).toFixed(3) }),
-    el("span", { class: "pct-w" }, [pctWidget(cand.pct)]),
+    el("span", { class: "score", title: scored ? "原始余弦相似度：只说明像不像" : "该组没有可建库长片段，未做声纹比对",
+      text: scored ? "相似度 " + Number(cand.score).toFixed(3) : "未比对" }),
+    el("span", { class: "pct-w" }, [scored ? pctWidget(cand.pct) : el("span", { class: "tag", text: "人工指认" })]),
   );
   const acts = el("span", { class: "acts" }, [
     compareButton(cand, { pid: opts.pid, card: opts.card, row: row }),
@@ -219,7 +221,9 @@ export async function openMatchesDialog(o) {
 
   if (data.items && data.items.length) {
     box.appendChild(el("div", { class: "small muted", style: { marginBottom: "2px" },
-      text: "和库里每个人逐一比对（降序）—— 分数很低的也列出来，方便你确认「确实不是他」" }));
+      text: (data.items[0].score === null || data.items[0].score === undefined)
+        ? "该组没有可比对的长片段：下面是库内全部人员（未比对），试听后直接指认；匹配不上不代表不是本人"
+        : "和库里每个人逐一比对（降序）—— 分数很低的也列出来，方便你确认「确实不是他」" }));
     box.appendChild(rankList(data.items, {
       pid: o.pid, card: card, onApply: o.onApply, close: close,
     }));
@@ -294,6 +298,11 @@ export async function openQuickConfirmDialog(o) {
     return Math.round(value * 100);
   }
 
+  // score/pct=null → 未比对（该批句子没有可建库长片段）：不显示「0%」假数字。
+  function unscored(cand) {
+    return cand.score === null || cand.score === undefined;
+  }
+
   function choose(speakerId) {
     selectedId = speakerId;
     const selected = candidates.find((item) => item.speaker_id === selectedId) || current;
@@ -331,10 +340,10 @@ export async function openQuickConfirmDialog(o) {
         }),
       ]),
       el("span", { class: "quick-confirm-score" }, [
-        el("strong", { text: pct(cand) + "%" }),
+        el("strong", { text: unscored(cand) ? "未比对" : pct(cand) + "%" }),
         el("span", {
           class: "xs muted",
-          text: "相似度 " + Number(cand.score || 0).toFixed(3),
+          text: unscored(cand) ? "无可建库长片段" : "相似度 " + Number(cand.score).toFixed(3),
         }),
       ]),
     ]);
@@ -371,7 +380,7 @@ export async function openQuickConfirmDialog(o) {
       el("div", {}, [
         el("strong", { text: "系统识别为「" + (current.name || card.name || "当前人员") + "」" }),
         el("p", {
-          text: "匹配度 " + pct(current) + "%"
+          text: (unscored(current) ? "这批句子没有可比对的长片段（未比对）" : "匹配度 " + pct(current) + "%")
             + (otherCount ? "；下方列出另外 " + Math.min(otherCount, others.length) + " 位接近候选。" : "。"),
         }),
       ]),

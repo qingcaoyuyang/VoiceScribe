@@ -447,9 +447,15 @@ export async function openSpeakerDialog(o) {
   } catch {
     // 排行只是辅助证据；失败时仍可确认原归属或直接建档。
   }
-  const cands = Array.isArray(matchData && matchData.items)
+  let cands = Array.isArray(matchData && matchData.items)
     ? matchData.items
     : (Array.isArray(card.candidates) ? card.candidates : []);
+  // 排行算不出来（整组全是短句 / 比对失败）≠ 把库藏起来：库内全员兜底列出（标「未比对」），
+  // 用户听完代表片段仍可直接指认已有人员，而不是被迫给库里已有的人重复建档。
+  const unranked = !cands.length && lib.length > 0;
+  if (unranked) {
+    cands = lib.map((s) => ({ speaker_id: s.id, name: s.name, color: s.color, score: null, pct: null }));
+  }
 
   // 初始选择（优化点4：<30% 不替你猜）：
   //   已认名 → 预选该人；
@@ -549,7 +555,9 @@ export async function openSpeakerDialog(o) {
       text: "库内 " + (matchData ? matchData.library_size : lib.length) + " 人 · 只读比对 ¥0" }),
   ]));
   workbench.appendChild(el("div", { class: "small muted", style: { marginBottom: "8px" },
-    text: "先听代表片段；相似度较高就直接确认身份。找不到合适的人，再到下方新建人员声纹档案。" }));
+    text: unranked
+      ? "这一组没有可计算相似度的长片段（多为短句），已列出库内全部人员：请试听代表片段后直接指认；确实都不是，再到下方新建档案。"
+      : "先听代表片段；相似度较高就直接确认身份。找不到合适的人，再到下方新建人员声纹档案。" }));
   const searchInput = el("input", {
     type: "search",
     class: "speaker-search",
@@ -573,24 +581,27 @@ export async function openSpeakerDialog(o) {
     rankHost.replaceChildren();
     if (!shown.length) {
       rankHost.appendChild(el("div", { class: "small muted", style: { padding: "10px 0" },
-        text: cands.length ? "没有匹配这个姓名的声纹，可在下方新建档案。" : "声纹库还没有人可比，请在下方建档。" }));
+        text: cands.length ? "库里没有叫这个名字的人 —— 确认拼写，或在下方新建档案。" : "声纹库还没有人可比，请在下方建档。" }));
       return;
     }
     shown.forEach((c, idx) => {
+      const scored = c.score !== null && c.score !== undefined;
       const radio = el("input", { type: "radio", name: radioName, value: c.speaker_id });
       if (mode === "confirm" && choice === c.speaker_id) radio.checked = true;
       const row = el("label", {
-        class: "listen-row speaker-rank-row" + (idx === 0 && !q ? " best" : ""),
+        class: "listen-row speaker-rank-row" + (idx === 0 && !q && scored ? " best" : ""),
         style: { cursor: "pointer" },
       }, [
         radio,
         el("i", { class: "swatch", style: { background: c.color || "#3b82f6" } }),
         el("div", { class: "grow" }, [
           el("strong", { text: c.name || "（未命名）" }),
-          el("div", { class: "txt", text: "声纹相似度 " + (Number(c.score || 0)).toFixed(3)
-            + " · 相对可能性 " + (Number(c.pct || 0) * 100).toFixed(0) + "%" }),
+          el("div", { class: "txt", text: scored
+            ? "声纹相似度 " + Number(c.score).toFixed(3)
+              + " · 相对可能性 " + (Number(c.pct || 0) * 100).toFixed(0) + "%"
+            : "未比对（无可建库长片段）· 试听代表片段后人工指认" }),
         ]),
-        pctWidget(c.pct),
+        scored ? pctWidget(c.pct) : el("span", { class: "tag", text: "未比对" }),
       ]);
       const cmpBtn = el("button", { class: "btn xs ghost", type: "button", text: "试听对比" });
       const cmpState = el("span", { class: "small muted", text: "", style: { minWidth: "78px" } });

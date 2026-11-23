@@ -416,6 +416,51 @@ def test_match_analysis_reports_unnamed_count(
     assert card1["unnamed_count"] == g1["unnamed_count"]
 
 
+def test_short_only_unnamed_card_still_lists_library_and_can_confirm(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """未认名那批全是短句时，排行/弹窗不许把声纹库藏起来（用户现场：找不到已有的「廖凯」）。
+
+    根因链：group_query 无可建库片段 → items 空 → 弹窗只剩「新建档案」→
+    用户被迫给库里已有的人重复建档。修复契约：全库照列（score=null 表示未比对，
+    不伪装成 0 分）、不给建议、only_unnamed 指认既有人员的通道保持可用。
+    """
+
+    pid = pristine_golden["pid"]
+    sid_a = _make_speaker(pristine_client, pid, 3, "短组-甲")
+    revoked = _mimic_ab_merged(pristine_client, pid, 1, sid_a, keep=5)
+    # 把被撤销的那批全部变成短句（无嵌入）——正是「全是短句、算不出相似度」的形态。
+    for uid in revoked:
+        repo_utterances.update_utt(uid, enrollable=False, embedding=None)
+
+    d = _data(pristine_client.get(
+        f"/api/projects/{pid}/speakers/1/matches?only_unnamed=1"))
+    assert d["enrollable_ms"] == 0
+    assert d["library_size"] >= 1
+    assert len(d["items"]) == d["library_size"], "算不出相似度也要把库里每个人列出来"
+    for it in d["items"]:
+        assert it["speaker_id"] and it["name"], it
+        assert it["score"] is None and it["pct"] is None, "未比对必须显式 null"
+    assert d["suggestion"] is None and d["reason"]
+
+    # 「匹配分析」里的 unnamed 条目走同一个 _match_view，契约一致（确认前先验，
+    # 确认后这批句子已归属、混组条目自然消失）。
+    ana = _data(pristine_client.get(f"/api/projects/{pid}/match-analysis"))
+    g1u = next(g for g in ana["groups"]
+               if g["speaker_raw"] == 1 and g["kind"] == "unnamed")
+    assert len(g1u["items"]) == ana["library_size"]
+    assert all(it["score"] is None for it in g1u["items"])
+
+    # 用户被堵住的那一步：把这批短句直接指认给库里已有的人，必须走得通。
+    res = _data(pristine_client.post(f"/api/projects/{pid}/speakers/1/resolve",
+                                     json={"action": "confirm", "speaker_id": sid_a,
+                                           "apply_all": True, "only_unnamed": True,
+                                           "consent": True}))
+    assert res["applied"] == len(revoked)
+    for uid in revoked:
+        assert _row(pid, uid).speaker_id == sid_a
+
+
 def test_no_need_rows_are_not_counted_or_detached(
     pristine_client: TestClient, pristine_golden: dict[str, Any]
 ) -> None:

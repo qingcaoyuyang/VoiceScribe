@@ -967,6 +967,26 @@ def test_speaker_confirmation_is_one_searchable_ranking_workbench() -> None:
     assert ".speaker-workbench" in css
 
 
+def test_speaker_dialog_falls_back_to_full_library_when_unrankable() -> None:
+    """无可建库片段 / 比对失败时，弹窗必须兜底列出全库，而不是只剩「新建档案」。
+
+    用户现场：库里已有「廖凯」，但「说话人1」全是短句 → 排行 items 为空 →
+    搜索不到人、被迫重复建档。兜底列表 + 「未比对」标识（null 不伪装成 0 分）
+    是这条链路的硬约束，三个排行入口（统一弹窗 / 排行看板 / 快速确认）都要守。
+    """
+
+    ann = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    matches = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+
+    assert "const unranked = !cands.length && lib.length > 0;" in ann
+    assert "score: null, pct: null" in ann
+    assert "未比对" in ann
+    assert "c.score !== null && c.score !== undefined" in ann
+    assert "未比对" in matches
+    assert "cand.score !== null && cand.score !== undefined" in matches
+    assert "unscored" in matches
+
+
 def test_named_speaker_card_has_scoped_quick_confirm_and_identity_filter() -> None:
     """已命名卡片可直接确认匹配；逐句/首段只筛当前 speaker_id，不串到同编号其他人。"""
 
