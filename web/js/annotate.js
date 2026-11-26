@@ -502,7 +502,7 @@ export async function openSpeakerDialog(o) {
   if (noNeedN > 0 && card.kind !== "unnamed") {
     body.appendChild(el("div", { class: "small",
       style: { color: "var(--warn)", marginBottom: "10px" },
-      text: "本组另有 " + noNeedN + " 句已标为「无需识别」。你确认整组身份时，"
+      text: (card.speaker_id ? "本组另有 " : "本组有 ") + noNeedN + " 句已标为「无需识别」。你确认整组身份时，"
         + "这些句子会一并恢复并认给所选人员；保存后不会继续残留这个标签。" }));
   }
   // 混组那张「说话人 N」卡（kind="unnamed"）：它本身就代表「还没认名的那批」，所以

@@ -346,6 +346,7 @@ def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
 
     T-202：no_need（无需识别）不算「未认名」—— 那是用户已经做完的终局判定
     （旁听者不建档），再提示「组内有 N 句未认名」就是催用户做他已经决定不做的事。
+    no_need_n 单独保留，供工程页提示「整组确认时会一并恢复多少句」。
     """
 
     from src.storage import db

@@ -430,7 +430,11 @@ function openRematchConfirm(o) {
           + "如果确实有旁听者，重认后仍可再标回无需识别。" })
       : el("p", { class: "small muted", text:
           "不会修改文字、转写或录音；只重算说话人归属。机器旧结论会清空后重算，"
-          + "人工确认默认保留。" }),
+          + "人工确认默认保留。"
+          + (Number(o.noNeedCount || 0)
+            ? "本组还有 " + Number(o.noNeedCount) + " 句「无需识别」会继续保留；"
+              + "如果要恢复它们，请使用「恢复无需识别并重认」。"
+            : "") }),
   ]);
   const go = el("button", { class: "btn primary", text: "开始重新匹配" });
   const d = dialog("全量重新匹配", body, {
@@ -490,7 +494,7 @@ export async function openMatchAnalysisDialog(o) {
     btnFull.addEventListener("click", () => {
       openRematchConfirm({
         includeNoNeed: false,
-        noNeedCount: 0,
+        noNeedCount,
         onConfirm: async (opts) => {
           btnFull.disabled = true;
           try {
