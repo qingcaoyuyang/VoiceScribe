@@ -167,6 +167,49 @@ def test_recheck_single_group_never_fires() -> None:
     assert detect(utts, {1: _basis(0)}, margin=0.1) == []
 
 
+def test_contamination_detects_known_speaker_inside_a_group() -> None:
+    """A 组里混入两句 B：逐句比对能发现，整组中心比对发现不了。"""
+
+    from src.voice.centroid import group_centroid
+    from src.voice.contamination import detect_contamination
+
+    rows = _group(0, 4, 4_000, 300)
+    b_rows = _group(1, 2, 4_000, 400)
+    for r in rows + b_rows:
+        r.speaker_raw = 1
+        r.speaker_id = "A"
+    speakers = [Spk("A", "甲"), Spk("B", "乙")]
+    centers = numpy.stack([_basis(0), _basis(1)]).astype(numpy.float32)
+    hits = detect_contamination(
+        rows + b_rows, speakers, centers,
+        current_speaker_id="A", group_center=group_centroid(rows + b_rows),
+        threshold=0.80, margin=0.10,
+    )
+    assert len(hits) == 1
+    assert hits[0].speaker_id == "B"
+    assert hits[0].count == 2
+    assert set(hits[0].uids) == {r.id for r in b_rows}
+
+
+def test_contamination_does_not_flag_clean_group() -> None:
+    """全是 A 的组不能被误报成混入 B。"""
+
+    from src.voice.centroid import group_centroid
+    from src.voice.contamination import detect_contamination
+
+    rows = _group(0, 5, 4_000, 500)
+    for r in rows:
+        r.speaker_raw = 1
+        r.speaker_id = "A"
+    speakers = [Spk("A", "甲"), Spk("B", "乙")]
+    centers = numpy.stack([_basis(0), _basis(1)]).astype(numpy.float32)
+    assert detect_contamination(
+        rows, speakers, centers,
+        current_speaker_id="A", group_center=group_centroid(rows),
+        threshold=0.80, margin=0.10,
+    ) == []
+
+
 # ---------------- T-115 场景阈值（TC-123 / TC-124）----------------
 
 def test_scene_preset_applies() -> None:

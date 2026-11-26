@@ -248,8 +248,11 @@ export const VS = {
   startTranslation: (pid, body) =>
     api.post(`/api/projects/${pid}/translation`, body),
   disableTranslation: (pid) => api.del(`/api/projects/${pid}/translation`),
-  /** 重新认名（优化点3）：只重跑声纹比对，库里新增的人认上，不动转写与手动校准。 */
-  rematch: (pid) => api.post(`/api/projects/${pid}/rematch`, {}),
+  /** 重新认名：默认只补认未认名；scope="all" 才清空机器结果并全量重算。 */
+  rematch: (pid, body = {}) => api.post(`/api/projects/${pid}/rematch`, body),
+  /** 把组内已确认更像某人的句子拆出并改判（用户确认后写 manual）。 */
+  repairContamination: (pid, raw, body) =>
+    api.post(`/api/projects/${pid}/speakers/${raw}/repair-contamination`, body),
 
   transcript: (pid, words = true) => api.get(`/api/projects/${pid}/transcript?words=${words}`),
   utterances: (pid, params = {}) => {

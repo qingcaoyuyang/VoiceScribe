@@ -2388,26 +2388,34 @@ function wireHeader() {
 
   // 重新认名（T-199 升级）：点一下先给「全工程 vs 声纹库」的匹配分析（只读 · ¥0），
   // 每个说话人一段降序排行，用户可以直接在弹窗里按排行指定归属。弹窗底部的
-  // 「按机器口径自动认名」才是原来那个 rematch 写操作 —— 逻辑与文案一字未改，只是搬了家。
+  // 「仅补认未认名」/「全量重新匹配」才是 rematch 写操作。
   byId("btn-rematch").addEventListener("click", () => {
-    const autoRematch = async () => {
+    const autoRematch = async (opts = {}) => {
       const btn = byId("btn-rematch");
       btn.disabled = true;
       // 同 btn-separation：这是「更多 ⋯」里的菜单项，只有 mi-label 该被改文案
       const label = btn.querySelector(".mi-label") || btn;
       label.textContent = "认名中…";
       try {
-        const r = await VS.rematch(PID);
+        const uids = ((S.transcript && S.transcript.utterances) || []).map((u) => u.id);
+        const r = await S.undo.capture("重新认名", uids, MATCH_FIELDS,
+          () => VS.rematch(PID, opts));
         const states = r.states || {};
-        toast(
-          (r.open_groups
-            ? "重新认名完成：重认 " + r.open_groups + " 组未认领的说话人 → 自动认名 " +
-              r.auto_named_groups + " 组、待你确认 " + r.candidate_groups + " 组"
-            : "所有说话人都已认名，没有需要重认的组") +
-          "（已认名的 " + r.skipped_groups + " 组保持原样）", "ok", 6000);
-        await reload();
+        const full = r.scope === "all";
+        const noNeed = Number(states.no_need || 0);
+        const scopeText = full
+          ? "全量重新匹配完成：重算 " + r.open_groups + " 组，自动认名 "
+            + r.auto_named_groups + " 组、待确认 " + r.candidate_groups + " 组"
+            + (r.included_no_need ? "（已恢复无需识别句）" : "")
+          : (r.open_groups
+            ? "补认完成：重认 " + r.open_groups + " 组未认领的说话人 → 自动认名 "
+              + r.auto_named_groups + " 组、待你确认 " + r.candidate_groups + " 组"
+            : "所有说话人都已认名，没有需要补认的组");
+        toast(scopeText + "；当前仍有 " + noNeed + " 句无需识别", "ok", 6500);
+        return r;
       } catch (err) {
         toastError(err);
+        throw err;
       } finally {
         btn.disabled = false;
         label.textContent = "重新认名";
@@ -2418,6 +2426,13 @@ function wireHeader() {
       cards: (S.spkCards && S.spkCards.cards) || [],
       onApply: assignByMatch,
       onAutoRematch: autoRematch,
+      onRepairContamination: (raw, hit) => S.undo.capture(
+        "拆出混入人员", hit.uids, RAW_MATCH_FIELDS,
+        () => VS.repairContamination(PID, raw, {
+          speaker_id: hit.speaker_id,
+          uids: hit.uids,
+          consent: true,
+        })),
     });
   });
 

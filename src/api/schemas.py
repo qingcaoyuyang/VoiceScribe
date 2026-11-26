@@ -258,6 +258,32 @@ class GroupSplitBody(BaseModel):
     relabel: bool = True
 
 
+class RematchBody(BaseModel):
+    """POST /api/projects/{pid}/rematch：按当前声纹库重新认名。
+
+    scope="pending" 保留旧行为：只补认还没归属的句子，不碰已认名 / 无需识别。
+    scope="all" 是“声纹结果被搞乱后恢复”的入口：先清空本轮要重算的机器结果，
+    再按当前声纹库重新匹配。默认保留人工确认；只有显式 include_no_need=true
+    才会把用户标过的“无需识别”也重新交给机器判断。
+    """
+
+    scope: str = Field(default="pending", pattern="^(pending|all)$")
+    preserve_manual: bool = True
+    include_no_need: bool = False
+
+
+class ContaminationRepairBody(BaseModel):
+    """把某组里明显更像另一位已建档人员的句子拆出并改判。
+
+    这是用户确认后的治理动作，不是机器自动拆组：uids 由前端从只读检测结果带入，
+    consent 必须为 true（改判会把这段声音作为确认样本写入本地声纹库）。
+    """
+
+    speaker_id: str
+    uids: list[str] = Field(min_length=1)
+    consent: bool = False
+
+
 class UttEnrollBody(BaseModel):
     """POST /api/projects/{id}/utterances/{uid}/enroll —— 拿**这一句**建声纹（S9）。
 

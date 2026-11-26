@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from src.api.schemas import (
+    ContaminationRepairBody,
     GroupMergeBody,
     GroupSplitBody,
     MergeHintResolveBody,
@@ -52,6 +53,7 @@ from src.storage.repo_speakers import blob_to_emb, emb_to_blob
 from src.util import ffmpeg
 from src.util.color import norm_hex, suggest_color
 from src.util.ids import new_id
+from src.voice import contamination as contamination_mod
 from src.voice import matcher
 from src.voice import split as split_mod
 from src.voice.centroid import cos, group_centroid, incremental_update, rebuild_centroid
@@ -461,6 +463,16 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
         probe = enrollable[0] if enrollable else g[0]
         sp = repo_speakers.get_speaker(probe.speaker_id) if probe.speaker_id else None
         view = _match_view(raw, g, speakers, centers, st.settings)
+        group_center = group_centroid(g)
+        mixed = contamination_mod.detect_contamination(
+            g,
+            speakers,
+            centers,
+            current_speaker_id=probe.speaker_id,
+            group_center=group_center,
+            threshold=st.settings.threshold_high,
+            margin=st.settings.recheck_margin,
+        )
         if view["suggestion"]:
             suggested += 1
         groups.append({
@@ -480,6 +492,9 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
             "unnamed_count": sum(
                 1 for r in g if r.speaker_id is None and r.match_state != MatchState.NO_NEED
             ),
+            # A 组里混入 B：只看整组中心是发现不了的（中心会被多数派 A 拉走）。
+            # 这里逐句和全库中心比，给出“更像 B”的句子清单，由用户确认后拆出。
+            "contamination": [h.to_json() for h in mixed],
         })
         # 混组时补一行「说话人 N」（窄条）：用户第二个入口「重新认名」此前只有代表行，
         # 顶着 A 的名字，于是「说话人 2」在整工程分析里也隐身了（用户原话：在『重新认名』
@@ -510,6 +525,7 @@ async def match_analysis(request: Request, pid: str) -> dict[str, Any]:
         "library_size": len(speakers),
         "groups": groups,
         "suggested_count": suggested,
+        "match_states": repo_utterances.match_state_counts(pid),
     })
 
 
@@ -1218,6 +1234,106 @@ async def detach_unnamed(request: Request, pid: str, raw: int) -> dict[str, Any]
         "moved": moved,
         # 旧组留下来的是已认名的句子数（用户据此确认「A 没被顺走」）
         "remain": len(group) - moved,
+    })
+
+
+@router.post("/api/projects/{pid}/speakers/{raw}/repair-contamination")
+async def repair_contamination(
+    request: Request, pid: str, raw: int, body: ContaminationRepairBody
+) -> dict[str, Any]:
+    """把组内已确认更像另一位人员的句子拆出并改判（用户点确认后执行）。
+
+    与 split_group 的分工：
+      * split_group 是“这一组看起来像两个人”，把一侧另起编号，之后可重认；
+      * 本接口是“这些句子已经明确更像库里某个人”，直接移到那个人的编号下并写 manual，
+        一步完成。两者都不自动执行，必须由用户在混入检测结果上点确认。
+    """
+
+    if not body.consent:
+        raise ConsentRequired("改判并把声音写入本地声纹库前，必须确认已获得本人同意")
+    st = vs(request)
+    _require_project(pid)
+    group = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if not group:
+        raise InvalidRequest(f"组 {raw} 不存在或没有句子")
+    target = repo_speakers.get_speaker(body.speaker_id)
+    if target is None or target.archived:
+        raise SpeakerNotFound(f"声纹档案不存在或已归档：{body.speaker_id}")
+
+    wanted = set(body.uids)
+    moving = [r for r in group if r.id in wanted]
+    if not moving:
+        raise InvalidRequest("给的句子不属于这个说话人组，没有可拆的")
+    if any(r.speaker_id == target.id for r in moving):
+        raise InvalidRequest("这些句子已经归属目标人员，无需重复拆出")
+
+    # 目标人若已在本工程有编号，直接并过去；否则另起一个新编号。
+    target_raw = next(
+        (int(r.speaker_raw) for r in repo_utterances.all_by_project(pid)
+         if r.speaker_id == target.id and int(r.speaker_raw) != int(raw)),
+        None,
+    )
+    if target_raw is None:
+        target_raw = repo_utterances.max_speaker_raw(pid) + 1
+
+    old_sids = sorted({str(r.speaker_id) for r in moving if r.speaker_id})
+    moved = repo_utterances.move_group(
+        pid, from_raw=int(raw), to_raw=int(target_raw),
+        uids=[r.id for r in moving], mark_corrected=True,
+    )
+    if moved == 0:
+        raise InvalidRequest("没有可拆出的句子")
+
+    for r in moving:
+        repo_utterances.update_utt(
+            r.id,
+            speaker_id=target.id,
+            match_state=MatchState.MANUAL.value,
+            corrected=True,
+            confidence=None,
+            candidates=[],
+        )
+        repo_speakers.revoke_by_utterance(r.id)
+    for sid in old_sids:
+        _rebuild_center(sid)
+
+    moved_rows = repo_utterances.rows_by_speaker_raw(pid, int(target_raw))
+    moved_rows = [r for r in moved_rows if r.id in {x.id for x in moving}]
+    centroid = group_centroid(moved_rows)
+    added = 0
+    if centroid is not None:
+        new_center = incremental_update(
+            target.center, centroid, st.settings.emb_update_w
+        )
+        repo_speakers.bump_center(
+            target.id, center=new_center, version=target.center_version + 1
+        )
+        added = _enroll_group(
+            pid, target.id, moved_rows, SampleSource.USER_CONFIRMED.value
+        )
+    repo_speakers.touch_seen(target.id, pid)
+    repo_speakers.add_consent(
+        speaker_id=target.id, kind="enroll",
+        note=f"project={pid} · 混入修复 {raw}→{target_raw}",
+    )
+    _refresh_status(pid)
+    repo_audit.record(
+        "speaker_contamination_repair",
+        target=f"{raw}→{target_raw}",
+        project_id=pid,
+        detail=f"拆出 {moved} 句 → {target.name}({target.id}) · 新增样本 {added}",
+    )
+    log.info(
+        "混入修复 project=%s %d→%d 目标=%s 句数=%d 新样本=%d",
+        pid, raw, target_raw, target.id, moved, added,
+    )
+    return ok({
+        "from_raw": int(raw),
+        "to_raw": int(target_raw),
+        "speaker_id": target.id,
+        "speaker_name": target.name,
+        "moved": moved,
+        "added_samples": added,
     })
 
 

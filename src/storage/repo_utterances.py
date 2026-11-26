@@ -431,6 +431,7 @@ def bulk_update_match(
     skip_corrected: bool = False,
     only_unnamed: bool = False,
     skip_revoked: bool = False,
+    skip_manual: bool = False,
 ) -> int:
     """整组写回认名结论（⑦ 阶段与批量改派共用，避免逐句 UPDATE）。
 
@@ -447,6 +448,9 @@ def bulk_update_match(
      「整组确认认名」用它：A、B 被切成同一编号、用户把 B 那批「撤销认名」之后，
      整组确认若把它们一并写回 A，撤销就白做了。与 only_unnamed 不可互换 ——
      only_unnamed 是「NULL 且非 no_need」，而要挡住的恰是 NULL 的句子。
+
+     skip_manual=True 时跳过 match_state='manual' 的人工结论。全量重认用它，
+     防止人工确认后被外部状态改成 NULL 的行又被机器写回。
     """
 
     from src.storage import db
@@ -465,11 +469,75 @@ def bulk_update_match(
         # 「用户亲手撤销出来的句子」= corrected=1 且没人认（speaker_id IS NULL）。
         # ⚠️ 不能写成 corrected=0：那样连「整组撤销后要整组认回」这种正常回退也一并挡住。
         sql += " AND NOT (corrected=1 AND speaker_id IS NULL)"
+    if skip_manual:
+        sql += " AND match_state<>'manual'"
     with db.transaction() as c:
         cur = c.execute(
             sql, (speaker_id, state, confidence, cand_json, project_id, int(speaker_raw))
         )
         return cur.rowcount or 0
+
+
+def reset_match_scope(
+    project_id: str,
+    *,
+    preserve_manual: bool = True,
+    include_no_need: bool = False,
+) -> dict[str, Any]:
+    """把本轮允许机器重算的认名结果清回「新说话人」。
+
+    这是“全量重新认名”的前置步骤，不是用户撤销认名：
+      * preserve_manual=True 时，match_state='manual' 的人工确认结果原样保留；
+      * include_no_need=False 时，用户标过的 no_need 是终局判定，不参与重算；
+      * 其余 auto / candidate / new / short_follow 一律回到 NULL + new + corrected=0，
+        这样后面的 bulk_update_match(only_unnamed=True) 能统一写回。
+
+    同时撤销这些句子曾自动入库的声纹样本，避免旧结论继续污染中心。
+    返回 uids 与旧 speaker_id 集合，调用方据此做局部重算和中心修复。
+    """
+
+    from src.storage import db
+
+    where = ["project_id=?"]
+    params: list[Any] = [project_id]
+    if preserve_manual:
+        where.append("match_state<>?")
+        params.append(MatchState.MANUAL.value)
+    if not include_no_need:
+        where.append("match_state<>?")
+        params.append(MatchState.NO_NEED.value)
+    cond = " AND ".join(where)
+
+    with db.transaction() as c:
+        rows = c.execute(
+            f"SELECT id, speaker_id FROM utterances WHERE {cond}", tuple(params)
+        ).fetchall()
+        uids = [str(r["id"]) for r in rows]
+        old_sids = sorted({str(r["speaker_id"]) for r in rows if r["speaker_id"]})
+        if not uids:
+            return {"reset": 0, "uids": [], "old_speaker_ids": []}
+
+        # 先撤销旧自动样本，再改 utterances。两句 SQL 都在同一事务里，
+        # 不会出现「句子已经回 new、样本还挂在上一个人中心上」的中间态。
+        c.execute(
+            f"""UPDATE speaker_samples SET revoked=1
+                WHERE revoked=0 AND utterance_id IN (
+                    SELECT id FROM utterances WHERE {cond}
+                )""",
+            tuple(params),
+        )
+        cur = c.execute(
+            f"""UPDATE utterances
+                SET speaker_id=NULL, match_state=?, confidence=NULL,
+                    candidates_json='[]', corrected=0
+                WHERE {cond}""",
+            (MatchState.NEW.value, *params),
+        )
+        return {
+            "reset": cur.rowcount or 0,
+            "uids": uids,
+            "old_speaker_ids": old_sids,
+        }
 
 
 def reassign_speaker_global(old_speaker_id: str, new_speaker_id: str) -> int:

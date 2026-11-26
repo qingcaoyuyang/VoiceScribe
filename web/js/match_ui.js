@@ -402,32 +402,120 @@ export async function openQuickConfirmDialog(o) {
   return d;
 }
 
+/** 全量重认确认：把“会改哪些结果”说清楚，避免用户把人工确认也误清掉。 */
+function openRematchConfirm(o) {
+  const preserve = el("input", { type: "checkbox" });
+  preserve.checked = true;
+  const body = el("div", { class: "rematch-confirm" }, [
+    el("p", { text: o.includeNoNeed
+      ? "将把标为「无需识别」的句子恢复为待认名，并连同其他机器结果一起按当前声纹库重新匹配。"
+      : "将按当前声纹库重新匹配全工程；这是修复声纹结果被搞乱后的完整重算。" }),
+    el("label", { class: "chip" }, [
+      preserve,
+      document.createTextNode("保留已人工确认的结果（推荐）"),
+    ]),
+    o.includeNoNeed
+      ? el("p", { class: "small muted", text:
+          "本工程有 " + Number(o.noNeedCount || 0)
+          + " 句「无需识别」。如果你只是误操作把它们整批标掉了，这一步会恢复并重认；"
+          + "如果确实有旁听者，重认后仍可再标回无需识别。" })
+      : el("p", { class: "small muted", text:
+          "不会修改文字、转写或录音；只重算说话人归属。机器旧结论会清空后重算，"
+          + "人工确认默认保留。" }),
+  ]);
+  const go = el("button", { class: "btn primary", text: "开始重新匹配" });
+  const d = dialog("全量重新匹配", body, {
+    footer: [
+      el("button", { class: "btn ghost", text: "取消", onclick: () => d.close() }),
+      go,
+    ],
+  });
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    try {
+      await o.onConfirm({
+        scope: "all",
+        preserve_manual: preserve.checked,
+        include_no_need: Boolean(o.includeNoNeed),
+      });
+      d.close();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      go.disabled = false;
+    }
+  });
+  return d;
+}
+
 /**
  * 整工程匹配分析弹窗（「重新认名」的新入口）：每个说话人组一段「排行 + 建议」。
  * @param {object} o
  * @param {string} o.pid
  * @param {Array}  o.cards        当前页的说话人卡片（用来拿 representatives 试听）
  * @param {Function} o.onApply    (raw, body) => Promise —— 指定归属（同 openMatchesDialog）
- * @param {Function} [o.onAutoRematch] 返回 Promise；执行原有的「按机器口径自动认名」写操作
+ * @param {Function} [o.onAutoRematch] (opts) => Promise；执行重新认名写操作
+ * @param {Function} [o.onRepairContamination] (raw, hit) => Promise；拆出组内混入人员
  */
 export async function openMatchAnalysisDialog(o) {
   const host = el("div", {}, [el("div", { class: "small muted", text: "正在分析整工程的说话人…" })]);
   const footer = [];
   if (o.onAutoRematch) {
-    const btnAuto = el("button", { class: "btn ghost", text: "按机器口径自动认名",
-      title: "原有行为：只认领「还没认名」的组，不动你已经确认过的结果" });
-    btnAuto.addEventListener("click", async () => {
-      btnAuto.disabled = true;
+    const btnSafe = el("button", { class: "btn ghost", text: "仅补认未认名",
+      title: "只认领还没归属的句子，不动已认名和「无需识别」" });
+    btnSafe.addEventListener("click", async () => {
+      btnSafe.disabled = true;
       try {
-        await o.onAutoRematch();
+        await o.onAutoRematch({ scope: "pending" });
         d.close();
       } catch (err) {
         toastError(err);
       } finally {
-        btnAuto.disabled = false;
+        btnSafe.disabled = false;
       }
     });
-    footer.push(btnAuto);
+    footer.push(btnSafe);
+
+    const btnFull = el("button", { class: "btn primary", text: "全量重新匹配…",
+      title: "清空机器旧结论后按当前声纹库重算；默认保留人工确认" });
+    btnFull.addEventListener("click", () => {
+      openRematchConfirm({
+        includeNoNeed: false,
+        noNeedCount: 0,
+        onConfirm: async (opts) => {
+          btnFull.disabled = true;
+          try {
+            await o.onAutoRematch(opts);
+            d.close();
+          } finally {
+            btnFull.disabled = false;
+          }
+        },
+      });
+    });
+    footer.push(btnFull);
+  }
+  // 误操作恢复入口：只有真的存在 no_need 时才显示（数据加载后切换）。
+  const btnRecover = el("button", { class: "btn ghost", text: "恢复无需识别并重认…",
+    style: { display: "none" },
+    title: "把标为「无需识别」的句子恢复为待认名，再按当前声纹库重新匹配" });
+  if (o.onAutoRematch) {
+    btnRecover.addEventListener("click", () => {
+      openRematchConfirm({
+        includeNoNeed: true,
+        noNeedCount: Number(btnRecover.dataset.count || 0),
+        onConfirm: async (opts) => {
+          btnRecover.disabled = true;
+          try {
+            await o.onAutoRematch(opts);
+            d.close();
+          } finally {
+            btnRecover.disabled = false;
+          }
+        },
+      });
+    });
+    footer.push(btnRecover);
   }
   footer.push(el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }));
   const d = dialog("匹配分析 · 全工程说话人", host, { wide: true, footer: footer });
@@ -439,6 +527,13 @@ export async function openMatchAnalysisDialog(o) {
     host.replaceChildren(el("div", { class: "small muted", text: "分析失败，请稍后重试。" }));
     toastError(err);
     return d;
+  }
+
+  const noNeedCount = Number((data.match_states || {}).no_need || 0);
+  if (noNeedCount > 0) {
+    btnRecover.style.display = "";
+    btnRecover.dataset.count = String(noNeedCount);
+    btnRecover.textContent = "恢复 " + noNeedCount + " 句无需识别并重认…";
   }
 
   const cards = Array.isArray(o.cards) ? o.cards : [];
@@ -491,6 +586,53 @@ export async function openMatchAnalysisDialog(o) {
 
     const sug = suggestionBox(g, { card: card, onApply: o.onApply, close: close });
     if (sug) grp.appendChild(sug);
+
+    const contam = Array.isArray(g.contamination) ? g.contamination : [];
+    if (contam.length && g.kind !== "unnamed") {
+      const box = el("div", { class: "match-contam" }, [
+        el("div", { class: "match-contam-head" }, [
+          el("strong", { text: "⚠ 这一组里混入了更像其他人的句子" }),
+          el("span", { class: "small muted", text:
+            "整组中心会被多数派拉走，所以逐句比对才能发现。确认后再拆，不会自动改。" }),
+        ]),
+      ]);
+      for (const hit of contam) {
+        const btn = el("button", {
+          class: "btn xs",
+          text: "拆出 " + Number(hit.count || 0) + " 句并认给「" + (hit.name || "目标人员") + "」",
+          title: "这些句子逐句比对后，最高分是这位人员；改判后会写入手工确认并留痕",
+        });
+        btn.addEventListener("click", async () => {
+          const msg = "确认把这 " + Number(hit.count || 0) + " 句改判给「" + (hit.name || "目标人员")
+            + "」？\n\n平均相似度 " + Number(hit.avg_score || 0).toFixed(3)
+            + "，最高 " + Number(hit.max_score || 0).toFixed(3)
+            + "。\n\n同时会把这段声音写入该人员的本地声纹库（需已获得本人同意）。";
+          if (!window.confirm(msg)) return;
+          if (!o.onRepairContamination) {
+            toast("当前页面没有接入混入修复动作，请刷新后重试", "error");
+            return;
+          }
+          btn.disabled = true;
+          try {
+            await o.onRepairContamination(g.speaker_raw, hit);
+            toast("已拆出 " + Number(hit.count || 0) + " 句并认给「"
+              + (hit.name || "目标人员") + "」", "ok", 6000);
+            close();
+          } catch (err) {
+            toastError(err);
+            btn.disabled = false;
+          }
+        });
+        box.appendChild(el("div", { class: "match-contam-row" }, [
+          el("i", { class: "swatch", style: { background: hit.color || "#3b82f6" } }),
+          el("span", { class: "grow", text: (hit.name || "目标人员") + " · "
+            + Number(hit.count || 0) + " 句 · 平均 "
+            + Number(hit.avg_score || 0).toFixed(3) }),
+          btn,
+        ]));
+      }
+      grp.appendChild(box);
+    }
 
     const items = g.items || [];
     if (items.length) {

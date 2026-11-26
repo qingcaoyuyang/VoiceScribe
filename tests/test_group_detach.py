@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from src.storage import db, repo_utterances
+from src.storage import db, repo_speakers, repo_utterances
 
 
 @pytest.fixture
@@ -522,4 +522,53 @@ def test_detach_unnamed_is_reversible_by_restore(
         assert (r.speaker_raw, r.speaker_id, r.match_state, bool(r.corrected)) == expect, uid
     # 撤销后新编号应已空（句子都回去了）—— 垃圾组不留痕
     assert repo_utterances.rows_by_speaker_raw(pid, d["new_raw"]) == []
+
+
+def test_contamination_report_finds_known_speaker_and_repair_moves_rows(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """A 组里混入 B 的两句：匹配分析要能指出来，用户确认后拆回 B。"""
+
+    pid = pristine_golden["pid"]
+    sid_a = _make_speaker(pristine_client, pid, 1, "混入检测-甲")
+    sid_b = _make_speaker(pristine_client, pid, 3, "混入检测-乙")
+
+    from src.storage.repo_speakers import blob_to_emb
+
+    sps, centers = repo_speakers.active_centers()
+    b_idx = next(i for i, sp in enumerate(sps) if sp.id == sid_b)
+    candidates = [r for r in repo_utterances.rows_by_speaker_raw(pid, 3)
+                  if bool(r.enrollable) and r.embedding]
+    b_rows = sorted(
+        candidates,
+        key=lambda r: float(centers[b_idx] @ blob_to_emb(r.embedding)),
+        reverse=True,
+    )[:2]
+    assert len(b_rows) == 2
+    assert min(float(centers[b_idx] @ blob_to_emb(r.embedding)) for r in b_rows) >= 0.80
+    for r in b_rows:
+        repo_utterances.update_utt(
+            r.id, speaker_raw=1, speaker_id=sid_a, match_state="auto", corrected=False
+        )
+
+    data = _data(pristine_client.get(f"/api/projects/{pid}/match-analysis"))
+    group = next(g for g in data["groups"]
+                 if g["speaker_raw"] == 1 and g["kind"] == "group")
+    hit = next(h for h in group["contamination"] if h["speaker_id"] == sid_b)
+    assert hit["count"] >= 2
+    assert set(hit["uids"]) == {r.id for r in b_rows}
+
+    repaired = _data(pristine_client.post(
+        f"/api/projects/{pid}/speakers/1/repair-contamination",
+        json={"speaker_id": sid_b, "uids": hit["uids"], "consent": True},
+    ))
+    assert repaired["moved"] == 2
+    assert repaired["to_raw"] == 3
+    for r in b_rows:
+        live = repo_utterances.get(r.id)
+        assert live is not None
+        assert live.speaker_raw == 3
+        assert live.speaker_id == sid_b
+        assert live.match_state == "manual"
+        assert live.corrected is True
 

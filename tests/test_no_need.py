@@ -269,6 +269,53 @@ def test_rematch_never_touches_no_need(env: dict[str, Any]) -> None:
         assert u["match_state"] == "no_need" and u["speaker_id"] is None
 
 
+def test_full_rematch_can_restore_no_need_after_mistake(env: dict[str, Any]) -> None:
+    """全量重认 + include_no_need=true 能把误标的一整批恢复后再匹配。"""
+
+    pid = env["pid"]
+    _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/5/resolve", json={"action": "no_need"}))
+    _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/6/resolve",
+        json={"action": "new", "name": "全量重认-库内人", "consent": True}))
+
+    before = _data(env["client"].get(f"/api/projects/{pid}/speakers"))["match_states"]["no_need"]
+    assert before == GROUP_ROWS[5][0]
+    d = _data(env["client"].post(
+        f"/api/projects/{pid}/rematch",
+        json={"scope": "all", "preserve_manual": True, "include_no_need": True},
+    ))
+    assert d["scope"] == "all"
+    assert d["reset_count"] >= before
+    assert d["included_no_need"] is True
+    assert d["states"]["no_need"] == 0, "误标的 no_need 应已被恢复并重新匹配"
+
+
+def test_full_rematch_preserves_manual_confirmations(env: dict[str, Any]) -> None:
+    """全量重认默认保护人工确认，不允许机器把 manual 结论翻掉。"""
+
+    pid = env["pid"]
+    created = _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/6/resolve",
+        json={"action": "new", "name": "全量重认-人工保护", "consent": True}))
+    sid = str(created["speaker_id"])
+    row = _rows(env, 5)[0]
+    _data(env["client"].post(
+        f"/api/projects/{pid}/utterances/reassign",
+        json={"uids": [row["id"]], "action": "assign", "speaker_id": sid},
+    ))
+
+    d = _data(env["client"].post(
+        f"/api/projects/{pid}/rematch",
+        json={"scope": "all", "preserve_manual": True, "include_no_need": False},
+    ))
+    assert d["preserved_manual"] is True
+    live = next(u for u in _rows(env, 5) if u["id"] == row["id"])
+    assert live["speaker_id"] == sid
+    assert live["match_state"] == "manual"
+    assert live["corrected"] is True
+
+
 # ---------------- 四、restore（撤销栈）能把 no_need 写回去 ----------------
 
 

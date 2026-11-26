@@ -1192,6 +1192,23 @@ def test_mixed_group_has_a_way_out_in_ui() -> None:
         "弹窗里要给出混组警示与正确路径"
 
 
+def test_rematch_has_safe_full_and_no_need_recovery_paths() -> None:
+    """重新认名不能只有“补认未认名”：误操作后要能全量恢复，混组要能拆出已知人员。"""
+
+    proj = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    match = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+    api = (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert 'scope: "pending"' in match, "保留安全的补认模式"
+    assert 'scope: "all"' in match, "必须提供真正的全量重新匹配"
+    assert "include_no_need" in match and "恢复无需识别并重认" in match
+    assert "preserve_manual" in match, "全量重认要明确保护人工确认"
+    assert "repair-contamination" in api and "repairContamination" in api
+    assert "onRepairContamination" in match and "onRepairContamination" in proj
+    assert "match-contam" in match and ".match-contam" in css
+
+
 def test_unnamed_card_is_not_squeezed_out_of_the_rail() -> None:
     """bug2 的最后一环：「说话人 N」卡一直都在，却**看不见**。
 

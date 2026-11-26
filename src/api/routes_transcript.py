@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
 from src.api.schemas import (
+    RematchBody,
     ReplaceTextBody,
     UttBatchBody,
     UttPatchBody,
@@ -854,26 +855,27 @@ async def search_all(
 # ---------------- 重新认名（优化点3：只重跑比对，不动转写/提取/用户校准）----------------
 
 @router.post("/api/projects/{pid}/rematch")
-async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
+async def rematch_project(
+    request: Request, pid: str, body: RematchBody | None = None
+) -> dict[str, Any]:
     """拿当前声纹库对整工程重新认名一遍。
 
-    场景：老工程处理完之后声纹库又新增了人，进来点一下「重新认名」，
-    库里能认上的组就直接认上（用户原话：「仅仅是匹配一下声纹情况，
-    将库里有的声纹加载上去，也就是重载」）。
+    两种明确口径：
+      * scope="pending"（默认，兼容旧调用）：只补认还没归属的句子，绝不碰已认名 /
+        无需识别。这是“声纹库新增了人，加载一下”的安全模式。
+      * scope="all"：真正重新匹配。先清空本轮允许机器重算的旧结果，再按当前声纹库
+        重算；默认 preserve_manual=true 保护人工确认，include_no_need=false 保护
+        “无需识别”终局判定。用户误把整批句子标成无需识别时，可显式 include_no_need=true
+        恢复后再认名。
 
-    与阶段⑦（首次认名）的区别，都是「不覆盖既有成果」：
-      * 只重认**还没人认领**的句子（speaker_id IS NULL 且不是 no_need）。已经认给某人的
-        句子 —— 无论机器 auto 还是用户手动 —— 一律不动，否则一次重载可能把 finalized 的
-        工程打回「待确认」，那是倒退。注意这是**句子级**判据，不是整组级：
-        「A、B 被切成同一组、用户把 B 那批撤销认名」的混组，A 的句子不动，B 的重认；
-      * 不自动入库样本、不动中心 —— 重新认名只改「机器判定」，不往库里塞东西。
-
-    ⚠️ 不能改回 skip_corrected=True：用户「撤销认名」写出的正是 corrected=1 的句子
-       （match_state=new）—— 那批句子本来就等着被重认，跳过它们等于撤销白做。
-       no_need 句虽然也是 speaker_id IS NULL，但由 match_state<>'no_need' 谓词挡住。
+    ⚠️ scope="pending" 不能改回 skip_corrected=True：用户「撤销认名」写出的正是
+       corrected=1 的句子（match_state=new）—— 那批句子本来就等着被重认，跳过它们
+       等于撤销白做。no_need 句虽然也是 speaker_id IS NULL，但由 match_state<>'no_need'
+       谓词挡住。
     """
 
     st = vs(request)
+    body = body or RematchBody()
     proj = repo_projects.get_project(pid)
     if proj is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
@@ -882,47 +884,74 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
         raise InvalidRequest("该工程还没有逐字稿，无法重新认名")
 
     speakers, centers = repo_speakers.active_centers()
+    if not speakers:
+        raise InvalidRequest("声纹库还是空的，没有可比对的人；先在标注里建个档吧")
+
+    reset_count = 0
+    reset_uids: set[str] = set()
+    old_sids: list[str] = []
+    if body.scope == "all":
+        reset = repo_utterances.reset_match_scope(
+            pid,
+            preserve_manual=body.preserve_manual,
+            include_no_need=body.include_no_need,
+        )
+        reset_count = int(reset["reset"])
+        reset_uids = set(reset["uids"])
+        old_sids = list(reset["old_speaker_ids"])
+        if reset_count:
+            # reset 已改库，重新取一遍，后续按真实行状态分组。
+            rows = repo_utterances.all_by_project(pid)
+
     by_raw: dict[int, list[repo_utterances.UttRow]] = {}
     for r in rows:
         by_raw.setdefault(int(r.speaker_raw), []).append(r)
 
-    if not speakers:
-        raise InvalidRequest("声纹库还是空的，没有可比对的人；先在标注里建个档吧")
-
-    # 挑「还有句子等着认名」的组。判据从「整组一句都没认名」（all）放宽到「组内有未认名句」（any）：
-    #   * 组内已认名的句子（无论机器判或人工定）一律不动 —— 见 bulk_update_match(only_unnamed)；
-    #   * 组内还挂着 NULL 的句子（A、B 被切成同一编号、用户已把 B 那批「撤销认名」）则重认。
-    # 旧判据是 all()：混组里只要还有一句认给了某人，整组就被跳过 —— 用户撤销掉的那批句子
-    # 于是既不进重认、又在卡片上顶着别人的名字，界面上「说话人2」彻底隐身（用户原话）。
-    # no_need 的句子不算「未认名」（那是终局判定，机器不许再碰）。
     def _pending(r: repo_utterances.UttRow) -> bool:
-        """与 repo_utterances.PENDING_UNNAMED_SQL 同一口径（一处 SQL、一处 Python，必须同步）。"""
+        """与 repo_utterances.PENDING_UNNAMED_SQL 同一口径（一处 SQL、一处 Python）。"""
         if r.speaker_id is not None or r.match_state == MatchState.NO_NEED.value:
             return False
         return bool(r.enrollable) or r.match_state != MatchState.SHORT_FOLLOW.value
 
-    open_raws = [raw for raw in sorted(by_raw) if any(_pending(r) for r in by_raw[raw])]
+    if body.scope == "all":
+        # 只重算本轮被 reset 的句子。人工确认 / 无需识别若被保留，不进入 query 中心，
+        # 否则混组里被保护的人工句子仍会污染这一轮重算。
+        open_rows = [r for r in rows if r.id in reset_uids]
+        open_raws = sorted({int(r.speaker_raw) for r in open_rows})
+    else:
+        # 挑「还有句子等着认名」的组。判据从整组级放宽到组内有未认名句：
+        # 混组里已认名的 A 不动，用户撤销出来的 B 那批仍能重认。
+        open_raws = [raw for raw in sorted(by_raw) if any(_pending(r) for r in by_raw[raw])]
+        open_rows = [r for raw in open_raws for r in by_raw[raw] if _pending(r)]
+
     skipped = len(by_raw) - len(open_raws)
     if not open_raws:
         counts = repo_utterances.match_state_counts(pid)
-        log.info("重新认名：所有组都已认名，无需重认 project=%s 组=%d", pid, len(by_raw))
+        log.info(
+            "重新认名：无需重算 project=%s scope=%s 组=%d reset=%d",
+            pid, body.scope, len(by_raw), reset_count,
+        )
         return ok({
+            "scope": body.scope,
             "groups": len(by_raw), "open_groups": 0, "skipped_groups": skipped,
+            "reset_count": reset_count,
+            "preserved_manual": body.preserve_manual,
+            "included_no_need": body.include_no_need,
             "library_size": len(speakers), "auto_named_groups": 0,
             "candidate_groups": 0, "states": counts,
         })
 
-    # ⚠️ 只把「未认名」的句子喂给比对：match_project 内部按 speaker_raw 分组、用组内
+    # ⚠️ 只把本轮要重算的句子喂给比对：match_project 内部按 speaker_raw 分组、用组内
     #    enrollable 片段算加权中心。若把已经认给 A 的几百句一起传进去，B 那批句子的中心
     #    会被 A 的声纹污染（query 中心偏向 A）→ B 又被认成 A，撤销白做。
-    open_rows = [r for raw in open_raws for r in by_raw[raw] if _pending(r)]
     results = matcher.match_project(open_rows, centers, speakers, st.settings)
 
     named = 0
     pending = 0
+    skip_manual = body.scope == "all" and body.preserve_manual
     for raw in open_raws:
         res = results[raw]
-        group = [r for r in by_raw[raw] if _pending(r)]
+        group = [r for r in open_rows if int(r.speaker_raw) == raw]
         # 与 stage_match 同口径：这批待认名句里一条长片段都没有时，不覆盖短片段状态
         has_long = any(bool(r.enrollable) and r.embedding for r in group)
         cand = [c.to_json() for c in res.candidates]
@@ -932,12 +961,14 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
         repo_utterances.bulk_update_match(
             pid, raw, speaker_id=res.speaker_id, match_state=res.state,
             confidence=res.confidence, candidates=cand, only_unnamed=True,
+            skip_manual=skip_manual,
         )
         if has_long:
             repo_utterances.bulk_update_match(
                 pid, raw, speaker_id=res.speaker_id,
                 match_state=MatchState.SHORT_FOLLOW, confidence=res.confidence,
                 candidates=cand, only_short=True, only_unnamed=True,
+                skip_manual=skip_manual,
             )
         if res.state == MatchState.AUTO and res.speaker_id:
             named += 1
@@ -945,16 +976,38 @@ async def rematch_project(request: Request, pid: str) -> dict[str, Any]:
         elif res.state == MatchState.CANDIDATE:
             pending += 1
 
+    # 全量重认撤销过旧自动样本：重算仍存在的样本中心，避免被清掉的旧结论继续占权重。
+    if old_sids:
+        from src.voice.centroid import rebuild_centroid
+
+        for sid in old_sids:
+            sp = repo_speakers.get_speaker(sid)
+            samples = repo_speakers.list_samples(sid)
+            if sp is None or not samples:
+                continue
+            try:
+                center = rebuild_centroid(samples)
+            except VoiceScribeError:
+                continue
+            repo_speakers.bump_center(sid, center=center, version=sp.center_version + 1)
+            repo_speakers.recount_speaker(sid)
+
     _refresh_status(pid)
     counts = repo_utterances.match_state_counts(pid)
     log.info(
-        "重新认名完成 project=%s 库内=%d 组=%d 未认名组=%d 跳过=%d 自动认名=%d 待确认=%d 状态=%s",
-        pid, len(speakers), len(by_raw), len(open_raws), skipped, named, pending, counts,
+        "重新认名完成 project=%s scope=%s reset=%d 库内=%d 组=%d 重算组=%d 跳过=%d "
+        "自动认名=%d 待确认=%d 状态=%s",
+        pid, body.scope, reset_count, len(speakers), len(by_raw), len(open_raws),
+        skipped, named, pending, counts,
     )
     return ok({
+        "scope": body.scope,
         "groups": len(by_raw),
         "open_groups": len(open_raws),
         "skipped_groups": skipped,
+        "reset_count": reset_count,
+        "preserved_manual": body.preserve_manual,
+        "included_no_need": body.include_no_need,
         "library_size": len(speakers),
         "auto_named_groups": named,
         "candidate_groups": pending,
