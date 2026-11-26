@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 from src.api.app import create_app
 from src.constants import EMBED_DIM
-from src.storage import db, repo_speakers
+from src.storage import db, repo_speakers, repo_utterances
 from src.util.ids import new_id
 
 # 黄金样本的黄金数字（与 test_api_smoke 同源）
@@ -169,6 +169,61 @@ def test_no_need_on_named_group_revokes_samples(env: dict[str, Any]) -> None:
     assert repo_speakers.list_samples(sid) == [], "有效样本归零（revoked=1 仍可审计）"
     assert len(repo_speakers.list_samples(sid, include_revoked=True)) == d["samples"]
     assert all(u["match_state"] == "no_need" for u in _rows(env, 3))
+
+
+def test_group_confirm_restores_no_need_rows(env: dict[str, Any]) -> None:
+    """用户明确把整组认给某人时，旧的 no_need 不能继续残留。
+
+    现场：一组句子先被标成「无需识别」，随后用户确认这组就是某人。旧 SQL 把
+    ``corrected=1 AND speaker_id IS NULL`` 一律当成人工撤销保护，导致整组确认只改了
+    组内原本自动识别的一句，其余 no_need 原样留着，卡片继续显示「无需识别」。
+    """
+
+    pid = env["pid"]
+    sid = _speaker("恢复认名-甲")
+    n3, _ = GROUP_ROWS[3]
+    _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/3/resolve", json={"action": "no_need"}
+    ))
+
+    d = _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/3/resolve",
+        json={"action": "confirm", "speaker_id": sid, "apply_all": True, "consent": True},
+    ))
+    assert d["applied"] == n3
+    assert d["restored_no_need"] == n3, "整组确认要明确报告恢复的无需识别句数"
+
+    for u in _rows(env, 3):
+        assert u["speaker_id"] == sid
+        assert u["match_state"] == "auto"
+        assert u["corrected"] is False
+        assert u["candidates"] == []
+
+    card = _card(env, 3)
+    assert card["speaker_id"] == sid and card["name"] == "恢复认名-甲"
+    assert card["match_state"] == "auto"
+    assert card["no_need_count"] == 0
+
+
+def test_speaker_card_prefers_named_rows_over_stale_no_need(env: dict[str, Any]) -> None:
+    """组内已有人名时，卡片不能被一条残留 no_need 抢走代表状态。"""
+
+    pid = env["pid"]
+    sid = _speaker("卡片代表-甲")
+    n3, _ = GROUP_ROWS[3]
+    _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/3/resolve", json={"action": "no_need"}
+    ))
+    uid = _rows(env, 3)[0]["id"]
+    repo_utterances.update_utt(
+        uid, speaker_id=sid, match_state="auto", confidence=None,
+        candidates=[], corrected=False,
+    )
+
+    card = _card(env, 3)
+    assert card["speaker_id"] == sid and card["name"] == "卡片代表-甲"
+    assert card["match_state"] == "auto"
+    assert card["no_need_count"] == n3 - 1
 
 
 def test_all_groups_no_need_finalizes_project(env: dict[str, Any]) -> None:

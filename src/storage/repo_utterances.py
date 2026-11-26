@@ -357,6 +357,7 @@ def speaker_group_stats(project_id: str) -> list[dict[str, Any]]:
                   SUM(CASE WHEN speaker_id IS NOT NULL THEN 1 ELSE 0 END) AS named_n,
                   SUM(CASE WHEN speaker_id IS NULL AND match_state<>'no_need'
                       THEN 1 ELSE 0 END) AS unnamed_n,
+                  SUM(CASE WHEN match_state='no_need' THEN 1 ELSE 0 END) AS no_need_n,
                   MIN(start_ms) AS first_ms, MAX(end_ms) AS last_ms
            FROM utterances WHERE project_id=?
            GROUP BY speaker_raw ORDER BY speaker_raw ASC""",
@@ -427,6 +428,7 @@ def bulk_update_match(
     match_state: MatchState | str,
     confidence: float | None = None,
     candidates: list[dict[str, Any]] | None = None,
+    corrected: bool | None = None,
     only_short: bool = False,
     skip_corrected: bool = False,
     only_unnamed: bool = False,
@@ -448,6 +450,8 @@ def bulk_update_match(
      「整组确认认名」用它：A、B 被切成同一编号、用户把 B 那批「撤销认名」之后，
      整组确认若把它们一并写回 A，撤销就白做了。与 only_unnamed 不可互换 ——
      only_unnamed 是「NULL 且非 no_need」，而要挡住的恰是 NULL 的句子。
+     但 no_need 是另一回事：用户随后明确把整组确认给某人时，这批句子应当被恢复，
+     不能因为 corrected=1 继续残留「无需识别」标签。
 
      skip_manual=True 时跳过 match_state='manual' 的人工结论。全量重认用它，
      防止人工确认后被外部状态改成 NULL 的行又被机器写回。
@@ -457,8 +461,12 @@ def bulk_update_match(
 
     state = match_state.value if isinstance(match_state, MatchState) else str(match_state)
     cand_json = json.dumps(candidates or [], ensure_ascii=False)
-    sql = """UPDATE utterances SET speaker_id=?, match_state=?, confidence=?, candidates_json=?
-             WHERE project_id=? AND speaker_raw=?"""
+    set_parts = ["speaker_id=?", "match_state=?", "confidence=?", "candidates_json=?"]
+    params: list[Any] = [speaker_id, state, confidence, cand_json]
+    if corrected is not None:
+        set_parts.append("corrected=?")
+        params.append(1 if corrected else 0)
+    sql = f"UPDATE utterances SET {', '.join(set_parts)} WHERE project_id=? AND speaker_raw=?"
     if only_short:
         sql += " AND enrollable=0"
     if skip_corrected:
@@ -466,14 +474,18 @@ def bulk_update_match(
     if only_unnamed:
         sql += " AND " + PENDING_UNNAMED_SQL
     if skip_revoked:
-        # 「用户亲手撤销出来的句子」= corrected=1 且没人认（speaker_id IS NULL）。
+        # 「用户亲手撤销出来的句子」= corrected=1、没人认，且不是 no_need。
+        # no_need 也满足前两项，但它是“暂时不识别”的终局标签；用户明确整组确认某人时，
+        # 这批句子必须能恢复并认给目标人员，否则卡片会永远残留「无需识别」。
         # ⚠️ 不能写成 corrected=0：那样连「整组撤销后要整组认回」这种正常回退也一并挡住。
-        sql += " AND NOT (corrected=1 AND speaker_id IS NULL)"
+        sql += (
+            " AND NOT (corrected=1 AND speaker_id IS NULL AND match_state<>'no_need')"
+        )
     if skip_manual:
         sql += " AND match_state<>'manual'"
     with db.transaction() as c:
         cur = c.execute(
-            sql, (speaker_id, state, confidence, cand_json, project_id, int(speaker_raw))
+            sql, (*params, project_id, int(speaker_raw))
         )
         return cur.rowcount or 0
 

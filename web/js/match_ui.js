@@ -50,13 +50,17 @@ function applyButton(cand, opts) {
   // 混组的「说话人 N」卡：作用域只有那批没认名的句子（与右侧卡片同一口径）。
   // 不带上 only_unnamed，这一按就会把同编号已认给别人的几百句一起改写 —— 撤销认名白做。
   const unnamed = Boolean(card && card.kind === "unnamed");
+  const noNeedN = Number(card && card.no_need_count || 0);
   const btn = el("button", { class: "btn xs primary", type: "button", text: opts.label || "认给他" });
   btn.addEventListener("click", async () => {
     const n = unnamed
       ? "这 " + (card.utterance_count || 0) + " 句未认名的发言"
       : (card.utterance_count ? "全部 " + card.utterance_count + " 段" : "全部发言");
     const msg = "确认把「" + who(card) + "」的" + n + "认给「" + cand.name + "」？\n\n"
-      + "同时会把这段声音写进「" + cand.name + "」的本地声纹库（需已获得本人同意，记录会留痕可查）。";
+      + "同时会把这段声音写进「" + cand.name + "」的本地声纹库（需已获得本人同意，记录会留痕可查）。"
+      + (!unnamed && noNeedN
+        ? "\n\n本组还有 " + noNeedN + " 句「无需识别」，确认后会一并恢复并认给该人员。"
+        : "");
     if (!window.confirm(msg)) return;
     btn.disabled = true;
     try {
@@ -374,6 +378,7 @@ export async function openQuickConfirmDialog(o) {
   });
 
   const otherCount = Math.max(0, items.length - 1);
+  const noNeedN = Number(card && card.no_need_count || 0);
   host.replaceChildren(
     el("div", { class: "quick-confirm-lead" }, [
       el("span", { class: "quick-confirm-check", "aria-hidden": "true", text: "✓" }),
@@ -389,7 +394,11 @@ export async function openQuickConfirmDialog(o) {
       el("strong", { text: "只确认当前这批发言" }),
       el("span", {
         text: "不会改动同一说话人编号下的其他人员或未认名句。"
-          + (Number(o.count || 0) ? " 本次涉及 " + Number(o.count) + " 句。" : ""),
+          + (Number(o.count || 0) ? " 本次涉及 " + Number(o.count) + " 句。" : "")
+          + (noNeedN
+            ? " 本组另有 " + noNeedN + " 句「无需识别」，快速确认不会恢复它们；"
+              + "如果整组都属于此人，请使用「调整归属」一并恢复。"
+            : ""),
       }),
     ]),
     list,

@@ -37,6 +37,9 @@ class ResolveBody(BaseModel):
       unassign → 撤销认名（组回到 new，误判样本 revoked）
       no_need  → 整组标「无需识别」（T-202）：旁听者只说了一两句，不建档、
                  不算待确认 —— 用户不必为不认识的路人建声纹档，工程能正常定稿。
+    confirm 的整组作用域会恢复本组旧的 no_need：用户明确把整组认给某人后，
+    “无需识别”不应继续作为残留标签存在；只处理某个人的快速确认仍走
+    only_speaker_id，不会顺带改写同编号下的其他人。
     apply_all=False 时只改 utterance_id 指定的单句（改派 → manual + corrected）。
     """
 

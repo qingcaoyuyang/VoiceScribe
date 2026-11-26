@@ -490,6 +490,7 @@ export async function openSpeakerDialog(o) {
   // 都是某个人，也就找不到「说话人2」了。这里说明「本组确认只会写没被撤销的句子」，
   // 并给出去处（逐句处理 / 独立成新说话人，均在右侧卡片上）。
   const unnamedN = Number(card.unnamed_count || 0);
+  const noNeedN = Number(card.no_need_count || 0);
   if (card.speaker_id && unnamedN > 0) {
     body.appendChild(el("div", { class: "small",
       style: { color: "var(--warn)", marginBottom: "10px" },
@@ -497,6 +498,12 @@ export async function openSpeakerDialog(o) {
         + "下面的「确认」只作用于没被撤销的句子。要把这批句子单独认名，请用右侧清单里"
         + "同编号那张「说话人 N」卡（点「给这 N 句认名/建档」），或在卡片上「⧉ 独立成新说话人」"
         + "把它们拎成一个新编号再处理。" }));
+  }
+  if (noNeedN > 0 && card.kind !== "unnamed") {
+    body.appendChild(el("div", { class: "small",
+      style: { color: "var(--warn)", marginBottom: "10px" },
+      text: "本组另有 " + noNeedN + " 句已标为「无需识别」。你确认整组身份时，"
+        + "这些句子会一并恢复并认给所选人员；保存后不会继续残留这个标签。" }));
   }
   // 混组那张「说话人 N」卡（kind="unnamed"）：它本身就代表「还没认名的那批」，所以
   // 这里的动作天然只作用于这批句子（后端 only_unnamed）。不点破的话，用户会以为这一按
@@ -783,7 +790,9 @@ export async function openSpeakerDialog(o) {
     btnSave.textContent = mode === "new" ? "建档并认名"
       : mode === "unassign" ? "确认撤销认名"
         : mode === "no_need" ? "标为无需识别"
-          : mode === "confirm" ? "确认身份" : "请选择处理方式";
+          : mode === "confirm"
+            ? (noNeedN > 0 ? "确认并恢复 " + noNeedN + " 句" : "确认身份")
+            : "请选择处理方式";
   }
   body.addEventListener("change", syncSaveLabel);
   body.addEventListener("input", syncSaveLabel);
@@ -851,7 +860,13 @@ export async function openSpeakerDialog(o) {
       }
       else if (payload.action === "no_need") toast("已标为无需识别（" + (res.applied || 0) + " 句）", "ok");
       else if (!payload.apply_all) toast("已改这一句（手动指定）", "ok");
-      else toast("已应用到 " + (res.applied || card.utterance_count) + " 段", "ok");
+      else {
+        const restored = Number(res.restored_no_need || 0);
+        const target = lib.find((s) => s.id === choice);
+        toast(restored
+          ? "已恢复 " + restored + " 句无需识别，并认给「" + (target && target.name || "所选人员") + "」"
+          : "已应用到 " + (res.applied || card.utterance_count) + " 段", "ok", restored ? 6000 : 3000);
+      }
       d.close();
       if (o.onSaved) await o.onSaved();
     } catch (err) {

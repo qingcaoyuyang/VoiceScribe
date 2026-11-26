@@ -1209,6 +1209,19 @@ def test_rematch_has_safe_full_and_no_need_recovery_paths() -> None:
     assert "match-contam" in match and ".match-contam" in css
 
 
+def test_confirm_ui_explains_no_need_recovery() -> None:
+    """整组确认会恢复 no_need 时，界面必须提前说清楚，不能只让标签悄悄消失。"""
+
+    proj = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    ann = (WEB / "js" / "annotate.js").read_text(encoding="utf-8")
+    match = (WEB / "js" / "match_ui.js").read_text(encoding="utf-8")
+
+    assert "no_need_count" in proj, "说话人卡片要显示组内残留的无需识别句数"
+    assert "确认并恢复" in ann, "整组确认按钮要说明会恢复无需识别句"
+    assert "这些句子会一并恢复" in ann, "确认弹窗要解释作用范围"
+    assert "快速确认不会恢复它们" in match, "快速确认要说明它不会处理 no_need"
+
+
 def test_unnamed_card_is_not_squeezed_out_of_the_rail() -> None:
     """bug2 的最后一环：「说话人 N」卡一直都在，却**看不见**。
 

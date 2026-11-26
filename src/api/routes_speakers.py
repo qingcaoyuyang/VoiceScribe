@@ -278,9 +278,21 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
         rows = repo_utterances.rows_by_speaker_raw(pid, raw)
         if not rows:
             continue
-        # 代表状态：组内多数（取第一条长片段的 match_state，回退到整组众数）
+        # 代表状态：优先展示组内已认名人数最多的那个人。
+        # 旧逻辑取第一条长片段，组里若残留一句 no_need，整张卡就会被它抢走状态，
+        # 用户看到「无需识别」而以为刚才的确认根本没生效。
         enrollable = [r for r in rows if r.enrollable]
-        probe = enrollable[0] if enrollable else rows[0]
+        named_rows = [r for r in rows if r.speaker_id]
+        if named_rows:
+            counts_by_sid: dict[str, int] = {}
+            for r in named_rows:
+                named_sid = str(r.speaker_id)
+                counts_by_sid[named_sid] = counts_by_sid.get(named_sid, 0) + 1
+            dominant_sid = max(counts_by_sid, key=lambda key: counts_by_sid[key])
+            dominant_rows = [r for r in named_rows if r.speaker_id == dominant_sid]
+            probe = next((r for r in dominant_rows if r.enrollable), dominant_rows[0])
+        else:
+            probe = enrollable[0] if enrollable else rows[0]
         state = probe.match_state
         sid = probe.speaker_id
         sp = repo_speakers.get_speaker(sid) if sid else None
@@ -298,6 +310,8 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
             # S9：组内还有多少句没认名。长片段认名后，短句（short_follow）会被有意留空
             # speaker_id —— 只看 named_count 会以为整组处理完了，「说话人2」就是这么被漏掉的。
             "unnamed_count": int(g["unnamed_n"] or 0),
+            # no_need 不计入未认名，但整组确认时必须让用户看见它会一并恢复。
+            "no_need_count": int(g["no_need_n"] or 0),
             "first_ms": int(g["first_ms"] or 0),
             "last_ms": int(g["last_ms"] or 0),
             "enrollable_count": len(enrollable),
@@ -628,6 +642,10 @@ def _do_confirm(
             revoked += repo_speakers.revoke_by_utterance(u.id)
     for osid in old_sids:
         _rebuild_center(osid)
+    restored_no_need = sum(
+        1 for u in target if u.match_state == MatchState.NO_NEED.value
+    )
+    applied_count = len(target)
 
     if is_single:
         u = target[0]
@@ -655,22 +673,35 @@ def _do_confirm(
             pid, raw, only_speaker_id, sp.id, len(target),
         )
     else:
-        # ⚠️ skip_revoked：整组确认**不吞掉用户亲手撤销出来的句子**（corrected=1 且 NULL）。
-        #   典型场景：A、B 被切成同一编号，用户把 B 的那批「撤销认名」（corrected=1、
-        #   speaker_id=NULL，match_state=new）。整组确认若把它们一并写回 A，撤销就白做了
-        #   —— 界面上表现为「撤销了又自己变回某人」。
-        #   这不是「跳过一切 corrected=1」：整组撤销后可整组认回（那时整组都是 NULL+new，
-        #   PENDING_UNNAMED_SQL 的语义词不同，故用 NOT(corrected=1 AND speaker_id IS NULL)
-        #   这个精确形状，而不是 corrected=0）。
+        # ⚠️ skip_revoked：整组确认**不吞掉用户亲手撤销出来的句子**（corrected=1、
+        #   speaker_id=NULL 且不是 no_need）。典型场景：A、B 被切成同一编号，用户把 B
+        #   的那批「撤销认名」（match_state=new）。整组确认若把它们一并写回 A，撤销就白做了。
+        #   no_need 则是另一种状态：用户现在明确把整组认给某人，旧的「无需识别」必须恢复，
+        #   否则卡片会永远残留一个与用户刚做出的决定相冲突的标签。
         n = repo_utterances.bulk_update_match(
             pid, raw, speaker_id=sp.id, match_state=MatchState.AUTO.value,
-            confidence=None, candidates=None, skip_revoked=True,
+            confidence=None, candidates=None, corrected=False, skip_revoked=True,
         )
+        applied_count = n
         log.info("批量确认 project=%s raw=%d → %s（%d 句）", pid, raw, sp.id, n)
 
     # 增量写回中心 + 入库样本（用整组加权中心，不逐段推 → 避免漂移）
     scoped = only_unnamed or only_speaker_id is not None
-    group_rows = target if scoped else repo_utterances.rows_by_speaker_raw(pid, raw)
+    current_rows = repo_utterances.rows_by_speaker_raw(pid, raw)
+    if is_single or scoped:
+        target_ids = {u.id for u in target}
+        group_rows = [r for r in current_rows if r.id in target_ids]
+    else:
+        # 被 skip_revoked 保护的人工撤销句不能进中心或样本，否则会把 B 的声音写进 A。
+        # no_need 此时已被恢复为 auto，不在排除范围内。
+        group_rows = [
+            r for r in current_rows
+            if not (
+                r.corrected
+                and r.speaker_id is None
+                and r.match_state != MatchState.NO_NEED.value
+            )
+        ]
     centroid = group_centroid(group_rows)
     dur_added = 0
     if centroid is not None:
@@ -688,12 +719,14 @@ def _do_confirm(
     repo_speakers.add_consent(speaker_id=sp.id, kind="enroll", note=f"project={pid}")
     repo_audit.record(
         "speaker_confirm", target=f"{sp.name}({sp.id})", project_id=pid,
-        detail=f"说话人{raw} · {len(target)} 句 · 剔除旧样本 {revoked}",
+        detail=f"说话人{raw} · {applied_count} 句 · 恢复无需识别 {restored_no_need} 句"
+               f" · 剔除旧样本 {revoked}",
     )
     _refresh_status(pid)
     return {
         "action": "confirm", "speaker_id": sp.id, "name": sp.name,
-        "applied": len(target), "revoked_samples": revoked,
+        "applied": applied_count, "revoked_samples": revoked,
+        "restored_no_need": restored_no_need,
         "match_state": MatchState.MANUAL.value if is_single else MatchState.AUTO.value,
     }
 

@@ -1354,6 +1354,11 @@ function speakerCard(c) {
     el("span", { text: fmtDur(c.duration_ms) }),
     el("span", { text: "可建库 " + c.enrollable_count }),
     el("span", { text: fmtClock(c.first_ms) + " 起" }),
+    Number(c.no_need_count || 0) > 0 ? el("span", {
+      style: { color: "var(--warn-fg)" },
+      title: "这些句子当前标为「无需识别」；确认整组身份时会一并恢复并认名",
+      text: "无需识别 " + Number(c.no_need_count),
+    }) : null,
   ]));
   // S9：组内留空的句子（short_follow 策略）以前在界面上是「隐形」的 —— 卡片顶着某个
   // 名字，逐字稿里却有一堆「说话人 N」，用户在右边找不到入口。这里显式点出来并给去处。
