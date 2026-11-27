@@ -142,6 +142,47 @@ def test_rematch_query_is_not_polluted_by_named_rows(
     assert repo_utterances.pending_unnamed_rows(pid, 1)[0].id == pending[0].id
 
 
+def test_rematch_updates_existing_short_follow_rows(
+    pristine_client: TestClient, pristine_golden: dict[str, Any]
+) -> None:
+    """重新认名后，组内未归属短句必须跟随本组结论。
+
+    旧 rematch 第二次写回用了 only_unnamed，而 PENDING_UNNAMED_SQL 会排除已有的
+    short_follow；于是长句认给了某人，短句仍挂着 NULL，卡片显示整组 182 段、
+    逐句处理却只剩 2 段。这里把长句打回 new、短句保持 short_follow，验证重认后
+    短句重新继承本组结论。
+    """
+
+    pid = pristine_golden["pid"]
+    created = _data(pristine_client.post(
+        f"/api/projects/{pid}/speakers/1/resolve",
+        json={"action": "new", "name": "短句跟随-甲", "consent": True},
+    ))
+    sid = str(created["speaker_id"])
+    rows = repo_utterances.rows_by_speaker_raw(pid, 1)
+    long_row = next(r for r in rows if r.enrollable)
+    short_rows = [r for r in rows if not r.enrollable]
+    assert short_rows, "黄金样本组 1 应有短片段"
+
+    repo_utterances.update_utt(
+        long_row.id, speaker_id=None, match_state="new", corrected=False
+    )
+    for row in short_rows:
+        repo_utterances.update_utt(
+            row.id, speaker_id=None, match_state="short_follow", corrected=False
+        )
+
+    _data(pristine_client.post(f"/api/projects/{pid}/rematch"))
+    after_long = _row(pid, long_row.id)
+    assert after_long.match_state == "auto"
+    assert after_long.speaker_id == sid
+
+    for row in short_rows:
+        after = _row(pid, row.id)
+        assert after.match_state == "short_follow"
+        assert after.speaker_id == sid, "短句没有跟随本组新结论"
+
+
 # ---------------- 环 3：整组确认不许吞掉用户亲手撤销的句子 ----------------
 
 

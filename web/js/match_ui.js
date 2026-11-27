@@ -415,26 +415,29 @@ export async function openQuickConfirmDialog(o) {
 function openRematchConfirm(o) {
   const preserve = el("input", { type: "checkbox" });
   preserve.checked = true;
+  const noNeed = Number(o.noNeedCount || 0);
+  const restoreNoNeed = el("input", { type: "checkbox" });
+  // 全量重认默认恢复 no_need：用户点「全量」通常就是要修掉被搞乱的旧结论；
+  // 但仍允许在这次确认里取消，避免把真正的旁听者误恢复。
+  restoreNoNeed.checked = Boolean(o.includeNoNeed);
   const body = el("div", { class: "rematch-confirm" }, [
-    el("p", { text: o.includeNoNeed
-      ? "将把标为「无需识别」的句子恢复为待认名，并连同其他机器结果一起按当前声纹库重新匹配。"
-      : "将按当前声纹库重新匹配全工程；这是修复声纹结果被搞乱后的完整重算。" }),
+    el("p", { text: "将按当前声纹库重新匹配全工程；这是修复声纹结果被搞乱后的完整重算。" }),
     el("label", { class: "chip" }, [
       preserve,
       document.createTextNode("保留已人工确认的结果（推荐）"),
     ]),
-    o.includeNoNeed
+    noNeed > 0 ? el("label", { class: "chip", style: { marginTop: "8px" } }, [
+      restoreNoNeed,
+      document.createTextNode("恢复 " + noNeed + " 句「无需识别」并重新匹配"),
+    ]) : null,
+    noNeed
       ? el("p", { class: "small muted", text:
-          "本工程有 " + Number(o.noNeedCount || 0)
-          + " 句「无需识别」。如果你只是误操作把它们整批标掉了，这一步会恢复并重认；"
-          + "如果确实有旁听者，重认后仍可再标回无需识别。" })
+          "本工程有 " + noNeed
+          + " 句「无需识别」。勾选上面的选项会把它们恢复为待认名并重新判断；"
+          + "取消勾选则保留现有「无需识别」结论。人工确认默认保留。" })
       : el("p", { class: "small muted", text:
           "不会修改文字、转写或录音；只重算说话人归属。机器旧结论会清空后重算，"
-          + "人工确认默认保留。"
-          + (Number(o.noNeedCount || 0)
-            ? "本组还有 " + Number(o.noNeedCount) + " 句「无需识别」会继续保留；"
-              + "如果要恢复它们，请使用「恢复无需识别并重认」。"
-            : "") }),
+          + "人工确认默认保留。" }),
   ]);
   const go = el("button", { class: "btn primary", text: "开始重新匹配" });
   const d = dialog("全量重新匹配", body, {
@@ -449,7 +452,7 @@ function openRematchConfirm(o) {
       await o.onConfirm({
         scope: "all",
         preserve_manual: preserve.checked,
-        include_no_need: Boolean(o.includeNoNeed),
+        include_no_need: noNeed > 0 ? restoreNoNeed.checked : Boolean(o.includeNoNeed),
       });
       d.close();
     } catch (err) {
@@ -473,6 +476,8 @@ function openRematchConfirm(o) {
 export async function openMatchAnalysisDialog(o) {
   const host = el("div", {}, [el("div", { class: "small muted", text: "正在分析整工程的说话人…" })]);
   const footer = [];
+  let noNeedCount = 0;
+  let btnFull = null;
   if (o.onAutoRematch) {
     const btnSafe = el("button", { class: "btn ghost", text: "仅补认未认名",
       title: "只认领还没归属的句子，不动已认名和「无需识别」" });
@@ -489,11 +494,16 @@ export async function openMatchAnalysisDialog(o) {
     });
     footer.push(btnSafe);
 
-    const btnFull = el("button", { class: "btn primary", text: "全量重新匹配…",
-      title: "清空机器旧结论后按当前声纹库重算；默认保留人工确认" });
+    btnFull = el("button", { class: "btn primary", text: "全量重新匹配…",
+      title: "清空机器旧结论后按当前声纹库重算；有「无需识别」句时默认恢复，确认时可取消" });
+    // 分析结果回来之前不开放全量重认，否则用户点得太快会按旧的 noNeedCount=0
+    // 发起重认，恰好又留下「无需识别」残留。
+    btnFull.disabled = true;
     btnFull.addEventListener("click", () => {
       openRematchConfirm({
-        includeNoNeed: false,
+        // 全量重认的语义是“把整组结果重新算一遍”：有 no_need 时默认一并恢复。
+        // 只想安全补认的人走左侧「仅补认未认名」，不会动已有终局判定。
+        includeNoNeed: noNeedCount > 0,
         noNeedCount,
         onConfirm: async (opts) => {
           btnFull.disabled = true;
@@ -508,28 +518,6 @@ export async function openMatchAnalysisDialog(o) {
     });
     footer.push(btnFull);
   }
-  // 误操作恢复入口：只有真的存在 no_need 时才显示（数据加载后切换）。
-  const btnRecover = el("button", { class: "btn ghost", text: "恢复无需识别并重认…",
-    style: { display: "none" },
-    title: "把标为「无需识别」的句子恢复为待认名，再按当前声纹库重新匹配" });
-  if (o.onAutoRematch) {
-    btnRecover.addEventListener("click", () => {
-      openRematchConfirm({
-        includeNoNeed: true,
-        noNeedCount: Number(btnRecover.dataset.count || 0),
-        onConfirm: async (opts) => {
-          btnRecover.disabled = true;
-          try {
-            await o.onAutoRematch(opts);
-            d.close();
-          } finally {
-            btnRecover.disabled = false;
-          }
-        },
-      });
-    });
-    footer.push(btnRecover);
-  }
   footer.push(el("button", { class: "btn ghost", text: "关闭", onclick: () => d.close() }));
   const d = dialog("匹配分析 · 全工程说话人", host, { wide: true, footer: footer });
 
@@ -542,11 +530,12 @@ export async function openMatchAnalysisDialog(o) {
     return d;
   }
 
-  const noNeedCount = Number((data.match_states || {}).no_need || 0);
-  if (noNeedCount > 0) {
-    btnRecover.style.display = "";
-    btnRecover.dataset.count = String(noNeedCount);
-    btnRecover.textContent = "恢复 " + noNeedCount + " 句无需识别并重认…";
+  noNeedCount = Number((data.match_states || {}).no_need || 0);
+  if (btnFull) {
+    btnFull.disabled = false;
+    if (noNeedCount > 0) {
+      btnFull.textContent = "全量重新匹配（含恢复 " + noNeedCount + " 句无需识别）…";
+    }
   }
 
   const cards = Array.isArray(o.cards) ? o.cards : [];

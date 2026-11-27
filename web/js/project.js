@@ -458,9 +458,13 @@ function applyFilterTo() {
   const f = S.filter;
   S.list.setFilter((u) => {
     if (f.kind === "raw") return u.speaker_raw === f.value;
-    // 已命名卡片必须按 speaker_id 筛：同一 speaker_raw 可能混着多个人，
-    // 按编号筛会把“别的命名”一起带进当前人的逐字稿。
-    if (f.kind === "speaker") return u.speaker_id === f.value;
+    // 已命名卡片：当前人的句子 + 同编号下还没归属的句子。
+    // 排除已认给其他人的行，避免 A、B 混组时把 B 带进 A 的逐句处理；
+    // 但不能再只按 speaker_id 筛，否则 no_need/short_follow 会全部消失。
+    if (f.kind === "speaker") {
+      return u.speaker_id === f.value
+        || (u.speaker_raw === f.raw && !u.speaker_id);
+    }
     if (f.kind === "state") return u.match_state === f.value;
     // T-205：「待确认」= candidate + new（与头部标签、后端 pending_count 同口径）
     if (f.kind === "pending") return u.match_state === "candidate" || u.match_state === "new";
@@ -503,10 +507,23 @@ function speakerUids(raw, speakerId) {
     .map((u) => u.id);
 }
 
-/** 当前人的第一句开始时间；不能沿用整组 first_ms（混组时可能属于别人）。 */
+/** 已命名卡片的“逐句处理”范围：当前人的句子 + 同编号下尚未归属的句子。
+ *  这样卡片显示 182 段、逐句处理不会只剩 2 段；同时排除已经认给其他人的句子，
+ *  不把 A、B 混组的 B 发言带进 A 的视图。 */
+function speakerScopeUids(raw, speakerId) {
+  return ((S.transcript && S.transcript.utterances) || [])
+    .filter((u) => u.speaker_raw === raw
+      && (u.speaker_id === speakerId || !u.speaker_id))
+    .map((u) => u.id);
+}
+
+/** 当前卡片作用域的第一句开始时间：当前人 + 同编号未归属句。
+ *  不能直接用整组 first_ms（混组时可能属于其他人员）；也不能只看 speaker_id，
+ *  否则 no_need/short_follow 明明在逐句处理里，点“跳到首段”却跳不到它们。 */
 function firstMsForSpeaker(raw, speakerId) {
   const rows = ((S.transcript && S.transcript.utterances) || [])
-    .filter((u) => u.speaker_raw === raw && u.speaker_id === speakerId);
+    .filter((u) => u.speaker_raw === raw
+      && (u.speaker_id === speakerId || !u.speaker_id));
   if (!rows.length) return 0;
   return Math.min(...rows.map((u) => Number(u.start_ms) || 0));
 }
@@ -1150,14 +1167,14 @@ function renderFilters() {
     const filter = isUnnamed
       ? { kind: "unlabeled", value: c.speaker_raw }
       : c.speaker_id
-        ? { kind: "speaker", value: c.speaker_id }
+        ? { kind: "speaker", value: c.speaker_id, raw: c.speaker_raw }
         : { kind: "raw", value: c.speaker_raw };
     const on = S.filter.kind === filter.kind && S.filter.value === filter.value;
     const label = isUnnamed
       ? "说话人 " + c.speaker_raw + " · " + c.utterance_count + " 句未认名"
       : (c.name || "说话人 " + c.speaker_raw);
     const count = !isUnnamed && c.speaker_id
-      ? speakerUids(c.speaker_raw, c.speaker_id).length
+      ? speakerScopeUids(c.speaker_raw, c.speaker_id).length
       : c.utterance_count;
     chips.push(chipDot(label, c.color || rawColor(c.speaker_raw), on,
       () => setFilter(filter), count));
@@ -1179,7 +1196,7 @@ function renderFilters() {
     if (c) {
       chips.push(el("span", {
         class: "xs muted",
-        text: "仅「" + (c.name || "当前人员") + "」的发言",
+        text: "仅「" + (c.name || "当前人员") + "」及同编号未归属句",
       }));
     }
   }
@@ -1351,6 +1368,15 @@ function speakerCard(c) {
   node.appendChild(head);
   node.appendChild(el("div", { class: "stats" }, [
     el("span", { text: c.utterance_count + " 段" }),
+    c.speaker_id && Number(c.own_named_count || 0) > 0 ? el("span", {
+      title: "已归属当前人员的句子数",
+      text: "已归属 " + Number(c.own_named_count),
+    }) : null,
+    Number(c.other_named_count || 0) > 0 ? el("span", {
+      style: { color: "var(--warn-fg)" },
+      title: "这些句子已认给其他人员；逐句处理不会混入",
+      text: "其他人员 " + Number(c.other_named_count),
+    }) : null,
     el("span", { text: fmtDur(c.duration_ms) }),
     el("span", { text: "可建库 " + c.enrollable_count }),
     el("span", { text: fmtClock(c.first_ms) + " 起" }),
@@ -1378,6 +1404,7 @@ function speakerCard(c) {
         + c.utterance_count + " 句。" }));
   }
   const unnamedCount = Number(c.unnamed_count || 0);
+  const noNeedCount = Number(c.no_need_count || 0);
   if (unnamedCount > 0 && !unnamed) {
     // v0.16.10：徽标 + 三个按钮以前要占 2 行（按钮换行），代表卡因此高到 241px。
     // 收成一行：徽标只留数字（详情进 title），按钮文案收短（全称进 title），
@@ -1453,18 +1480,26 @@ function speakerCard(c) {
   const btnMain = el("button", {
     class: "btn sm " + (c.speaker_id ? "ghost" : "primary"),
     text: unnamed ? "确认身份 / 建档"
-      : (c.speaker_id ? "调整归属" : "确认身份 / 建档"),
+      : (c.speaker_id
+        ? (noNeedCount > 0 ? "恢复 " + noNeedCount + " 句" : "调整归属")
+        : "确认身份 / 建档"),
     title: "统一入口：搜索姓名、查看全库声纹排行与试听，或新建人员档案；"
-      + (unnamed ? "只处理这一组里还没归属的 " + c.utterance_count + " 句" : "也可处理无需识别与撤销"),
+      + (unnamed ? "只处理这一组里还没归属的 " + c.utterance_count + " 句"
+        : (noNeedCount > 0
+          ? "本组有 " + noNeedCount + " 句无需识别，确认整组时会一并恢复"
+          : "也可处理无需识别与撤销")),
   });
   btnMain.addEventListener("click", () => openSpeakerDialog(speakerDialogOpts(c, "整组重认")));
   acts.appendChild(btnMain);
   if (c.speaker_id && !unnamed) {
     const btnRows = el("button", {
       class: "btn sm ghost", type: "button", text: "逐句处理",
-      title: "只看「" + (c.name || "当前人员") + "」的逐字稿；不会混入同编号下其他人的句子",
+      title: "只看「" + (c.name || "当前人员") + "」及其同编号下未归属的句子；"
+        + "不会混入已认给其他人的句子",
     });
-    btnRows.addEventListener("click", () => setFilter({ kind: "speaker", value: c.speaker_id }));
+    btnRows.addEventListener("click", () => setFilter({
+      kind: "speaker", value: c.speaker_id, raw: c.speaker_raw,
+    }));
     acts.appendChild(btnRows);
   }
   const btnJump = el("button", { class: "btn sm ghost", text: "跳到首段" });
@@ -1479,7 +1514,7 @@ function speakerCard(c) {
     setFilter(unnamed
       ? { kind: "unlabeled", value: c.speaker_raw }
       : named
-        ? { kind: "speaker", value: c.speaker_id }
+        ? { kind: "speaker", value: c.speaker_id, raw: c.speaker_raw }
         : { kind: "raw", value: c.speaker_raw });
   });
   acts.appendChild(btnJump);

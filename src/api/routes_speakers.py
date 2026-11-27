@@ -246,7 +246,10 @@ def _unnamed_card(pid: str, raw: int, rows: list[repo_utterances.UttRow]) -> dic
         "utterance_count": len(pending),
         "duration_ms": sum(int(r.seg_dur_ms or (r.end_ms - r.start_ms)) for r in pending),
         "named_count": 0,
+        "own_named_count": 0,
+        "other_named_count": 0,
         "unnamed_count": len(pending),
+        "no_need_count": 0,
         "first_ms": int(min(r.start_ms for r in pending)) if pending else 0,
         "last_ms": int(max(r.end_ms for r in pending)) if pending else 0,
         "enrollable_count": len(enrollable),
@@ -283,12 +286,14 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
         # 用户看到「无需识别」而以为刚才的确认根本没生效。
         enrollable = [r for r in rows if r.enrollable]
         named_rows = [r for r in rows if r.speaker_id]
+        own_named_count = 0
         if named_rows:
             counts_by_sid: dict[str, int] = {}
             for r in named_rows:
                 named_sid = str(r.speaker_id)
                 counts_by_sid[named_sid] = counts_by_sid.get(named_sid, 0) + 1
             dominant_sid = max(counts_by_sid, key=lambda key: counts_by_sid[key])
+            own_named_count = counts_by_sid[dominant_sid]
             dominant_rows = [r for r in named_rows if r.speaker_id == dominant_sid]
             probe = next((r for r in dominant_rows if r.enrollable), dominant_rows[0])
         else:
@@ -307,6 +312,8 @@ async def project_speakers(request: Request, pid: str) -> dict[str, Any]:
             "utterance_count": int(g["n"]),
             "duration_ms": int(g["dur_ms"] or 0),
             "named_count": int(g["named_n"] or 0),
+            "own_named_count": own_named_count,
+            "other_named_count": int(g["named_n"] or 0) - own_named_count,
             # S9：组内还有多少句没认名。长片段认名后，短句（short_follow）会被有意留空
             # speaker_id —— 只看 named_count 会以为整组处理完了，「说话人2」就是这么被漏掉的。
             "unnamed_count": int(g["unnamed_n"] or 0),

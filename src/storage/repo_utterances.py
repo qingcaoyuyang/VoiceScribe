@@ -431,6 +431,8 @@ def bulk_update_match(
     candidates: list[dict[str, Any]] | None = None,
     corrected: bool | None = None,
     only_short: bool = False,
+    only_long: bool = False,
+    only_unassigned_short: bool = False,
     skip_corrected: bool = False,
     only_unnamed: bool = False,
     skip_revoked: bool = False,
@@ -456,6 +458,10 @@ def bulk_update_match(
 
      skip_manual=True 时跳过 match_state='manual' 的人工结论。全量重认用它，
      防止人工确认后被外部状态改成 NULL 的行又被机器写回。
+
+    only_long / only_unassigned_short 是重新认名把长句和短句分开写回时的精确口径：
+    长句先按本组结论写，短句再单独跟随；后者只包含「没归属、不是 no_need」的短句，
+    因此既能让旧 short_follow 跟随新结论，又不会覆盖其他人员或用户终局判定。
     """
 
     from src.storage import db
@@ -470,6 +476,12 @@ def bulk_update_match(
     sql = f"UPDATE utterances SET {', '.join(set_parts)} WHERE project_id=? AND speaker_raw=?"
     if only_short:
         sql += " AND enrollable=0"
+    if only_long:
+        sql += " AND enrollable=1"
+    if only_unassigned_short:
+        sql += (
+            " AND enrollable=0 AND speaker_id IS NULL AND match_state<>'no_need'"
+        )
     if skip_corrected:
         sql += " AND corrected=0"
     if only_unnamed:

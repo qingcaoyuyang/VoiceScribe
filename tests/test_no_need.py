@@ -226,6 +226,36 @@ def test_speaker_card_prefers_named_rows_over_stale_no_need(env: dict[str, Any])
     assert card["no_need_count"] == n3 - 1
 
 
+def test_speaker_card_separates_own_and_other_named_rows(env: dict[str, Any]) -> None:
+    """同一 raw 组里混入其他人员时，卡片要能解释“总段数”和“当前人员段数”的差异。"""
+
+    pid = env["pid"]
+    sid_a = _speaker("卡片归属-甲")
+    sid_b = _speaker("卡片归属-乙")
+    rows = _rows(env, 3)
+    n3, _ = GROUP_ROWS[3]
+    _data(env["client"].post(
+        f"/api/projects/{pid}/speakers/3/resolve", json={"action": "no_need"}
+    ))
+
+    for row, sid, state in (
+        (rows[0], sid_a, "auto"),
+        (rows[1], sid_a, "auto"),
+        (rows[2], sid_b, "manual"),
+    ):
+        repo_utterances.update_utt(
+            row["id"], speaker_id=sid, match_state=state,
+            confidence=None, candidates=[], corrected=(state == "manual"),
+        )
+
+    card = _card(env, 3)
+    assert card["named_count"] == 3
+    assert card["own_named_count"] == 2
+    assert card["other_named_count"] == 1
+    assert card["no_need_count"] == n3 - 3
+    assert card["speaker_id"] == sid_a
+
+
 def test_all_groups_no_need_finalizes_project(env: dict[str, Any]) -> None:
     """六组全部标「无需识别」→ pending=0 → 工程直接定稿（用户要的就是这个出口）。"""
 

@@ -998,7 +998,11 @@ def test_named_speaker_card_has_scoped_quick_confirm_and_identity_filter() -> No
     assert "openQuickConfirmDialog" in project and "确认匹配" in project
     assert "only_speaker_id" in project and "speakerUids" in project
     assert "firstMsForSpeaker" in project and 'kind: "speaker"' in project
+    assert "speakerScopeUids" in project, "逐句处理要覆盖当前人 + 同组未归属句"
     assert 'f.kind === "speaker"' in project and "u.speaker_id === f.value" in project
+    assert "u.speaker_raw === f.raw && !u.speaker_id" in project, \
+        "逐句处理要纳入同编号未归属句，但不能混入其他人员"
+    assert "own_named_count" in project and "other_named_count" in project
     assert "openQuickConfirmDialog" in matches and "only_speaker_id" in matches
     assert "系统当前识别" in matches and "其他候选" in matches
     assert "已获得该说话人同意" in matches
@@ -1202,7 +1206,11 @@ def test_rematch_has_safe_full_and_no_need_recovery_paths() -> None:
 
     assert 'scope: "pending"' in match, "保留安全的补认模式"
     assert 'scope: "all"' in match, "必须提供真正的全量重新匹配"
-    assert "include_no_need" in match and "恢复无需识别并重认" in match
+    assert "include_no_need" in match and "restoreNoNeed" in match
+    assert "并重新匹配" in match and "btnRecover" not in match, \
+        "全量重认只有一个入口，避免两个语义相同的恢复按钮"
+    assert "includeNoNeed: noNeedCount > 0" in match, \
+        "全量重新匹配遇到无需识别句时应默认恢复并重算"
     assert "preserve_manual" in match, "全量重认要明确保护人工确认"
     assert "repair-contamination" in api and "repairContamination" in api
     assert "onRepairContamination" in match and "onRepairContamination" in proj

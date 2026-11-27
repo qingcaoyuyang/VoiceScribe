@@ -958,16 +958,30 @@ async def rematch_project(
         # only_unnamed：只写「NULL 且非 no_need」的句子。
         # 刻意**不用** skip_corrected：用户「撤销认名」写出的正是 corrected=1 的句子，
         # 那批句子正好需要被重认一遍；已认名的句子由 speaker_id IS NULL 谓词挡在外面。
-        repo_utterances.bulk_update_match(
-            pid, raw, speaker_id=res.speaker_id, match_state=res.state,
-            confidence=res.confidence, candidates=cand, only_unnamed=True,
-            skip_manual=skip_manual,
-        )
         if has_long:
+            # 长句先写本组结论；短句不能走 only_unnamed —— 旧的 short_follow
+            # 不在 PENDING_UNNAMED_SQL 里，会被漏掉，结果就是卡片按 raw 显示
+            # 182 段、逐句处理按 speaker_id 只剩 2 段。
             repo_utterances.bulk_update_match(
-                pid, raw, speaker_id=res.speaker_id,
+                pid, raw, speaker_id=res.speaker_id, match_state=res.state,
+                confidence=res.confidence, candidates=cand,
+                only_unnamed=True, only_long=True, skip_manual=skip_manual,
+            )
+            # 短句单独跟随：包含旧的 short_follow，但只限「还没归属且不是
+            # no_need」的行；其他人员、人工确认和无需识别句一律不动。
+            repo_utterances.bulk_update_match(
+                pid, raw,
+                speaker_id=res.speaker_id if res.state == MatchState.AUTO else None,
                 match_state=MatchState.SHORT_FOLLOW, confidence=res.confidence,
-                candidates=cand, only_short=True, only_unnamed=True,
+                candidates=cand, only_short=True, only_unassigned_short=True,
+                skip_manual=skip_manual,
+            )
+        else:
+            # 整组没有可建库长片段时仍按原口径处理待认名短句；
+            # 不把它们硬改成 short_follow（那会让整组在待确认列表里隐身）。
+            repo_utterances.bulk_update_match(
+                pid, raw, speaker_id=res.speaker_id, match_state=res.state,
+                confidence=res.confidence, candidates=cand, only_unnamed=True,
                 skip_manual=skip_manual,
             )
         if res.state == MatchState.AUTO and res.speaker_id:
