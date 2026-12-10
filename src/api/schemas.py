@@ -243,17 +243,18 @@ class SamplePatchBody(BaseModel):
 class SampleHygieneActionBody(BaseModel):
     """POST /api/speakers/{sid}/samples/hygiene —— 批量处理体检出的可疑样本。
 
-    三种动作，用户勾选后一次提交：
+    四种动作，用户勾选后一次提交：
       revoke   → 剔除（不参与中心重算，样本保留可恢复）
       reassign → 改判归属：这段声音其实是另一个人的，迁到 to_speaker_id 的档案下
-      keep     → 明确保留（只是把「我看过、没问题」记进审计）
+      keep     → 确认「这就是本人」：写 confirmed_at，样本不动（清单里从此少一条）
+      unconfirm → 撤销确认：confirmed_at 清空，这条重新回到待确认
 
     ⚠️ reassign 是**跨档案迁移**，源档案与目标档案的中心都会重算。
     consent 必须为 true（声音在档案间迁移，同意留痕要跟着走）。
     """
 
     sample_ids: list[str] = Field(min_length=1, max_length=500)
-    action: str = Field(pattern="^(revoke|reassign|keep)$")
+    action: str = Field(pattern="^(revoke|reassign|keep|unconfirm)$")
     to_speaker_id: str | None = None
     consent: bool = False
 

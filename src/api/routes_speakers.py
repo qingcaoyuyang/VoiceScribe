@@ -1628,6 +1628,7 @@ async def speaker_hygiene(request: Request, sid: str) -> dict[str, Any]:
     )
     return ok({
         **report.to_json(),
+        "confirmed": repo_speakers.confirmed_count(sid),
         "thresholds": {
             "outlier_cos": st.settings.outlier_cos,
             "outlier_margin": st.settings.outlier_margin,
@@ -1659,10 +1660,33 @@ async def apply_sample_hygiene(
         raise InvalidRequest(f"有 {len(missing)} 条样本不属于这个档案：{missing[:3]}")
 
     if body.action == "keep":
+        # 清洗确认状态是**持久化的**：写 confirmed_at，而不是像旧版那样只留审计日志。
+        # 用户原话：「进去以后看到所有的条数都是已核对……应该有一个待确认和已确认」。
+        # 样本本身不动（它一直参与中心重算），只是从「待确认」清单里消掉。
+        changed = repo_speakers.set_sample_confirmed(wanted, True)
         repo_audit.record(
-            "sample_keep", target=f"{sp.name}({sid})", detail=f"人工确认保留 {len(wanted)} 条",
+            "sample_keep", target=f"{sp.name}({sid})",
+            detail=f"人工确认是本人 {changed} 条",
         )
-        return ok({"action": "keep", "applied": len(wanted)})
+        log.info("声纹清洗确认 speaker=%s 条数=%d", sid, changed)
+        return ok({
+            "action": "keep", "applied": changed,
+            "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
+            "confirmed_samples": repo_speakers.confirmed_count(sid),
+        })
+
+    if body.action == "unconfirm":
+        changed = repo_speakers.set_sample_confirmed(wanted, False)
+        repo_audit.record(
+            "sample_unconfirm", target=f"{sp.name}({sid})",
+            detail=f"撤销确认 {changed} 条",
+        )
+        log.info("声纹清洗撤销确认 speaker=%s 条数=%d", sid, changed)
+        return ok({
+            "action": "unconfirm", "applied": changed,
+            "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
+            "confirmed_samples": repo_speakers.confirmed_count(sid),
+        })
 
     if body.action == "revoke":
         active = repo_speakers.sample_count(sid, include_revoked=False)

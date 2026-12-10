@@ -361,6 +361,11 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
         "candidate_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
         "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     ),
+    # v0.31：清洗确认状态。样本入库即「待确认」，用户听过并确认「这就是本人」后才写
+    # confirmed_at。用户原话：「进去以后看到所有的条数都是已核对……应该有一个待确认和已确认」。
+    # 旧版「已核对」按钮只写审计日志、不留状态，所以每次打开都是全量，条数一多就没法做。
+    # 存量行保持 NULL = 待确认，符合「入库以后都是待确认」的口径。
+    ("M-32", "ALTER TABLE speaker_samples ADD COLUMN confirmed_at INTEGER"),
 )
 
 

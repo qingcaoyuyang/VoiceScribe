@@ -3445,7 +3445,18 @@ body.drawer-open { overflow: hidden; }
    行内按钮放右侧；底部批量栏退化成一条 sticky 的细栏，勾了才有用。 */
 .hygiene-row { align-items: center; }
 .hygiene-row.picked { outline: 1px solid var(--wash-accent-line); background: var(--wash-accent-soft); }
+.hygiene-row.confirmed { opacity: 0.62; }
 .hygiene-acts { display: flex; gap: 5px; flex: none; }
+/* 确认进度：清洗的活儿就是「把待确认清零」，进度要一眼可见 */
+.hygiene-progress { margin-bottom: 10px; }
+.hygiene-progress-bar {
+  height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--bg-soft); border: 1px solid var(--line);
+}
+.hygiene-progress-fill {
+  height: 100%; border-radius: 999px; background: var(--ok, var(--accent));
+  transition: width 0.25s ease;
+}
 .hygiene-bulk {
   position: sticky; bottom: -18px;   /* 弹窗内边距是 18px，贴到可见区底边 */
   display: flex; gap: 8px; align-items: center; flex-wrap: wrap;

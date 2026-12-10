@@ -177,6 +177,7 @@ class SampleRow:
     source: str
     scene: str
     revoked: bool
+    confirmed_at: int | None
     created_at: int
 
     @classmethod
@@ -193,6 +194,7 @@ class SampleRow:
             source=r["source"],
             scene=r["scene"] or "",
             revoked=bool(r["revoked"]),
+            confirmed_at=(int(r["confirmed_at"]) if r["confirmed_at"] is not None else None),
             created_at=r["created_at"],
         )
 
@@ -544,6 +546,44 @@ def revoke_by_utterance(utterance_id: str) -> int:
             (utterance_id,),
         )
         return cur.rowcount or 0
+
+
+def set_sample_confirmed(sample_ids: list[str], confirmed: bool) -> int:
+    """清洗确认状态：确认「这就是本人」→ 写 confirmed_at；撤销确认 → 清空。
+
+    返回真正改变状态的条数（已经是目标状态的不重复计数）。
+    """
+
+    from src.storage import db
+
+    if not sample_ids:
+        return 0
+    marks = ",".join("?" for _ in sample_ids)
+    with db.transaction() as c:
+        if confirmed:
+            cur = c.execute(
+                f"UPDATE speaker_samples SET confirmed_at=? "
+                f"WHERE id IN ({marks}) AND confirmed_at IS NULL",
+                (now_sec(), *sample_ids),
+            )
+        else:
+            cur = c.execute(
+                f"UPDATE speaker_samples SET confirmed_at=NULL "
+                f"WHERE id IN ({marks}) AND confirmed_at IS NOT NULL",
+                tuple(sample_ids),
+            )
+        return cur.rowcount or 0
+
+
+def confirmed_count(speaker_id: str, *, include_revoked: bool = False) -> int:
+    """已确认的样本数（只数 revoked=0 的，除非显式要含已排除的）。"""
+
+    from src.storage import db
+
+    sql = "SELECT COUNT(*) FROM speaker_samples WHERE speaker_id=? AND confirmed_at IS NOT NULL"
+    if not include_revoked:
+        sql += " AND revoked=0"
+    return int(db.scalar(sql, (speaker_id,), 0))
 
 
 def move_samples(src_speaker_id: str, dst_speaker_id: str) -> int:

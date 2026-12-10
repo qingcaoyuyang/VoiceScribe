@@ -53,6 +53,7 @@ class SampleFinding:
     project_id: str | None = None
     utterance_id: str | None = None
     revoked: bool = False
+    confirmed_at: int | None = None      # 人工确认「这就是本人」的时间；None = 待确认
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class SampleFinding:
             "project_id": self.project_id,
             "utterance_id": self.utterance_id,
             "revoked": bool(self.revoked),
+            "confirmed_at": self.confirmed_at,
         }
 
 
@@ -274,6 +276,10 @@ def inspect_speaker(
             project_id=(str(sm.project_id) if sm.project_id else None),
             utterance_id=(str(sm.utterance_id) if sm.utterance_id else None),
             revoked=bool(getattr(sm, "revoked", False)),
+            confirmed_at=(
+                int(sm.confirmed_at)
+                if getattr(sm, "confirmed_at", None) is not None else None
+            ),
         ))
 
     report.outliers = [f for f in findings if f.outlier]

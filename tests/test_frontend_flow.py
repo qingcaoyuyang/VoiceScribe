@@ -1405,12 +1405,46 @@ def test_hygiene_rows_carry_their_own_actions() -> None:
     assert "function hygieneRow(s, sm, idx, state, api)" in js
     assert "hygieneRow(s, sm, i, state, rowApi)" in js
 
-    # 每行自带三个动作，不再要求用户跑到弹窗最底部
+    # 每行自带动作，不再要求用户跑到弹窗最底部
     assert 'class: "hygiene-acts"' in row
-    for label in ["剔除", "改判给…", "已核对"]:
+    for label in ["剔除", "改判给…", "确认是本人"]:
         assert label in row, f"行内缺少「{label}」按钮"
     assert ".hygiene-acts {" in css and ".hygiene-bulk {" in css
 
     # 批量栏保留，但只跟勾选走；目标下拉不能每次同步都重置用户的选择
     assert "if (!targetSel.options.length)" in js
     assert "没勾选 —— 可直接用每行后面的按钮" in js
+
+
+def test_hygiene_confirm_state_is_persistent_and_hidden_by_default() -> None:
+    """清洗弹窗：确认状态落库（confirmed_at），默认只看待确认。
+
+    用户原话：「进去以后看到所有的条数都是已核对……应该有一个待确认和已确认」
+    「我确认掉一条就少一条在我的这个清单里头」。
+    """
+
+    js = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    row = js.split("function hygieneRow(", 1)[1].split("function openHygieneDialog(", 1)[0]
+    assert "sm.confirmed_at" in row, "行内必须读样本的确认状态"
+    assert '"unconfirm"' in row, "已确认的行要能撤销确认"
+    assert "已核对" not in row, "旧的「已核对」已被持久化确认取代"
+
+    dlg = js.split("function openHygieneDialog(", 1)[1].split("// ---------------- 编辑", 1)[0]
+    # 默认不显示已确认 —— 这就是「确认一条少一条」的实现
+    assert "showConfirmed: false" in dlg
+    assert "state.showConfirmed || !f.confirmed_at" in dlg
+    assert "显示已确认" in dlg
+    assert "hygiene-progress" in dlg and "hygiene-progress" in css
+    # 确认/剔除后重刷不能把弹窗滚回顶部（用户原话「它又跳到最上面，又要重新找位置」）
+    assert "d.box.scrollTop = top" in dlg
+    # 批量栏贴着弹窗底边，「撤销确认」只在勾了已确认项时才出现，否则会被裁掉一半
+    assert "hidden: !pickedDone" in dlg
+
+    # 后端：keep 写 confirmed_at，unconfirm 清空
+    api = (REPO_ROOT / "src" / "api" / "routes_speakers.py").read_text(encoding="utf-8")
+    assert "set_sample_confirmed(wanted, True)" in api
+    assert "set_sample_confirmed(wanted, False)" in api
+    schema = (REPO_ROOT / "src" / "storage" / "schema.sql").read_text(encoding="utf-8")
+    assert "confirmed_at" in schema

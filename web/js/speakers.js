@@ -1498,6 +1498,10 @@ const SPREAD_VERDICT = {
  * 用户原话：「列表会非常长，我选择的时候要跑到最底下去做操作，完了以后要跑上来去看」。
  * 现在每行自带「剔除 / 改判给… / 已核对」，看完这一行顺手就点，不用上下跑。
  *
+ * v0.31 起「已核对」换成**持久化的确认状态**：每行带「✓ 确认是本人」，确认后写
+ * confirmed_at，这条就从「待确认」清单里消掉。用户原话：「我确认掉一条就少一条
+ * 在我的这个清单里头」「默认是不筛选确认状态的内容的」—— 所以默认只看未确认。
+ *
  * 勾选框保留给批量：一次勾十几条再一起处理。勾选状态由 api.sync() 同步到底部计数栏 ——
  * 注意 v0.29.0 的 bug 就在这里：hygieneRow 是模块级函数，却直接调用了
  * openHygieneDialog 内部的 syncActions()，一勾选就抛 ReferenceError，
@@ -1513,8 +1517,11 @@ function hygieneRow(s, sm, idx, state, api) {
   const bits = [srcLabel, fmtDur(sm.duration_ms)];
   bits.push("与本人 " + Number(sm.own_cos).toFixed(2));
   if (sm.best_other_name) bits.push("更像「" + sm.best_other_name + "」" + Number(sm.best_other_cos).toFixed(2));
+  // 确认状态是持久化的（confirmed_at），不是「这次打开看过」的临时标记 ——
+  // 所以已确认的行默认会被筛掉，用户确认一条就少一条，不用每次从头找。
+  const done = !!sm.confirmed_at;
   const row = el("div", { class: "listen-row hygiene-row" + (sm.outlier ? " outlier" : "")
-    + (state.picked.has(sm.sample_id) ? " picked" : "") }, [
+    + (state.picked.has(sm.sample_id) ? " picked" : "") + (done ? " confirmed" : "") }, [
     check,
     btn,
     el("span", { class: "mono small muted", text: "#" + (idx + 1) }),
@@ -1525,7 +1532,15 @@ function hygieneRow(s, sm, idx, state, api) {
         : null,
     ]),
     sm.outlier ? el("span", { class: "tag warn", text: "疑似离群" }) : null,
+    done ? el("span", { class: "tag ok", text: "已确认",
+      title: "确认于 " + fmtDate(sm.confirmed_at) }) : null,
     el("div", { class: "hygiene-acts" }, [
+      el("button", {
+        class: "btn xs" + (done ? " ghost" : " primary"), type: "button",
+        text: done ? "撤销确认" : "✓ 确认是本人",
+        title: done ? "这条其实是别人的，回到待确认清单" : "我听过，这就是本人 —— 从待确认清单里消掉",
+        onclick: (ev) => api.act([sm.sample_id], done ? "unconfirm" : "keep", ev.currentTarget),
+      }),
       el("button", {
         class: "btn xs", type: "button", text: "剔除",
         title: "这条不参与中心重算（样本保留，可恢复）",
@@ -1535,11 +1550,6 @@ function hygieneRow(s, sm, idx, state, api) {
         class: "btn xs ghost", type: "button", text: "改判给…",
         title: "这段声音其实是另一个人的，迁到那个人的档案下",
         onclick: () => api.reassign([sm.sample_id]),
-      }),
-      el("button", {
-        class: "btn xs ghost", type: "button", text: "已核对",
-        title: "不改任何样本，只留一条审计记录",
-        onclick: (ev) => api.act([sm.sample_id], "keep", ev.currentTarget),
       }),
     ]),
   ]);
@@ -1576,23 +1586,28 @@ function stopHygieneAudio() {
 }
 
 function openHygieneDialog(s) {
-  const state = { report: null, picked: new Set(), onlyOutliers: true };
+  // showConfirmed 默认 false：只看待确认。用户原话「我确认掉一条就少一条在我的这个清单里头」。
+  const state = { report: null, picked: new Set(), onlyOutliers: true, showConfirmed: false };
   const host = el("div", { class: "sample-governance-list" });
   const verdictBox = el("div", { style: { marginBottom: "10px" } });
   const onlyToggle = el("input", { type: "checkbox", checked: true });
+  const confirmedToggle = el("input", { type: "checkbox" });
   const stat = el("span", { class: "small muted" });
   const targetSel = el("select", { "aria-label": "改判给谁" });
   const consent = el("input", { type: "checkbox" });
   const pickedStat = el("span", { class: "small muted" });
   const bulkBar = el("div", { class: "hygiene-bulk" });
+  const progress = el("div", { class: "hygiene-progress" });
 
   const body = el("div", {}, [
     el("div", { class: "small muted", style: { marginBottom: "8px" },
-      text: "体检只读、零费用、不写库。结论都是建议 —— 每条样本后面直接带「剔除 / 改判给… / 已核对」，" +
-            "看完这一行顺手就点；想一次处理一批，勾选后用底部那一条。" }),
+      text: "结论都是建议 —— 试听后点「✓ 确认是本人」，这条就从待确认清单里消掉；" +
+            "听出是别人的声音，点「改判给…」或「剔除」。想一次处理一批，勾选后用底部那一条。" }),
+    progress,
     verdictBox,
     el("div", { class: "sample-toolbar" }, [
       el("label", { class: "chip" }, [onlyToggle, document.createTextNode("只看疑似离群")]),
+      el("label", { class: "chip" }, [confirmedToggle, document.createTextNode("显示已确认")]),
       el("span", { style: { flex: "1" } }),
       stat,
     ]),
@@ -1617,6 +1632,10 @@ function openHygieneDialog(s) {
     }
     pickedStat.textContent = n ? "已选 " + n + " 条" : "没勾选 —— 可直接用每行后面的按钮";
     pickedStat.className = n ? "small" : "small muted";
+    // 「撤销确认」只在勾选的行里真有已确认项时才出现：批量栏本来就贴着弹窗底边，
+ // 按钮一多就换行，第二行会被底边裁掉一半（实测截图可见）。
+    const findings = (state.report && state.report.findings) || [];
+    const pickedDone = findings.some((f) => state.picked.has(f.sample_id) && f.confirmed_at);
     bulkBar.replaceChildren(
       pickedStat,
       el("span", { style: { flex: "1" } }),
@@ -1633,9 +1652,14 @@ function openHygieneDialog(s) {
         onclick: () => reassign([...state.picked], targetSel.value, consent.checked),
       }),
       el("button", {
-        class: "btn xs ghost", type: "button", text: "标记为已核对", disabled: n === 0,
-        title: "不改任何样本，只留一条审计记录",
+        class: "btn xs primary", type: "button", text: "✓ 确认所选是本人", disabled: n === 0,
+        title: "这批我听过都是本人 —— 从待确认清单里消掉",
         onclick: (ev) => act([...state.picked], "keep", ev.currentTarget),
+      }),
+      el("button", {
+        class: "btn xs ghost", type: "button", text: "撤销确认", hidden: !pickedDone,
+        title: "把所选重新放回待确认清单",
+        onclick: (ev) => act([...state.picked], "unconfirm", ev.currentTarget),
       }),
     );
   }
@@ -1647,7 +1671,8 @@ function openHygieneDialog(s) {
     try {
       const r = await VS.applySampleHygiene(s.id, { sample_ids: ids, action });
       const msg = action === "revoke" ? `已剔除 ${r.applied} 条并重算中心`
-        : `已标记 ${r.applied} 条为已核对`;
+        : action === "unconfirm" ? `已把 ${r.applied} 条放回待确认`
+        : `已确认 ${r.applied} 条是本人`;
       toast(msg, "ok");
       for (const id of ids) state.picked.delete(id);
       await load();
@@ -1747,27 +1772,57 @@ function openHygieneDialog(s) {
     verdictBox.replaceChildren(...lines);
 
     const rows = (rep.findings || []).filter((f) => !state.onlyOutliers || f.outlier);
-    stat.textContent = `共 ${rep.active} 条有效 · 疑似离群 ${rep.outlier_count} 条` + (rep.truncated ? "（已截断）" : "");
-    if (!rows.length) {
+    const confirmed = Number(rep.confirmed || 0);
+    const pending = Math.max(0, Number(rep.active || 0) - confirmed);
+    // 进度条放在最上面：清洗的活儿就是「把待确认清零」，一眼要能看出还剩多少。
+    const pct = rep.active ? Math.round((confirmed / rep.active) * 100) : 0;
+    progress.replaceChildren(
+      el("div", { class: "hygiene-progress-bar" }, [
+        el("div", { class: "hygiene-progress-fill", style: { width: pct + "%" } }),
+      ]),
+      el("div", { class: "small", style: { marginTop: "5px" },
+        text: pending
+          ? `已确认 ${confirmed}/${rep.active} 条（${pct}%）· 还剩 ${pending} 条待确认`
+          : `全部 ${rep.active} 条都已确认 ✓` }),
+    );
+
+    const shown = rows.filter((f) => state.showConfirmed || !f.confirmed_at);
+    stat.textContent = `共 ${rep.active} 条有效 · 疑似离群 ${rep.outlier_count} 条`
+      + (state.showConfirmed ? " · 含已确认" : " · 已确认的已隐藏")
+      + (rep.truncated ? "（已截断）" : "");
+    if (!shown.length) {
       host.replaceChildren(el("div", { class: "small muted",
-        text: rep.outlier_count ? "没有疑似离群的样本。" : "这个档案体检结果正常，没有需要处理的样本。" }));
+        text: !pending
+          ? "所有样本都确认过了。勾上「显示已确认」可以回头复查。"
+          : rows.length
+            ? "这个筛选下没有待确认的样本了 —— 取消「只看疑似离群」可以看其余的。"
+            : rep.outlier_count ? "没有疑似离群的样本。" : "这个档案体检结果正常，没有需要处理的样本。" }));
     } else {
-      host.replaceChildren(...rows.map((sm, i) => hygieneRow(s, sm, i, state, rowApi)));
+      host.replaceChildren(...shown.map((sm, i) => hygieneRow(s, sm, i, state, rowApi)));
     }
     syncActions();
   }
 
   async function load() {
-    host.replaceChildren(el("div", { class: "skel" }));
+    const first = !state.report;
+    // 滚动位置必须先存后还原：用户原话「删掉一个的时候，它又跳到最上面，你又重新去找
+    // 当时定位在哪个位置」。刷新时若先把列表换成骨架屏，内容瞬间变矮，浏览器会把
+    // scrollTop 夹回顶部 —— 所以重刷不再换骨架屏，并在 render 之后把位置还原。
+    const top = d.box.scrollTop;
+    if (first) host.replaceChildren(el("div", { class: "skel" }));
     try {
       state.report = await VS.speakerHygiene(s.id);
       render();
+      if (!first) d.box.scrollTop = top;
     } catch (err) {
       host.replaceChildren(el("div", { class: "small muted", text: "体检失败" }));
       toastError(err);
     }
   }
   onlyToggle.addEventListener("change", () => { state.onlyOutliers = onlyToggle.checked; render(); });
+  confirmedToggle.addEventListener("change", () => {
+    state.showConfirmed = confirmedToggle.checked; render();
+  });
   load();
 }
 

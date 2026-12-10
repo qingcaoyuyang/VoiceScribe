@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS speaker_samples (
   source         TEXT NOT NULL,              -- auto_enroll|user_confirmed|user_created
   scene          TEXT,                       -- M-03 样本来源场景，供分层重算
   revoked        INTEGER NOT NULL DEFAULT 0, -- 被纠正的误判样本，不参与重算
+  confirmed_at   INTEGER,                    -- 清洗时人工确认「这就是本人」的时间；NULL = 待确认
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_samples_speaker ON speaker_samples(speaker_id, revoked);

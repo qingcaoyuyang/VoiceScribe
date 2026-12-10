@@ -408,8 +408,8 @@ def test_hygiene_reassign_requires_consent(client: TestClient) -> None:
     assert repo_speakers.get_sample(bad[0]).speaker_id == mine_id
 
 
-def test_hygiene_keep_only_audits(client: TestClient) -> None:
-    """「明确保留」只留审计痕迹，不改任何样本。"""
+def test_hygiene_keep_confirms_without_touching_samples(client: TestClient) -> None:
+    """确认是本人：样本不动，只写 confirmed_at（从待确认清单里消掉）。"""
 
     base = _basis(0)
     pid = client.golden_pid
@@ -422,8 +422,54 @@ def test_hygiene_keep_only_audits(client: TestClient) -> None:
         json={"sample_ids": ids[:3], "action": "keep"},
     ))
     assert d["applied"] == 3
+    assert d["confirmed_samples"] == 3
     assert repo_speakers.sample_count(sid) == before
     assert all(not repo_speakers.get_sample(i).revoked for i in ids)
+    assert all(repo_speakers.get_sample(i).confirmed_at for i in ids[:3])
+    assert all(repo_speakers.get_sample(i).confirmed_at is None for i in ids[3:])
+
+
+def test_hygiene_keep_hides_confirmed_from_findings(client: TestClient) -> None:
+    """确认过的样本：体检仍返回，但带 confirmed_at，前端据此筛掉。"""
+
+    base = _basis(0)
+    pid = client.golden_pid
+    sid = _make_speaker("待确认甲", base)
+    ids = _add_samples(sid, [_near(base, 0.02, i) for i in range(8)], pid)
+
+    d0 = _data(client.get(f"/api/speakers/{sid}/hygiene"))
+    assert d0["confirmed"] == 0
+    assert all(f["confirmed_at"] is None for f in d0["findings"])
+
+    client.post(
+        f"/api/speakers/{sid}/samples/hygiene",
+        json={"sample_ids": ids[:3], "action": "keep"},
+    )
+    d1 = _data(client.get(f"/api/speakers/{sid}/hygiene"))
+    assert d1["confirmed"] == 3
+    done = {f["sample_id"] for f in d1["findings"] if f["confirmed_at"]}
+    assert done == set(ids[:3])
+
+
+def test_hygiene_unconfirm_puts_it_back(client: TestClient) -> None:
+    """撤销确认：confirmed_at 清空，这条重新回到待确认清单。"""
+
+    base = _basis(0)
+    pid = client.golden_pid
+    sid = _make_speaker("撤销甲", base)
+    ids = _add_samples(sid, [_near(base, 0.02, i) for i in range(8)], pid)
+
+    client.post(
+        f"/api/speakers/{sid}/samples/hygiene",
+        json={"sample_ids": ids[:2], "action": "keep"},
+    )
+    d = _data(client.post(
+        f"/api/speakers/{sid}/samples/hygiene",
+        json={"sample_ids": ids[:2], "action": "unconfirm"},
+    ))
+    assert d["applied"] == 2
+    assert d["confirmed_samples"] == 0
+    assert all(repo_speakers.get_sample(i).confirmed_at is None for i in ids)
 
 
 def test_hygiene_rejects_foreign_samples(client: TestClient) -> None:
