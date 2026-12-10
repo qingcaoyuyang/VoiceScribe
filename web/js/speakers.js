@@ -1769,6 +1769,28 @@ function openHygieneDialog(s) {
           ? "⚠️ " + imp.reason
           : `动手前预览：剔除全部离群 ${imp.removable} 条后剩 ${imp.remain} 条，中心变化余弦 ${Number(imp.cos_old_new).toFixed(3)}（越接近 1 越稳）` }));
     }
+    // 离群样本按**来源工程**聚合（v0.32）：污染几乎总是「某一场会议把别人整段确认成了他」，
+    // 逐条看 28 条离群没意义，按工程看就是「某场会议 11 条」—— 一次剔干净。
+    const projs = (rep.outlier_projects || []).filter((g) => g.count >= 2);
+    if (projs.length) {
+      lines.push(el("div", { class: "hygiene-projects" }, [
+        el("div", { class: "small", style: { marginBottom: "4px" },
+          text: "离群样本按来源会议聚合 —— 整场都像别人时，一次剔干净比逐条勾快：" }),
+        ...projs.map((g) => {
+          const btn = el("button", { class: "btn xs", type: "button",
+            text: `剔除这 ${g.count} 条`,
+            title: "把这个会议里所有离群样本一次剔除（样本保留可恢复）" });
+          btn.addEventListener("click", () => act(g.sample_ids, "revoke", btn));
+          return el("div", { class: "hygiene-project-row" }, [
+            el("span", { class: "grow small", text: g.project_name || "（来源不明）" }),
+            el("span", { class: "small muted",
+              text: `${g.count} 条 · ${Math.round((g.total_ms || 0) / 1000)} 秒 · 最低相似度 ${Number(g.worst_cos).toFixed(2)}`
+                + (g.confirmed ? ` · 含已确认 ${g.confirmed} 条` : "") }),
+            btn,
+          ]);
+        }),
+      ]));
+    }
     verdictBox.replaceChildren(...lines);
 
     const rows = (rep.findings || []).filter((f) => !state.onlyOutliers || f.outlier);

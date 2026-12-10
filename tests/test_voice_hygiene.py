@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.constants import EMBED_DIM
-from src.storage import db, repo_speakers
+from src.storage import db, repo_speakers, repo_utterances
 from src.storage.repo_speakers import emb_to_blob
 from src.util.ids import new_id
 from src.voice import hygiene
@@ -578,3 +578,90 @@ def test_outlier_thresholds_are_validated(tmp_path: Path) -> None:
     _validate(s)          # 默认值必须合法
     with pytest.raises(ConfigError):
         _validate(type(s)(**{**s.__dict__, "outlier_margin": -0.1}))
+
+
+# ---------------- v0.32 确认闸门 ----------------
+# 用户原话：「我做确认时，都是听了一部分之后才确认的……如果在后段混了其他人的声音，
+# 我可能没有听到，因此而都确认为同一个人」。
+# 整组确认是用户无法逐句把关的路径 —— 闸门只守这一条。
+
+def _gate_project(client: TestClient, tag: str) -> tuple[str, str, list[str], list[str]]:
+    """造一个「一个编号里混了两个人」的工程组：返回 (pid, sid, 本人句 uid, 别人句 uid)。
+
+    tag 用来给名字去重 —— 本模块共用一份库副本，名字撞了会 UNIQUE constraint failed。
+    """
+
+    pid = client.golden_pid
+    base, other = _basis(0), _basis(1)
+    sid = _make_speaker("闸门" + tag, base)
+    _add_samples(sid, [_near(base, 0.02, i) for i in range(6)], pid)
+
+    # 挑一个还没认名的组，把它的句子按「本人 / 别人」重写嵌入，模拟云端混人
+    rows = repo_utterances.all_by_project(pid)
+    raw = next(int(r.speaker_raw) for r in rows if not r.speaker_id and r.enrollable)
+    mine, theirs = [], []
+    for i, r in enumerate(repo_utterances.rows_by_speaker_raw(pid, raw)):
+        if not r.enrollable or not r.embedding:
+            continue
+        vec = _near(base, 0.02, 100 + i) if i % 2 == 0 else _near(other, 0.02, 200 + i)
+        repo_utterances.update_utt(r.id, embedding=emb_to_blob(vec))
+        (mine if i % 2 == 0 else theirs).append(r.id)
+    assert mine and theirs, "构造混组失败：需要两种句子都存在"
+    return pid, sid, mine, theirs
+
+
+def test_confirm_gate_blocks_other_voice_from_library(client: TestClient) -> None:
+    """整组确认混组：别人的声音**不入库**，本人声音照常入库。"""
+
+    pid, sid, mine, theirs = _gate_project(client, "甲")
+    raw = int(repo_utterances.get(mine[0]).speaker_raw)
+    before = repo_speakers.sample_count(sid)
+
+    d = _data(client.post(
+        f"/api/projects/{pid}/speakers/{raw}/resolve",
+        json={"action": "confirm", "speaker_id": sid, "apply_all": True, "consent": True},
+    ))
+    assert d["action"] == "confirm"
+    # 认名照写：闸门只管声纹库，不改句子归属
+    assert all(repo_utterances.get(u).speaker_id == sid for u in mine + theirs)
+    # 别人的声音被拦下，且明细原样返回给界面
+    blocked = {b["utterance_id"] for b in d["gate_blocked"]}
+    assert blocked, "闸门必须拦下不像本人的句子"
+    assert set(theirs) <= blocked, "别人的声音必须全部拦下"
+    assert not (set(mine) & blocked), "本人的声音不该被误伤"
+    # 库里只多了本人的样本
+    added = repo_speakers.sample_count(sid) - before
+    assert 0 < added <= len(mine)
+    assert d["enrolled_samples"] == added
+
+
+def test_confirm_gate_keeps_center_clean(client: TestClient) -> None:
+    """闸门同时管住**中心增量** —— 只拦入库、不拦中心等于白拦。"""
+
+    pid, sid, mine, _theirs = _gate_project(client, "乙")
+    raw = int(repo_utterances.get(mine[0]).speaker_raw)
+    before = repo_speakers.get_speaker(sid).center
+
+    _data(client.post(
+        f"/api/projects/{pid}/speakers/{raw}/resolve",
+        json={"action": "confirm", "speaker_id": sid, "apply_all": True, "consent": True},
+    ))
+    after = repo_speakers.get_speaker(sid).center
+    # 中心不能被别人的声音带偏：与确认前的中心仍高度一致
+    assert float(np.dot(before, after)) > 0.95
+
+
+def test_confirm_gate_reports_each_blocked_utterance(client: TestClient) -> None:
+    """拦下的明细要能直接给用户看：句子文本、时间、余弦都在。"""
+
+    pid, sid, mine, _theirs = _gate_project(client, "丙")
+    raw = int(repo_utterances.get(mine[0]).speaker_raw)
+    d = _data(client.post(
+        f"/api/projects/{pid}/speakers/{raw}/resolve",
+        json={"action": "confirm", "speaker_id": sid, "apply_all": True, "consent": True},
+    ))
+    assert d["gate_cos"] == 0.50
+    for b in d["gate_blocked"]:
+        assert set(b) >= {"utterance_id", "seq", "start_ms", "end_ms", "text", "own_cos"}
+        # 余弦可以是负的（正交基构造的「别人」与本人中心近乎垂直），只要求低于闸门
+        assert -1.0 <= b["own_cos"] < d["gate_cos"]

@@ -899,7 +899,13 @@ export function dialog(titleText, bodyNode, opts = {}) {
     text: "✕", onclick: () => close(),
   });
   box.append(title, closeBtn, bodyNode);
-  if (opts.footer) box.appendChild(el("div", { class: "modal-footer" }, opts.footer));
+  if (opts.footer) {
+    // stickyFooter：内容很长的弹窗（v0.32 闸门明细）把底栏贴到可见区底边，
+    // 否则「知道了」会被挤到可视区外 —— 用户看到一截蓝边却不知道要往下滚。
+    box.appendChild(el("div", {
+      class: "modal-footer" + (opts.stickyFooter ? " sticky" : ""),
+    }, opts.footer));
+  }
   root.appendChild(box);
   document.body.appendChild(root);
   requestAnimationFrame(() => root.classList.add("show"));

@@ -69,9 +69,14 @@ router = APIRouter(tags=["speakers"])
 # ---------------- 内部工具 ----------------
 
 def _enroll_group(
-    pid: str, speaker_id: str, rows: list[repo_utterances.UttRow], source: str
+    pid: str, speaker_id: str, rows: list[repo_utterances.UttRow], source: str,
 ) -> int:
-    """把该组的可建库片段作为样本入库（confirm→user_confirmed，new→user_created）。"""
+    """把该组的可建库片段作为样本入库（confirm→user_confirmed，new→user_created）。
+
+    ⚠️ 这里**不过任何闸门**：调用方（_do_confirm）已按「与本人中心余弦」筛过，
+    传进来的 rows 就是要入库的。闸门只做一次，别在这里重复实现 ——
+    两处各筛一遍，阈值一漂移就会出现「拦下了却又入库了」的矛盾态。
+    """
 
     # 来源场景跟着工程走（T-116）：同一个人的会议样本与培训样本可分开算中心。
     proj = repo_projects.get_project(pid)
@@ -138,6 +143,15 @@ def _require_project(pid: str) -> repo_projects.ProjectRow:
     if proj is None:
         raise ProjectNotFound(f"工程不存在：{pid}")
     return proj
+
+
+def _project_name(pid: str | None) -> str:
+    """工程名（体检按工程聚合离群样本时用）；工程已删则给一个不误导的占位。"""
+
+    if not pid:
+        return "（来源不明）"
+    proj = repo_projects.get_project(pid)
+    return str(proj.name) if proj else "（工程已删除）"
 
 
 # ---------------- S10 声纹属性校验 ----------------
@@ -607,7 +621,8 @@ async def resolve_speaker(
 
     if body.action == "confirm":
         return ok(_do_confirm(pid, raw, target, body, single is not None,
-                              st.settings.emb_update_w, only_unnamed, only_speaker_id))
+                              st.settings.emb_update_w, only_unnamed, only_speaker_id,
+                              gate_cos=float(st.settings.outlier_cos)))
     if body.action == "new":
         return ok(_do_new(pid, raw, target, body, st.settings.model_version, only_unnamed))
     if body.action == "unassign":
@@ -626,6 +641,7 @@ def _do_confirm(
     emb_w: float,
     only_unnamed: bool = False,
     only_speaker_id: str | None = None,
+    gate_cos: float = 0.0,
 ) -> dict[str, Any]:
     """确认候选：关联到既有人员 + 增量写回中心（TC-049：新旧 cos 0.98~1.0）。
 
@@ -635,6 +651,10 @@ def _do_confirm(
 
     only_speaker_id（工程页快速确认）时 target 已收窄为仍归属该人员的句子；
     后续样本、中心增量与时长统计同样只取 target，绝不顺手改写同编号下的其他人。
+
+    gate_cos（v0.32 确认闸门）：逐句与**该人当前中心**比一次，余弦低于它的不入库、
+    不参与中心增量，但**认名照写**（句子仍归属他，只是不进声纹库）。
+    拦下的明细原样返回，界面据此提示「有 N 句不像本人，已跳过入库」。
     """
 
     if not body.speaker_id:
@@ -711,17 +731,44 @@ def _do_confirm(
                 and r.match_state != MatchState.NO_NEED.value
             )
         ]
-    centroid = group_centroid(group_rows)
+    # 确认闸门（v0.32）：先用**该人当前中心**逐句过滤，再算中心增量。
+    # 顺序不能反 —— 先算中心再入库，等于「拦了样本却照样把污染写进中心」，
+    # 下一场会议那个人还是会被认成他。
+    trusted = []
+    blocked: list[dict[str, Any]] = []
+    for r in group_rows:
+        if not bool(r.enrollable) or not r.embedding:
+            continue
+        vec = blob_to_emb(r.embedding)
+        if vec is None:
+            continue
+        own = float(cos(vec, sp.center))
+        if own < gate_cos:
+            blocked.append({
+                "utterance_id": str(r.id), "seq": int(r.seq),
+                "start_ms": int(r.start_ms), "end_ms": int(r.end_ms),
+                "text": str(r.text or ""), "own_cos": round(own, 4),
+            })
+            continue
+        trusted.append(r)
+    if blocked:
+        log.info(
+            "确认闸门拦下 speaker=%s %d 条（余弦 < %.2f），不参与中心增量与入库",
+            sp.id, len(blocked), gate_cos,
+        )
+
+    centroid = group_centroid(trusted)
     dur_added = 0
+    added = 0
     if centroid is not None:
         new_center = incremental_update(sp.center, centroid, emb_w)
         dur_added = sum(
             int(r.seg_dur_ms or (r.end_ms - r.start_ms))
-            for r in group_rows if r.enrollable
+            for r in trusted
         )
         repo_speakers.bump_center(sp.id, center=new_center, version=sp.center_version + 1,
                                   add_dur_ms=0 if (is_single or scoped) else dur_added)
-        added = _enroll_group(pid, sp.id, group_rows, SampleSource.USER_CONFIRMED.value)
+        added = _enroll_group(pid, sp.id, trusted, SampleSource.USER_CONFIRMED.value)
         log.info("确认写回中心 speaker=%s cos=%.4f 新样本=%d",
                  sp.id, cos(sp.center, new_center), added)
     repo_speakers.touch_seen(sp.id, pid)
@@ -729,13 +776,16 @@ def _do_confirm(
     repo_audit.record(
         "speaker_confirm", target=f"{sp.name}({sp.id})", project_id=pid,
         detail=f"说话人{raw} · {applied_count} 句 · 恢复无需识别 {restored_no_need} 句"
-               f" · 剔除旧样本 {revoked}",
+               f" · 剔除旧样本 {revoked} · 闸门拦下 {len(blocked)} 句",
     )
     _refresh_status(pid)
     return {
         "action": "confirm", "speaker_id": sp.id, "name": sp.name,
         "applied": applied_count, "revoked_samples": revoked,
         "restored_no_need": restored_no_need,
+        "enrolled_samples": added,
+        "gate_blocked": blocked,
+        "gate_cos": gate_cos,
         "match_state": MatchState.MANUAL.value if is_single else MatchState.AUTO.value,
     }
 
@@ -790,6 +840,7 @@ def _do_new(
             pid, raw, speaker_id=sid, match_state=MatchState.AUTO.value,
             confidence=None, candidates=None,
         )
+    # 新人建档没有「当前中心」可对照（中心就是这批声音算出来的），所以不过闸门。
     added = _enroll_group(pid, sid, group_rows, SampleSource.USER_CREATED.value)
     repo_speakers.recount_speaker(sid)
     repo_speakers.add_consent(speaker_id=sid, kind="enroll", note=f"project={pid}")
@@ -1350,6 +1401,8 @@ async def repair_contamination(
         repo_speakers.bump_center(
             target.id, center=new_center, version=target.center_version + 1
         )
+        # 混入修复走的是「用户已逐句点选」的口径（uids 由前端给出），不再过闸门 ——
+        # 闸门只拦「整组确认」这条用户无法逐句把关的路径。
         added = _enroll_group(
             pid, target.id, moved_rows, SampleSource.USER_CONFIRMED.value
         )
@@ -1626,9 +1679,31 @@ async def speaker_hygiene(request: Request, sid: str) -> dict[str, Any]:
         sid, len(samples), len(report.outliers),
         report.cluster.verdict if report.cluster else "-",
     )
+    # 离群样本按**来源工程**聚合：污染几乎总是「某一场会议把别人整段确认成了他」，
+    # 逐条看 28 条离群没意义，按工程看就是「SMA运营方案沟通会 11 条」—— 一次剔干净。
+    by_project: dict[str, dict[str, Any]] = {}
+    for f in report.outliers:
+        key = str(f.project_id or "")
+        g = by_project.setdefault(key, {
+            "project_id": f.project_id,
+            "project_name": _project_name(f.project_id),
+            "count": 0, "total_ms": 0, "sample_ids": [],
+            "worst_cos": 1.0, "confirmed": 0,
+        })
+        g["count"] += 1
+        g["total_ms"] += int(f.duration_ms or 0)
+        g["sample_ids"].append(f.sample_id)
+        g["worst_cos"] = round(min(float(g["worst_cos"]), float(f.own_cos)), 4)
+        if f.confirmed_at:
+            g["confirmed"] += 1
+    # 污染重的排前面：先剔「整场都是别人声音」的，而不是零散的一两条
+    project_groups = sorted(
+        by_project.values(), key=lambda g: (-int(g["count"]), float(g["worst_cos"]))
+    )
     return ok({
         **report.to_json(),
         "confirmed": repo_speakers.confirmed_count(sid),
+        "outlier_projects": project_groups,
         "thresholds": {
             "outlier_cos": st.settings.outlier_cos,
             "outlier_margin": st.settings.outlier_margin,

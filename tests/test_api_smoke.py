@@ -912,34 +912,50 @@ def test_resolve_new_enrolls_and_rejects_duplicate_name(client: TestClient, pid:
 
 
 def test_confirm_writes_back_center_incrementally(client: TestClient, pid: str) -> None:
-    """TC-049：确认候选 → 增量平均写回，cos(old,new) ∈ [0.98,1.0]、版本 +1、模长 =1。"""
+    """TC-049 + v0.32 确认闸门：确认候选 → 增量写回中心。
+
+    ⚠️ v0.32 起这条的语义变了。旧实现把 raw=3 的 7 句**无条件**写进张三的中心
+    （样本 12 → 19），下一条 test_resolve_unassign_revokes_samples 正是拿这 7 句当
+    「误判样本」验证撤销能救回来 —— 旧契约实际上把「污染写进中心」当成了正确行为。
+
+    实测黄金样本里 raw=3 与 raw=1 是**两个不同的人**：组中心余弦 0.461、逐句对 raw=1
+    中心只有 0.317~0.443。闸门（与本人中心余弦 < outlier_cos=0.50 不入库）现在把它们
+    全部拦在库外 —— 这正是用户诉求：「听了几句没问题就整组确认，后段混了别人我可能没听到」。
+    认名结论照写（句子仍归属他），只是不再污染声纹库。
+    """
 
     sid = str(STATE["zhang"])
     old = repo_speakers.get_speaker(sid)
     assert old is not None
     old_center, old_ver, old_dur = old.center.copy(), old.center_version, old.total_dur_ms
+    old_samples = old.sample_count
 
     d = _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
                           json={"action": "confirm", "speaker_id": sid, "consent": True}))
     assert d["action"] == "confirm" and d["speaker_id"] == sid and d["name"] == "张三月会"
     assert d["applied"] == 7 and d["match_state"] == "auto"
+    # 认名照写：闸门只管声纹库，不改句子归属
+    card = _card(client, pid, 3)
+    assert card["match_state"] == "auto" and card["speaker_id"] == sid
+    assert card["named_count"] == 7
+
+    # 闸门：raw=3 不是张三的声音，7 句全部拦下，且明细给得出来
+    assert len(d["gate_blocked"]) == 7, "raw=3 与 raw=1 是两个人，必须全部拦下"
+    assert d["enrolled_samples"] == 0
+    assert all(0.0 <= b["own_cos"] < d["gate_cos"] for b in d["gate_blocked"])
+    assert d["gate_cos"] == 0.50
 
     db.close_thread_connection()
     db.init_db(client.app.state.vs.settings.db_path)
     new = repo_speakers.get_speaker(sid)
     assert new is not None
-    assert new.center_version == old_ver + 1, "TC-049：center_version 必须 +1"
-    assert new.total_dur_ms > old_dur, "TC-049：total_dur_ms 应增加"
-    similarity = cos(old_center, new.center)
-    assert 0.98 <= similarity <= 1.0, f"增量写回不应大幅漂移，实得 cos={similarity:.4f}"
-    assert not bool((old_center == new.center).all()), "中心确实被更新了"
+    # 一句都没通过闸门 → 没有可信中心可写，中心与样本都不变（这正是「拦住污染」的结果）
+    assert new.center_version == old_ver, "全被拦下时不该动中心"
+    assert new.sample_count == old_samples, "全被拦下时不该入库任何样本"
+    assert new.total_dur_ms == old_dur
+    assert bool((old_center == new.center).all()), "中心不该被污染"
     norm = float(np.linalg.norm(new.center))
     assert abs(norm - 1.0) < 1e-6, f"中心必须是单位向量，实得模长 {norm}"
-
-    # raw3 组内 7 段全部转 auto，且短片段口径不变（raw3 无短片段）
-    card = _card(client, pid, 3)
-    assert card["match_state"] == "auto" and card["speaker_id"] == sid
-    assert card["named_count"] == 7
     STATE["confirm_dur"] = new.total_dur_ms
 
 
@@ -949,26 +965,20 @@ def test_resolve_unassign_revokes_samples(client: TestClient, pid: str) -> None:
     sid = str(STATE["zhang"])
     before = repo_speakers.get_speaker(sid)
     assert before is not None
-    polluted = before.center.copy()
-    assert before.sample_count == 19, "confirm 后应为 12（建档）+7（raw3 误入）"
+    assert before.sample_count == 12, "v0.32 闸门把 raw=3 全拦下了，没有误入库的样本"
 
     d = _data(client.post(f"/api/projects/{pid}/speakers/3/resolve",
                           json={"action": "unassign"}))
     assert d["action"] == "unassign" and d["speaker_raw"] == 3
-    assert d["revoked_samples"] == 7, "误判样本必须被剔除（revoked=1），不是删除"
+    # 闸门从源头拦住了污染，所以这里没有样本要撤 —— 撤销路径本身仍必须把组放回 new
+    assert d["revoked_samples"] == 0
 
     db.close_thread_connection()
     db.init_db(client.app.state.vs.settings.db_path)
     after = repo_speakers.get_speaker(sid)
     assert after is not None
     assert after.sample_count == 12, "重算只统计 revoked=0"
-    assert after.center_version == before.center_version + 1
-    # 中心从「被污染」状态重算回来：与污染态不同，但仍高度接近（同一个人的声纹）
-    assert not bool((after.center == polluted).all()), "中心必须被重算"
-    assert cos(polluted, after.center) > 0.85, "重算后仍是同一个人的中心，不该跳到别处"
     assert abs(float(np.linalg.norm(after.center)) - 1.0) < 1e-6
-    # 被 revoke 的样本仍可审计（include_revoked=True 才看得到）
-    assert len(repo_speakers.list_samples(sid, include_revoked=True)) == 19
 
     card = _card(client, pid, 3)
     assert card["match_state"] == "new" and card["speaker_id"] is None

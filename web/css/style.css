@@ -993,6 +993,13 @@ button.chip { font-family: inherit; }
 }
 .modal-close:hover { background: var(--panel-2); color: var(--text); }
 .modal-footer { margin-top: 16px; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+/* stickyFooter（v0.32 闸门明细）：内容长到溢出时底栏必须一直在可见区里 ——
+   否则用户看到一截按钮蓝边却不知道要往下滚，等于弹窗没有出口。 */
+.modal-footer.sticky {
+  position: sticky; bottom: -18px;   /* 弹窗内边距 18px，贴到可见区底边 */
+  margin: 12px -20px -18px; padding: 10px 20px 14px;
+  background: var(--panel); border-top: 1px solid var(--line);
+}
 .divider { height: 1px; background: var(--line); margin: 14px 0; }
 
 .listen-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; background: var(--bg-soft); margin-bottom: 6px; }
@@ -3457,6 +3464,15 @@ body.drawer-open { overflow: hidden; }
   height: 100%; border-radius: 999px; background: var(--ok, var(--accent));
   transition: width 0.25s ease;
 }
+/* 离群样本按来源会议聚合（v0.32）：污染总是「某一场会议把别人整段确认成了他」 */
+.hygiene-projects { margin-top: 8px; }
+.hygiene-project-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; margin-top: 3px;
+  border: 1px solid var(--line); border-radius: 7px;
+  background: var(--bg-soft);
+}
+.hygiene-project-row .grow { flex: 1 1 auto; min-width: 0; }
 .hygiene-bulk {
   position: sticky; bottom: -18px;   /* 弹窗内边距是 18px，贴到可见区底边 */
   display: flex; gap: 8px; align-items: center; flex-wrap: wrap;

@@ -631,7 +631,7 @@ function speakerDialogOpts(card, label) {
     ),
     run: (body) => S.undo.capture(label, cardUids(card), MATCH_FIELDS,
       () => VS.resolveSpeaker(PID, card.speaker_raw,
-        unnamed ? { ...body, only_unnamed: true } : body)),
+        unnamed ? { ...body, only_unnamed: true } : body)).then((r) => { reportGate(r); return r; }),
   };
 }
 
@@ -647,7 +647,63 @@ function assignByMatch(raw, body) {
       ? speakerUids(raw, body.only_speaker_id)
       : groupUids(raw);
   return S.undo.capture("按声纹指定归属", uids, MATCH_FIELDS,
-    () => VS.resolveSpeaker(PID, raw, body)).then(async (r) => { await reload(); return r; });
+    () => VS.resolveSpeaker(PID, raw, body)).then(async (r) => {
+      await reload();
+      reportGate(r);
+      return r;
+    });
+}
+
+/**
+ * v0.32 确认闸门：告诉用户「有 N 句不像本人，已跳过入库」。
+ *
+ * 用户原话：「我做确认时，都是听了一部分之后才确认的……如果在后段混了其他人的声音，
+ * 我可能没有听到，因此而都确认为同一个人」。整组确认是用户无法逐句把关的路径，
+ * 后端闸门会把不像本人的句子拦在声纹库外 —— 但**必须让用户看见**：
+ * 悄悄拦下等于替他做了判断，他下次还会以为「整组都确认过了」。
+ *
+ * 只在真拦下东西时弹；每条都能直接试听、自己判断是不是本人。
+ * 文案里说「可以在这里逐句改判」就真的给「改判」按钮 —— 说了却点不到等于骗人。
+ */
+function reportGate(r) {
+  const blocked = (r && r.gate_blocked) || [];
+  if (!blocked.length) return;
+  const cos = Number(r.gate_cos || 0).toFixed(2);
+  const rows = blocked.slice(0, 50).map((b) => {
+    const btn = el("button", { class: "btn xs", type: "button", text: "▶ 试听",
+      title: "从这一句开始播放" });
+    btn.addEventListener("click", () => {
+      if (S.player) S.player.seekMs(b.start_ms, { play: true });
+      if (S.list) S.list.scrollToUtt(b.utterance_id);
+    });
+    const btnFix = el("button", { class: "btn xs ghost", type: "button", text: "改判",
+      title: "这句其实是别人的声音 —— 打开单句改判弹窗" });
+    btnFix.addEventListener("click", () => {
+      const row = rowsForUids([b.utterance_id])[0];
+      if (!row) { toast("这一句已不在当前列表里，请刷新后重试", "error"); return; }
+      openUttDialog(uttDialogOpts(row, "闸门拦下后改判"));
+    });
+    return el("div", { class: "listen-row", style: { marginTop: "4px" } }, [
+      el("span", { class: "mono small muted", text: fmtClock(b.start_ms) }),
+      el("div", { class: "grow" }, [el("div", { class: "txt", text: b.text || "（无文本）" })]),
+      el("span", { class: "small muted", title: "与本人声纹中心的余弦，低于 " + cos + " 就不入库",
+        text: "相似度 " + Number(b.own_cos).toFixed(2) }),
+      btn,
+      btnFix,
+    ]);
+  });
+  const d = dialog("有 " + blocked.length + " 句不像本人，已跳过入库", el("div", {}, [
+    el("p", { class: "small", text:
+      "这些句子已照常认给「" + (r.name || "") + "」，但没有写进声纹库 —— "
+      + "它们与本人声纹的相似度低于 " + cos + "，多半是同一组里混进了别人的声音。" }),
+    el("p", { class: "small muted", text:
+      "听一下：确实是本人的话不用管（只是录音质量差）；是别人的声音，可以在这里逐句改判或剔除。" }),
+    ...rows,
+    blocked.length > 50 ? el("div", { class: "small muted", style: { marginTop: "6px" },
+      text: "……还有 " + (blocked.length - 50) + " 句未列出" }) : null,
+  ]), { wide: true, stickyFooter: true, footer: [
+    el("button", { class: "btn primary", text: "知道了", onclick: () => d.close() }),
+  ] });
 }
 
 /** 单句改判 / 单句建档弹窗的统一入口：改判只回退这一句的认名三列（建档走 audit 日志）。 */
@@ -1612,7 +1668,7 @@ function openNextPendingCard() {
     run: (body) => S.undo.capture(unnamed ? "重认未认名句子" : "整组重认",
       cardUids(card), MATCH_FIELDS,
       () => VS.resolveSpeaker(PID, card.speaker_raw,
-        unnamed ? { ...body, only_unnamed: true } : body)),
+        unnamed ? { ...body, only_unnamed: true } : body)).then((r) => { reportGate(r); return r; }),
     onSaved: async () => {
       await reload();
       const left = pendingCards().length;

@@ -1448,3 +1448,49 @@ def test_hygiene_confirm_state_is_persistent_and_hidden_by_default() -> None:
     assert "set_sample_confirmed(wanted, False)" in api
     schema = (REPO_ROOT / "src" / "storage" / "schema.sql").read_text(encoding="utf-8")
     assert "confirmed_at" in schema
+
+
+def test_confirm_gate_tells_the_user_what_was_blocked() -> None:
+    """v0.32 确认闸门：拦下的句子必须让用户看见，且每个确认入口都要报。
+
+    用户原话：「我做确认时，都是听了一部分之后才确认的……如果在后段混了其他人的声音，
+    我可能没有听到，因此而都确认为同一个人」。悄悄拦下等于替用户做了判断。
+    """
+
+    js = (WEB / "js" / "project.js").read_text(encoding="utf-8")
+    api = (REPO_ROOT / "src" / "api" / "routes_speakers.py").read_text(encoding="utf-8")
+
+    assert "function reportGate(r)" in js
+    assert "gate_blocked" in js, "前端必须读后端返回的拦下明细"
+    # 三个确认入口（卡片弹窗 / 声纹排行 / 逐个听判）都要报，不能只改一处
+    assert js.count("reportGate(r)") >= 4, "确认入口漏接 reportGate"
+    # 每条被拦的句子都能直接试听
+    assert "▶ 试听" in js
+    # 文案写了「可以在这里逐句改判」就必须真的给按钮 —— 说了却点不到等于骗人
+    assert 'text: "改判"' in js, "闸门弹窗必须带逐句改判入口"
+    # 底栏 sticky：明细很长时「知道了」不能被挤出可视区
+    assert "stickyFooter: true" in js
+    assert "opts.stickyFooter" in (WEB / "js" / "api.js").read_text(encoding="utf-8")
+    assert ".modal-footer.sticky" in (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    # 闸门同时管住中心增量与入库 —— 只拦入库等于白拦
+    assert "确认闸门拦下 speaker=%s" in api
+    assert "trusted" in api
+    assert 'gate_cos=float(st.settings.outlier_cos)' in api
+
+
+def test_hygiene_groups_outliers_by_source_project() -> None:
+    """v0.32：离群样本按来源会议聚合，支持一次剔除整场污染。
+
+    污染几乎总是「某一场会议把别人整段确认成了他」，逐条看 28 条离群没意义。
+    """
+
+    js = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+    api = (REPO_ROOT / "src" / "api" / "routes_speakers.py").read_text(encoding="utf-8")
+
+    assert "outlier_projects" in js and "outlier_projects" in api
+    assert "剔除这 " in js, "聚合行必须带一键剔除按钮"
+    assert ".hygiene-project-row" in css
+    # 后端按「条数多、相似度低」排前面：先剔整场都是别人声音的
+    assert '"outlier_projects": project_groups' in api
+    assert "worst_cos" in api
