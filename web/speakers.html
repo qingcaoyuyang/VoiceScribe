@@ -37,12 +37,24 @@
     </div>
 
     <div id="summary" class="card tight" style="margin-bottom:14px;"></div>
-    <!-- 标签筛选条（T-223）：声纹一多，「翻十几屏找一个人」是主要痛点，标签就是索引 -->
-    <div id="tag-bar" class="row" style="gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:12px;"></div>
     <!-- 画像作业：跨工程任务挂在「人」所在的声纹库页，不占任何单个工程的处理进度 -->
     <div id="profile-jobs" class="job-stack hidden" style="margin-bottom:14px;"></div>
-    <!-- 画像总览（S7-new2）：谁还没做画像 / 谁的画像过期了，一眼看完，并给一键补跑入口 -->
+    <!-- 画像总览（S7-new2）：只留一条摘要 + 状态筛选，不再重复列一份人清单（人只有卡片这一处） -->
     <div id="profile-overview"></div>
+    <!-- 工具条：找人（搜索）、排序、标签筛选 —— 卡片多了以后这是唯一的入口 -->
+    <div class="lib-toolbar">
+      <input type="search" id="lib-search" placeholder="搜姓名 / 备注 / 标签" aria-label="搜索人员" />
+      <select id="lib-sort" aria-label="排序方式">
+        <option value="samples">样本多的在前</option>
+        <option value="recent">最近更新的在前</option>
+        <option value="created">最近建档的在前</option>
+        <option value="name">按姓名</option>
+      </select>
+      <span class="spacer" style="flex:1"></span>
+      <span class="small muted" id="lib-count"></span>
+    </div>
+    <!-- 标签筛选条（T-223）：声纹一多，「翻十几屏找一个人」是主要痛点，标签就是索引 -->
+    <div id="tag-bar" class="row" style="gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:12px;"></div>
     <div id="list"></div>
   </main>
 

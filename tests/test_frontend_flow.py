@@ -1361,3 +1361,56 @@ def test_settings_exposes_recording_mp3_bitrate() -> None:
     assert '"32"' in source and '"64"' in source and '"96"' in source and '"128"' in source
     assert "默认 64" in source
     assert 'keys: ["mp3_bitrate_kbps"]' in source
+
+
+def test_speaker_library_is_one_card_per_person() -> None:
+    """声纹库：人只以卡片形式出现一次，画像总览不再重复列一份人清单。"""
+
+    html = (WEB / "speakers.html").read_text(encoding="utf-8")
+    js = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    # 找人的三个入口必须在页面上真实存在，且由 JS 接上
+    assert 'id="lib-search"' in html and 'id="lib-sort"' in html and 'id="lib-count"' in html
+    assert 'byId("lib-search")' in js and 'byId("lib-sort")' in js
+    assert "function visibleItems()" in js and "function resetFilters()" in js
+
+    # 卡片：列表用网格渲染，每张卡自带动作区 + 「更多」菜单
+    assert 'class: "lib-grid"' in js and "function moreMenu(entries)" in js
+    assert 'class: "lib-card"' in js and "lib-acts" in js
+    for sel in [".lib-grid {", ".lib-card {", ".lib-acts {", ".lib-menu-panel {"]:
+        assert sel in css, f"卡片样式缺少 {sel}"
+
+    # 画像总览只留摘要与状态筛选：状态徽标是按钮，点一下就筛卡片
+    assert "const stateChip = (key, label, count)" in js and "S.stateFilter" in js
+    overview = js.split("function renderOverview()", 1)[1].split("function renderList()", 1)[0]
+    assert "listen-row" not in overview, "画像总览不得再列一份人清单（人只有卡片这一处）"
+
+    # overview 回来后必须重画卡片，否则状态徽标会「一半有一半没有」
+    refresh = js.split("async function refresh(", 1)[1].split("function renderProfileJobs()", 1)[0]
+    assert refresh.count("renderList()") >= 2, "画像状态回来后要重画一次卡片"
+
+
+def test_hygiene_rows_carry_their_own_actions() -> None:
+    """清洗弹窗：操作跟着每一行走；勾选必须真的同步到底部计数栏。"""
+
+    js = (WEB / "js" / "speakers.js").read_text(encoding="utf-8")
+    css = (WEB / "css" / "style.css").read_text(encoding="utf-8")
+
+    row = js.split("function hygieneRow(", 1)[1].split("function openHygieneDialog(", 1)[0]
+    # v0.29.0 的 bug：模块级 hygieneRow 直接调了 openHygieneDialog 内部的 syncActions()，
+    # 一勾选就 ReferenceError，表现是「选中某一条，底下永远显示已选 0 条」。
+    assert "syncActions()" not in row, "行内不得直接调用弹窗内部的 syncActions()"
+    assert "api.sync()" in row, "勾选必须通过参数把计数同步到底部批量栏"
+    assert "function hygieneRow(s, sm, idx, state, api)" in js
+    assert "hygieneRow(s, sm, i, state, rowApi)" in js
+
+    # 每行自带三个动作，不再要求用户跑到弹窗最底部
+    assert 'class: "hygiene-acts"' in row
+    for label in ["剔除", "改判给…", "已核对"]:
+        assert label in row, f"行内缺少「{label}」按钮"
+    assert ".hygiene-acts {" in css and ".hygiene-bulk {" in css
+
+    # 批量栏保留，但只跟勾选走；目标下拉不能每次同步都重置用户的选择
+    assert "if (!targetSel.options.length)" in js
+    assert "没勾选 —— 可直接用每行后面的按钮" in js

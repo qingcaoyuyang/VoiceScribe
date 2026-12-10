@@ -19,8 +19,16 @@ import { createJobStack } from "./progress.js";
 const byId = (id) => document.getElementById(id);
 const S = {
   items: [], showArchived: false, overview: null, tags: [], tagFilter: "",
+  // 卡片多了以后，找人全靠这三个筛选维度：搜索词 / 排序 / 画像状态。
+  search: "", sort: "samples", stateFilter: "",
   profileJobStacks: new Map(),
 };
+
+/** 这个人的画像状态（overview 单独拉，卡片上要等它回来再补渲染一次）。 */
+function profileStateOf(s) {
+  const it = ((S.overview && S.overview.items) || []).find((x) => x.speaker_id === s.id);
+  return it || null;
+}
 
 // ---------------- 加载与渲染 ----------------
 
@@ -49,6 +57,9 @@ async function refresh({ silent = false } = {}) {
   }
   renderOverview();
   renderProfileJobs();
+  // 画像状态是卡片的一部分（卡片上那个状态徽标），overview 回来后要重画一次卡片，
+  // 否则用户会看到「一半有状态、一半没状态」的半截页面。
+  renderList();
 }
 
 /** 画像跨工程，进度统一挂在声纹库页；每个活动作业只订阅它自己的 anchor 工程。 */
@@ -144,7 +155,13 @@ async function doRecolor() {
 }
 
 /**
- * 「人物画像」的总入口：一张卡片回答两个问题 —— 谁还没做、谁的过期了要补。
+ * 「人物画像」的总入口：只留一条摘要 + 状态筛选，不再重复列一份人清单。
+ *
+ * v0.29.1 的改动原因（用户原话）：「前面又一堆的人的清单，然后后面只有一个画像，
+ * 然后下面呢又是人的清单……这个感觉怪怪的」。画像总览里那份「人清单」和下面的
+ * 卡片列表是同一批人 —— 人只有卡片这一处，所以这里只回答「谁的画像还没做 / 过期了」，
+ * 状态徽标点一下就变成卡片列表的筛选条件。
+ *
  * 数据来自 GET /api/profiles/overview（纯本地计算：拿已认名发言的工程覆盖去比画像记录），
  * 所以每次刷新都能重算，不花钱、不排队。
  */
@@ -160,15 +177,31 @@ function renderOverview() {
   const need = Number(sum.needs_work || 0);
 
   const btnAll = el("button", { class: "btn sm primary",
-    text: "一键补跑历史（为还没做/过期的生成画像）",
+    text: "一键补跑待处理的画像",
     title: "把所有「未生成 / 待更新 / 上次失败」的人排队生成一次；语料不足的人不排队、不花钱" });
   const status = el("div", { class: "small muted", style: { marginTop: "8px" } });
 
-  const chips = ["missing", "stale", "failed", "ok", "insufficient", "pending", "running"]
+  // 状态徽标同时是筛选开关：点「待更新 17」下面就只剩这 17 张卡，再点一次取消。
+  const stateChip = (key, label, count) => {
+    const on = S.stateFilter === key;
+    const c = el("button", {
+      class: "tag" + (key === "ok" ? " auto" : (key === "stale" || key === "failed" ? " warn" : "")),
+      type: "button", "aria-pressed": on ? "true" : "false",
+      style: { cursor: "pointer", opacity: on ? "1" : "0.72",
+               outline: on ? "2px solid var(--accent)" : "none" },
+      text: label + " " + count,
+      title: on ? "取消这个筛选" : "只看「" + label + "」的人",
+    });
+    c.addEventListener("click", () => {
+      S.stateFilter = on ? "" : key;
+      renderOverview();
+      renderList();
+    });
+    return c;
+  };
+  const chips = ["missing", "stale", "failed", "insufficient", "pending", "running", "ok"]
     .filter((k) => counts[k])
-    .map((k) => el("span",
-      { class: "tag" + (k === "ok" ? " auto" : (k === "stale" || k === "failed" ? " warn" : "")),
-        text: (labels[k] || k) + " " + counts[k] }));
+    .map((k) => stateChip(k, labels[k] || k, counts[k]));
 
   const head = el("div", { class: "row", style: { gap: "8px", alignItems: "center" } }, [
     el("strong", { text: "人物画像总览" }),
@@ -177,39 +210,13 @@ function renderOverview() {
     btnAll,
   ]);
 
-  const rows = el("div", {});
-  for (const it of ov.items) {
-    const label = labels[it.state] || it.state;
-    const cls = it.state === "ok" ? "auto"
-      : (it.state === "stale" || it.state === "failed") ? "warn" : "new";
-    const btn = el("button", { class: "btn xs ghost", text: "查看画像", title: "打开这个人的画像" });
-    const sp = S.items.find((x) => x.id === it.speaker_id);
-    btn.addEventListener("click", () => {
-      if (sp) openProfileDialog(sp);
-      else toast("列表里没找到这张卡（试试打开「显示已归档」）", "info");
-    });
-    rows.appendChild(el("div", { class: "listen-row" }, [
-      el("i", { class: "swatch", style: { background: it.color || "#3b82f6" } }),
-      el("span", { style: { minWidth: "84px", fontWeight: "600" }, text: it.name || it.speaker_id }),
-      el("span", { class: "tag " + cls, text: label }),
-      el("div", { class: "grow" }, [
-        el("div", { class: "txt",
-          text: it.sentences + " 句 · " + fmtDur((it.seconds || 0) * 1000) + " · " + it.projects
-                + " 个工程"
-                + (it.generation ? " · 画像 v" + it.generation + "（" + fmtDate(it.updated_at) + "）" : "")
-                + (it.reason ? " ｜ " + it.reason : "") }),
-      ]),
-      btn,
-    ]));
-  }
-
   const node = el("div", { class: "card tight", style: { marginBottom: "14px" } }, [
     head,
     el("div", { class: "xs muted", style: { margin: "6px 0 2px" },
       text: need
-        ? "有 " + need + " 个人的画像待处理（下面标黄的）。画像随工程积累自动更新：工程定稿后会把涉及的人重算一版。"
+        ? "有 " + need + " 个人的画像待处理。点上面的状态可以只看这些人；画像随工程积累自动更新：工程定稿后会把涉及的人重算一版。"
         : "所有人的画像都是最新的。定稿新工程后这里会自动更新。" }),
-    rows, status,
+    status,
   ]);
   host.replaceChildren(node);
 
@@ -275,40 +282,140 @@ function renderList() {
     ]));
     return;
   }
-  const grid = el("div", { class: "spk-list" });
-  for (const s of S.items) grid.appendChild(card(s));
+  const rows = visibleItems();
+  const count = byId("lib-count");
+  if (count) {
+    count.textContent = rows.length === S.items.length
+      ? "显示全部 " + rows.length + " 人"
+      : "筛选出 " + rows.length + " / " + S.items.length + " 人";
+  }
+  if (!rows.length) {
+    host.replaceChildren(el("div", { class: "empty" }, [
+      el("div", { class: "big", text: "🔍" }),
+      el("div", { text: "没有符合筛选条件的人" }),
+      el("button", { class: "btn sm ghost", type: "button", style: { marginTop: "10px" },
+        text: "清空筛选", onclick: () => resetFilters() }),
+    ]));
+    return;
+  }
+  const grid = el("div", { class: "lib-grid" });
+  for (const s of rows) grid.appendChild(card(s));
   host.replaceChildren(grid);
 }
 
+/** 搜索词 / 画像状态 / 排序 —— 卡片多了以后，找人是这个页面唯一真正的高频动作。 */
+function visibleItems() {
+  const kw = String(S.search || "").trim().toLowerCase();
+  const rows = S.items.filter((s) => {
+    if (S.stateFilter) {
+      const st = profileStateOf(s);
+      if (!st || st.state !== S.stateFilter) return false;
+    }
+    if (!kw) return true;
+    const hay = [s.name, s.note, s.hobbies, (s.tags || []).map((t) => t.name).join(" ")]
+      .filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(kw);
+  });
+  const by = {
+    samples: (a, b) => (b.sample_count || 0) - (a.sample_count || 0),
+    recent: (a, b) => (b.updated_at || 0) - (a.updated_at || 0),
+    created: (a, b) => (b.created_at || 0) - (a.created_at || 0),
+    name: (a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans-CN"),
+  }[S.sort] || ((a, b) => (b.sample_count || 0) - (a.sample_count || 0));
+  return rows.sort(by);
+}
+
+function resetFilters() {
+  S.search = "";
+  S.stateFilter = "";
+  S.tagFilter = "";
+  const box = byId("lib-search");
+  if (box) box.value = "";
+  renderTagBar();
+  renderOverview();
+  refresh({ silent: true });
+}
+
+/**
+ * 「更多 ▾」小菜单：把不常用的动作（重建中心 / 合并 / 归档 / 删除）收起来，
+ * 卡片上只留三个真正高频的入口 —— 清洗、试听、画像。
+ * 不用原生 <details>：它点面板里的按钮会连带收起，而这里要的是「点完再关」。
+ */
+function moreMenu(entries) {
+  const panel = el("div", { class: "lib-menu-panel", hidden: true },
+    entries.filter(Boolean).map((it) => el("button", {
+      class: "lib-menu-item" + (it.danger ? " danger" : ""), type: "button",
+      text: it.label, title: it.title || "", onclick: () => { close(); it.run(); },
+    })));
+  const btn = el("button", { class: "btn xs ghost", type: "button", text: "更多 ▾",
+    "aria-expanded": "false", title: "不常用的操作收在这里" });
+  const wrap = el("div", { class: "lib-menu" }, [btn, panel]);
+  const onDoc = (ev) => { if (!wrap.contains(ev.target)) close(); };
+  function close() {
+    panel.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    const owner = wrap.closest(".lib-card");
+    if (owner) owner.classList.remove("menu-open");
+    document.removeEventListener("mousedown", onDoc);
+  }
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (panel.hidden) {
+      panel.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+      // 卡片 hover 时有 transform，会各自生成层叠上下文；不抬高这张卡的话，
+      // 菜单会被下面一排卡片盖住（z-index 只在同一个层叠上下文里比）。
+      const owner = wrap.closest(".lib-card");
+      if (owner) owner.classList.add("menu-open");
+      document.addEventListener("mousedown", onDoc);
+    } else {
+      close();
+    }
+  });
+  return wrap;
+}
+
 function card(s) {
-  const node = el("div", { class: "spk-card",
-    style: { borderLeftColor: s.color || "#3b82f6", opacity: s.archived ? "0.55" : "1" } });
-  node.appendChild(el("div", { class: "head" }, [
-    el("i", { class: "swatch", style: { background: s.color || "#3b82f6", width: "12px", height: "12px" } }),
-    el("span", { class: "who", text: s.name }),
-    s.archived ? el("span", { class: "tag", text: "已归档" }) : null,
-    el("span", { class: "spacer" }),
-    el("span", { class: "small muted mono", text: "中心 v" + s.center_version }),
+  const color = s.color || "#3b82f6";
+  const st = profileStateOf(s);
+  const node = el("article", { class: "lib-card" + (s.archived ? " archived" : ""),
+    style: { "--lib-accent": color } });
+
+  // 头部：色块头像 + 姓名 + 状态徽标。头像就是名字首字 —— 卡片一多，
+  // 「色块 + 首字」比一行小字更容易在一屏里定位到人。
+  const labels = (S.overview && S.overview.state_labels) || {};
+  const stState = st ? st.state : "";
+  const stCls = stState === "ok" ? " auto"
+    : (stState === "stale" || stState === "failed") ? " warn" : " new";
+  const stTag = st
+    ? el("button", { class: "tag" + stCls, type: "button", text: labels[stState] || stState,
+        title: (st.reason ? st.reason + "　" : "") + "点开看这个人的画像",
+        onclick: () => openProfileDialog(s) })
+    : el("span", { class: "tag", text: "画像未知" });
+  node.appendChild(el("header", { class: "lib-head" }, [
+    el("span", { class: "lib-avatar", style: { background: color },
+      text: String(s.name || "?").trim().slice(0, 1).toUpperCase() }),
+    el("div", { class: "lib-title" }, [
+      el("div", { class: "lib-name", text: s.name, title: s.name }),
+      el("div", { class: "lib-sub",
+        text: "样本 " + (s.sample_count || 0) + " 条 · " + fmtDur(s.total_dur_ms)
+              + " · 中心 v" + s.center_version }),
+    ]),
+    el("div", { class: "lib-badges" }, [
+      s.archived ? el("span", { class: "tag", text: "已归档" }) : null,
+      stTag,
+    ]),
   ]));
-  node.appendChild(el("div", { class: "stats" }, [
-    el("span", { text: "样本 " + (s.sample_count || 0) + " 条" }),
-    el("span", { text: "入库音频 " + fmtDur(s.total_dur_ms) }),
-    el("span", { text: "建档 " + fmtDate(s.created_at) }),
-    s.last_seen_project ? el("span", { text: "最近工程 " + String(s.last_seen_project).slice(0, 8) }) : null,
-    el("span", { class: "mono", text: s.model_version || "" }),
-  ]));
+
   // S10：属性与标签（性别必填、其余选填）。标签做成可点的筛选入口 ——
   // 在卡片上看到一个标签、想「看看还有谁是这个标签」，点一下就该出结果。
   const attrBits = [];
-  if (s.gender) {
-    attrBits.push(el("span", { class: "small muted",
-      text: " " + (GENDER_LABELS[s.gender] || s.gender) }));
-  }
-  if (s.birthday) attrBits.push(el("span", { class: "small muted", text: " " + s.birthday }));
-  if (s.hobbies) attrBits.push(el("span", { class: "small muted", text: " " + s.hobbies }));
+  if (s.gender) attrBits.push(el("span", { class: "lib-attr", text: GENDER_LABELS[s.gender] || s.gender }));
+  if (s.birthday) attrBits.push(el("span", { class: "lib-attr", text: s.birthday }));
+  if (s.hobbies) attrBits.push(el("span", { class: "lib-attr", text: s.hobbies }));
   const tagBits = (s.tags || []).map((t) => {
     const c = el("button", {
-      class: "tag", type: "button", style: { cursor: "pointer" }, text: t.name,
+      class: "tag", type: "button", text: t.name,
       title: "只看这个标签下的人",
     });
     c.addEventListener("click", () => {
@@ -317,14 +424,13 @@ function card(s) {
     });
     return c;
   });
-  if (attrBits.length || tagBits.length) {
-    node.appendChild(el("div", { class: "row", style: { gap: "6px", marginTop: "6px", flexWrap: "wrap" } },
-      [...tagBits, ...attrBits]));
-  }
-  if (s.note) node.appendChild(el("div", { class: "small muted", style: { marginTop: "6px" }, text: "备注：" + s.note }));
+  node.appendChild(el("div", { class: "lib-chips" }, [...tagBits, ...attrBits]));
+  node.appendChild(el("div", { class: "lib-note" + (s.note ? "" : " empty"),
+    text: s.note ? s.note : "（无备注）", title: s.note || "" }));
 
-  const acts = el("div", { class: "acts" });
-  const btnListen = el("button", { class: "btn xs ghost", text: "🎧 试听样本" });
+  const acts = el("div", { class: "lib-acts" });
+  const btnListen = el("button", { class: "btn xs ghost", type: "button", text: "🎧 试听",
+    title: "逐条听这个人入库的声纹样本，可排除异常样本" });
   btnListen.addEventListener("click", () => openListenDialog(s));
   acts.appendChild(btnListen);
   // 声纹清洗入口：档案被写脏（混进别人的声音）时，在这里逐条试听后剔除或改判。
@@ -334,13 +440,10 @@ function card(s) {
   });
   btnHygiene.addEventListener("click", () => openHygieneDialog(s));
   acts.appendChild(btnHygiene);
-  // 画像入口（S7-new2）：带上这个人的画像状态，用户不用点进去才知道「过期了 / 还没做」。
-  const st = ((S.overview && S.overview.items) || []).find((x) => x.speaker_id === s.id);
-  const stLabel = st ? ((S.overview.state_labels || {})[st.state] || st.state) : "";
-  const dot = st && (st.state === "missing" || st.state === "stale" || st.state === "failed") ? " ●" : "";
+  // 画像入口（S7-new2）：状态已经在卡片右上角的徽标上，这里只留动作。
   const btnProfile = el("button", {
     class: "btn xs ghost",
-    text: "🧠 人物画像" + (stLabel ? " · " + stLabel + dot : ""),
+    type: "button", text: "🧠 画像",
     title: st && st.reason ? String(st.reason) : "人格 / 性格 / 金句（依据发言文本推断）",
   });
   if (st && (st.state === "missing" || st.state === "stale" || st.state === "failed")) {
@@ -348,24 +451,20 @@ function card(s) {
   }
   btnProfile.addEventListener("click", () => openProfileDialog(s));
   acts.appendChild(btnProfile);
-  const btnEdit = el("button", { class: "btn xs ghost", text: "编辑" });
-  btnEdit.addEventListener("click", () => openEditDialog(s));
-  acts.appendChild(btnEdit);
-  const btnRebuild = el("button", { class: "btn xs ghost", text: "重建中心" });
-  btnRebuild.addEventListener("click", () => doRebuild(s, btnRebuild));
-  acts.appendChild(btnRebuild);
-  if (!s.archived) {
-    const btnMerge = el("button", { class: "btn xs ghost", text: "合并到…" });
-    btnMerge.addEventListener("click", () => openMergeDialog(s));
-    acts.appendChild(btnMerge);
-    const btnArchive = el("button", { class: "btn xs ghost", text: "归档" });
-    btnArchive.addEventListener("click", () => doArchive(s));
-    acts.appendChild(btnArchive);
-    const btnPurge = el("button", { class: "btn xs bad", text: "删除" });
-    btnPurge.addEventListener("click", () => doPurge(s));
-    acts.appendChild(btnPurge);
-  }
+  acts.appendChild(moreMenu([
+    { label: "编辑资料", title: "改名 / 备注 / 颜色 / 属性 / 标签", run: () => openEditDialog(s) },
+    { label: "重建中心", title: "用现有样本重算中心向量（漂移修复）",
+      run: () => doRebuild(s, btnHygiene) },
+    s.archived ? null : { label: "合并到…", title: "把这个人并入另一个人", run: () => openMergeDialog(s) },
+    s.archived ? null : { label: "归档", title: "软删除：不再参与新录音的认名", run: () => doArchive(s) },
+    s.archived ? null : { label: "永久删除", danger: true,
+      title: "物理抹除中心、样本与同意记录，不可恢复", run: () => doPurge(s) },
+  ]));
   node.appendChild(acts);
+  node.appendChild(el("footer", { class: "lib-foot xs muted",
+    text: "建档 " + fmtDate(s.created_at)
+          + (s.last_seen_project ? " · 最近工程 " + String(s.last_seen_project).slice(0, 8) : "")
+          + (s.model_version ? " · " + s.model_version : "") }));
   return node;
 }
 
@@ -1392,20 +1491,28 @@ const SPREAD_VERDICT = {
   ok: { text: "离散度正常", cls: "ok" },
 };
 
-function hygieneRow(s, sm, idx, state) {
-  const btn = el("button", { class: "btn xs sample-play", type: "button", text: "▶" });
-  const check = el("input", { type: "checkbox" });
+/**
+ * 体检结果里的一条样本。**操作就在这一行末尾** —— v0.29.1 之前动作栏在弹窗最底部，
+ * 用户原话：「列表会非常长，我选择的时候要跑到最底下去做操作，完了以后要跑上来去看」。
+ * 现在每行自带「剔除 / 改判给… / 已核对」，看完这一行顺手就点，不用上下跑。
+ *
+ * 勾选框保留给批量：一次勾十几条再一起处理。勾选状态由 api.sync() 同步到底部计数栏 ——
+ * 注意 v0.29.0 的 bug 就在这里：hygieneRow 是模块级函数，却直接调用了
+ * openHygieneDialog 内部的 syncActions()，一勾选就抛 ReferenceError，
+ * 表现是「选中某一条，底下永远显示已选 0 条」。现在一律通过参数传进来。
+ */
+function hygieneRow(s, sm, idx, state, api) {
+  const btn = el("button", { class: "btn xs sample-play", type: "button", text: "▶",
+    title: "试听这条样本" });
+  const check = el("input", { type: "checkbox", "aria-label": "勾选这条样本（批量处理用）" });
   check.checked = state.picked.has(sm.sample_id);
-  check.addEventListener("change", () => {
-    if (check.checked) state.picked.add(sm.sample_id); else state.picked.delete(sm.sample_id);
-    syncActions();
-  });
   const srcLabel = sm.source === "user_created" ? "建档时"
     : sm.source === "user_confirmed" ? "确认时" : "自动入库";
   const bits = [srcLabel, fmtDur(sm.duration_ms)];
   bits.push("与本人 " + Number(sm.own_cos).toFixed(2));
   if (sm.best_other_name) bits.push("更像「" + sm.best_other_name + "」" + Number(sm.best_other_cos).toFixed(2));
-  const row = el("div", { class: "listen-row" + (sm.outlier ? " outlier" : "") }, [
+  const row = el("div", { class: "listen-row hygiene-row" + (sm.outlier ? " outlier" : "")
+    + (state.picked.has(sm.sample_id) ? " picked" : "") }, [
     check,
     btn,
     el("span", { class: "mono small muted", text: "#" + (idx + 1) }),
@@ -1416,7 +1523,29 @@ function hygieneRow(s, sm, idx, state) {
         : null,
     ]),
     sm.outlier ? el("span", { class: "tag warn", text: "疑似离群" }) : null,
+    el("div", { class: "hygiene-acts" }, [
+      el("button", {
+        class: "btn xs", type: "button", text: "剔除",
+        title: "这条不参与中心重算（样本保留，可恢复）",
+        onclick: (ev) => api.act([sm.sample_id], "revoke", ev.currentTarget),
+      }),
+      el("button", {
+        class: "btn xs ghost", type: "button", text: "改判给…",
+        title: "这段声音其实是另一个人的，迁到那个人的档案下",
+        onclick: () => api.reassign([sm.sample_id]),
+      }),
+      el("button", {
+        class: "btn xs ghost", type: "button", text: "已核对",
+        title: "不改任何样本，只留一条审计记录",
+        onclick: (ev) => api.act([sm.sample_id], "keep", ev.currentTarget),
+      }),
+    ]),
   ]);
+  check.addEventListener("change", () => {
+    if (check.checked) state.picked.add(sm.sample_id); else state.picked.delete(sm.sample_id);
+    row.classList.toggle("picked", check.checked);
+    api.sync();
+  });
   btn.addEventListener("click", () => {
     if (hygieneAudio && hygieneAudio.dataset.sampleId === sm.sample_id && !hygieneAudio.paused) {
       stopHygieneAudio();
@@ -1452,11 +1581,13 @@ function openHygieneDialog(s) {
   const stat = el("span", { class: "small muted" });
   const targetSel = el("select", { "aria-label": "改判给谁" });
   const consent = el("input", { type: "checkbox" });
-  const actionBar = el("div", { class: "row", style: { gap: "8px", marginTop: "10px", flexWrap: "wrap", alignItems: "center" } });
+  const pickedStat = el("span", { class: "small muted" });
+  const bulkBar = el("div", { class: "hygiene-bulk" });
 
   const body = el("div", {}, [
     el("div", { class: "small muted", style: { marginBottom: "8px" },
-      text: "体检只读、零费用、不写库。结论都是建议 —— 剔除或改判由你逐条勾选后执行。" }),
+      text: "体检只读、零费用、不写库。结论都是建议 —— 每条样本后面直接带「剔除 / 改判给… / 已核对」，" +
+            "看完这一行顺手就点；想一次处理一批，勾选后用底部那一条。" }),
     verdictBox,
     el("div", { class: "sample-toolbar" }, [
       el("label", { class: "chip" }, [onlyToggle, document.createTextNode("只看疑似离群")]),
@@ -1464,7 +1595,7 @@ function openHygieneDialog(s) {
       stat,
     ]),
     host,
-    actionBar,
+    bulkBar,
   ]);
   const d = dialog(s.name + " · 声纹清洗", body, { wide: true });
   const mo = new MutationObserver(() => {
@@ -1472,54 +1603,111 @@ function openHygieneDialog(s) {
   });
   mo.observe(document.body, { childList: true });
 
+  /** 底部批量栏：只跟「勾选」走，行内按钮不经过这里。 */
   function syncActions() {
     const n = state.picked.size;
-    const others = (S.items || []).filter((x) => x.id !== s.id && !x.archived);
-    targetSel.replaceChildren(el("option", { value: "", text: "改判给…" }));
-    for (const t of others) targetSel.appendChild(el("option", { value: t.id, text: t.name }));
-    actionBar.replaceChildren(
-      el("span", { class: "small muted", text: "已选 " + n + " 条" }),
+    // 目标下拉只在第一次填选项：每次同步都 replaceChildren 会把用户刚选的人重置成空，
+    // 表现是「选好了人，勾下一条又变回『改判给…』」。
+    if (!targetSel.options.length) {
+      const others = (S.items || []).filter((x) => x.id !== s.id && !x.archived);
+      targetSel.appendChild(el("option", { value: "", text: "改判给…" }));
+      for (const t of others) targetSel.appendChild(el("option", { value: t.id, text: t.name }));
+    }
+    pickedStat.textContent = n ? "已选 " + n + " 条" : "没勾选 —— 可直接用每行后面的按钮";
+    pickedStat.className = n ? "small" : "small muted";
+    bulkBar.replaceChildren(
+      pickedStat,
+      el("span", { style: { flex: "1" } }),
       el("button", {
         class: "btn xs", type: "button", text: "剔除所选", disabled: n === 0,
         title: "剔除后这些样本不再参与中心重算，样本保留可恢复",
-        onclick: () => act("revoke"),
+        onclick: (ev) => act([...state.picked], "revoke", ev.currentTarget),
       }),
       targetSel,
       el("label", { class: "chip" }, [consent, document.createTextNode("已获本人同意")]),
       el("button", {
         class: "btn xs", type: "button", text: "改判归属", disabled: n === 0,
         title: "这些声音其实是另一个人的，迁到那个人的档案下",
-        onclick: () => act("reassign"),
+        onclick: () => reassign([...state.picked], targetSel.value, consent.checked),
       }),
       el("button", {
         class: "btn xs ghost", type: "button", text: "标记为已核对", disabled: n === 0,
         title: "不改任何样本，只留一条审计记录",
-        onclick: () => act("keep"),
+        onclick: (ev) => act([...state.picked], "keep", ev.currentTarget),
       }),
     );
   }
 
-  async function act(action) {
-    const ids = [...state.picked];
+  /** 对指定样本执行动作。行内按钮与批量栏共用这一条，写库口径只有一个。 */
+  async function act(ids, action, btn) {
     if (!ids.length) return;
-    const payload = { sample_ids: ids, action };
-    if (action === "reassign") {
-      if (!targetSel.value) { toast("先选要改判给谁", "error"); return; }
-      if (!consent.checked) { toast("改判归属需要确认已获得本人同意", "error"); return; }
-      payload.to_speaker_id = targetSel.value;
-      payload.consent = true;
-    }
+    if (btn) btn.disabled = true;
     try {
-      const r = await VS.applySampleHygiene(s.id, payload);
+      const r = await VS.applySampleHygiene(s.id, { sample_ids: ids, action });
       const msg = action === "revoke" ? `已剔除 ${r.applied} 条并重算中心`
-        : action === "reassign" ? `已改判 ${r.applied} 条给「${r.to_speaker_name}」`
         : `已标记 ${r.applied} 条为已核对`;
       toast(msg, "ok");
-      state.picked.clear();
+      for (const id of ids) state.picked.delete(id);
       await load();
       refresh({ silent: true });
-    } catch (err) { toastError(err); }
+    } catch (err) {
+      toastError(err);
+      if (btn) btn.disabled = false;
+    }
   }
+
+  /**
+   * 改判归属要选人 + 确认本人同意（后端 ConsentRequired 会拒），所以单独开一个小弹窗：
+   * 默认预选「这条最像的那个人」，用户可以改。
+   */
+  function reassign(ids, presetId, consentChecked) {
+    if (!ids.length) return;
+    const others = (S.items || []).filter((x) => x.id !== s.id && !x.archived);
+    if (!others.length) { toast("库里没有别的可改判的人", "error"); return; }
+    const sel = el("select", { "aria-label": "改判给谁" });
+    for (const t of others) sel.appendChild(el("option", { value: t.id, text: t.name }));
+    if (presetId && others.some((x) => x.id === presetId)) sel.value = presetId;
+    const ok = el("input", { type: "checkbox" });
+    ok.checked = !!consentChecked;
+    const btnOk = el("button", { class: "btn primary", type: "button", text: "确认改判" });
+    const dd = dialog("改判 " + ids.length + " 条样本", el("div", {}, [
+      el("p", { class: "small muted",
+        text: "这些声音会迁到下面这个人的档案下，两个人的中心都会重算。" }),
+      el("label", { class: "field" }, [el("span", { text: "改判给" }), sel]),
+      el("label", { class: "chip" }, [ok, document.createTextNode("已获得本人同意（声音在档案间迁移要留痕）")]),
+    ]), {
+      dismissable: false,
+      footer: [el("button", { class: "btn ghost", type: "button", text: "取消", onclick: () => dd.close() }), btnOk],
+    });
+    btnOk.addEventListener("click", async () => {
+      if (!ok.checked) { toast("改判归属需要确认已获得本人同意", "error"); return; }
+      btnOk.disabled = true;
+      try {
+        const r = await VS.applySampleHygiene(s.id, {
+          sample_ids: ids, action: "reassign", to_speaker_id: sel.value, consent: true,
+        });
+        toast(`已改判 ${r.applied} 条给「${r.to_speaker_name}」`, "ok");
+        dd.close();
+        for (const id of ids) state.picked.delete(id);
+        await load();
+        refresh({ silent: true });
+      } catch (err) {
+        toastError(err);
+        btnOk.disabled = false;
+      }
+    });
+  }
+
+  /** 行内按钮需要的三个能力：单条执行 / 改判 / 勾选后同步计数栏。 */
+  const rowApi = {
+    act,
+    reassign: (ids) => {
+      const findings = (state.report && state.report.findings) || [];
+      const one = ids.length === 1 ? findings.find((f) => f.sample_id === ids[0]) : null;
+      reassign(ids, one && one.best_other_id, consent.checked);
+    },
+    sync: syncActions,
+  };
 
   function render() {
     const rep = state.report;
@@ -1562,7 +1750,7 @@ function openHygieneDialog(s) {
       host.replaceChildren(el("div", { class: "small muted",
         text: rep.outlier_count ? "没有疑似离群的样本。" : "这个档案体检结果正常，没有需要处理的样本。" }));
     } else {
-      host.replaceChildren(...rows.map((sm, i) => hygieneRow(s, sm, i, state)));
+      host.replaceChildren(...rows.map((sm, i) => hygieneRow(s, sm, i, state, rowApi)));
     }
     syncActions();
   }
@@ -1859,6 +2047,16 @@ async function main() {
   byId("btn-merge").addEventListener("click", openGlobalMerge);
   byId("btn-recolor").addEventListener("click", doRecolor);
   byId("btn-audit").addEventListener("click", openAuditDialog);
+  // 搜索 / 排序只在前端过滤：列表接口一次拉全，46 个人 1948 条样本也才几十 KB，
+  // 为「打字即筛」再打一次接口只会让输入框卡顿。
+  const searchBox = byId("lib-search");
+  if (searchBox) {
+    searchBox.addEventListener("input", () => { S.search = searchBox.value; renderList(); });
+  }
+  const sortSel = byId("lib-sort");
+  if (sortSel) {
+    sortSel.addEventListener("change", () => { S.sort = sortSel.value; renderList(); });
+  }
   await refresh();
   // 从工程详情页点「🧠 画像」会带着 ?profile=<sid> 跳过来：这里直接把这个人的画像弹开，
   // 用户不必在库里再找一遍（归档过的人也认，会自动打开「显示已归档」）。
