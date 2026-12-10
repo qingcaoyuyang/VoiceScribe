@@ -425,7 +425,7 @@ function card(s) {
     return c;
   });
   node.appendChild(el("div", { class: "lib-chips" }, [...tagBits, ...attrBits]));
-  node.appendChild(el("div", { class: "lib-note" + (s.note ? "" : " empty"),
+  node.appendChild(el("div", { class: "lib-note" + (s.note ? "" : " none"),
     text: s.note ? s.note : "（无备注）", title: s.note || "" }));
 
   const acts = el("div", { class: "lib-acts" });
@@ -461,10 +461,12 @@ function card(s) {
       title: "物理抹除中心、样本与同意记录，不可恢复", run: () => doPurge(s) },
   ]));
   node.appendChild(acts);
+  // 模型版本全库一个样，写在页脚只会把「建档时间 / 最近工程」挤成省略号；
+  // 挪到悬停提示里，页脚保持一行能读完。
   node.appendChild(el("footer", { class: "lib-foot xs muted",
+    title: s.model_version ? "声纹模型 " + s.model_version : "",
     text: "建档 " + fmtDate(s.created_at)
-          + (s.last_seen_project ? " · 最近工程 " + String(s.last_seen_project).slice(0, 8) : "")
-          + (s.model_version ? " · " + s.model_version : "") }));
+          + (s.last_seen_project ? " · 最近工程 " + String(s.last_seen_project).slice(0, 8) : "") }));
   return node;
 }
 

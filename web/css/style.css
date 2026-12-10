@@ -3344,7 +3344,9 @@ body.drawer-open { overflow: hidden; }
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 12px;
-  align-items: stretch;
+  /* 卡片按内容自适应高度：stretch 会把同一行拉到最高那张的高度，
+     没备注的人卡片中间就空出一大片（实测整屏留白，比不等高难看得多）。 */
+  align-items: start;
 }
 .lib-card {
   display: flex; flex-direction: column; gap: 9px;
@@ -3353,10 +3355,17 @@ body.drawer-open { overflow: hidden; }
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--panel);
-  /* 顶部一条本人颜色：卡片一多，颜色是最快的视觉锚点 */
-  box-shadow: inset 0 3px 0 0 var(--lib-accent, var(--accent));
   transition: border-color 0.14s, transform 0.14s, box-shadow 0.14s;
   min-width: 0;
+}
+/* 顶部一条本人颜色：卡片一多，颜色是最快的视觉锚点。
+   用伪元素而不是 inset box-shadow —— 圆角卡片上 inset 阴影会漏成四边彩框（截图可见）。 */
+.lib-card::before {
+  content: "";
+  position: absolute; left: 1px; right: 1px; top: 0; height: 3px;
+  border-radius: 11px 11px 0 0;
+  background: var(--lib-accent, var(--accent));
+  pointer-events: none;
 }
 .lib-card:hover { border-color: var(--edge); transform: translateY(-1px); }
 .lib-card.menu-open { z-index: 30; }
@@ -3389,10 +3398,13 @@ body.drawer-open { overflow: hidden; }
 }
 .lib-note {
   font-size: 12px; color: var(--muted); line-height: 1.5;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-  min-height: 18px;
+  /* 不用 -webkit-line-clamp：实测它在 flex 列里把块轴高度算成 ~110px，
+     卡片中间就空出一大片（截图可见）。两行截断用 max-height + overflow 更老实。 */
+  max-height: 36px; overflow: hidden;
 }
-.lib-note.empty { opacity: 0.45; }
+/* 注意：类名刻意不叫 .empty —— 全局 .empty 是「大块空态」样式（padding: 46px 20px），
+   撞名后无备注的卡片 note 会被撑到 92px 高，卡片中间空出一大片（实测截图可见）。 */
+.lib-note.none { opacity: 0.45; }
 
 /* 动作区：三个高频按钮 + 「更多 ▾」，整体贴底，卡片高度因此整齐 */
 .lib-acts { display: flex; gap: 6px; align-items: center; margin-top: auto; }
