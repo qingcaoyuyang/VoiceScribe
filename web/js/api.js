@@ -336,6 +336,11 @@ export const VS = {
   patchSample: (sid, sampleId, revoked) =>
     api.patch(`/api/speakers/${sid}/samples/${sampleId}`, { revoked }),
   sampleAudioUrl: (sid, sampleId) => `/api/speakers/${sid}/samples/${sampleId}/audio`,
+  /** 声纹库清洗体检：只读、零费用、不写库。 */
+  speakerHygiene: (sid) => api.get(`/api/speakers/${sid}/hygiene`),
+  /** 对体检出的样本批量执行动作：revoke（剔除）/ reassign（改判归属）/ keep（明确保留）。 */
+  applySampleHygiene: (sid, body) =>
+    api.post(`/api/speakers/${sid}/samples/hygiene`, body),
   patchSpeaker: (sid, body) => api.patch(`/api/speakers/${sid}`, body),
   mergeSpeakers: (sourceId, targetId) =>
     api.post("/api/speakers/merge", { source_id: sourceId, target_id: targetId }),

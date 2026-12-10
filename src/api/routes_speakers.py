@@ -22,6 +22,7 @@ from src.api.schemas import (
     GroupSplitBody,
     MergeHintResolveBody,
     ResolveBody,
+    SampleHygieneActionBody,
     SamplePatchBody,
     SpeakerMergeBody,
     SpeakerPatchBody,
@@ -54,6 +55,7 @@ from src.util import ffmpeg
 from src.util.color import norm_hex, suggest_color
 from src.util.ids import new_id
 from src.voice import contamination as contamination_mod
+from src.voice import hygiene as hygiene_mod
 from src.voice import matcher
 from src.voice import split as split_mod
 from src.voice.centroid import cos, group_centroid, incremental_update, rebuild_centroid
@@ -1592,6 +1594,133 @@ async def patch_speaker_sample(
         "changed": changed,
         "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
         "center_version": (repo_speakers.get_speaker(sid) or s).center_version,
+    })
+
+
+@router.get("/api/speakers/{sid}/hygiene")
+async def speaker_hygiene(request: Request, sid: str) -> dict[str, Any]:
+    """声纹库清洗体检（纯读 · 零费用 · 不写库）。
+
+    回答「这个档案有没有被写脏」：哪些样本离群、是不是混进了两个人、
+    剔除后中心会怎么变。**只标不动** —— 动手必须走
+    POST /api/speakers/{sid}/samples/hygiene，用户逐条勾选。
+    """
+
+    st = vs(request)
+    sp = repo_speakers.get_speaker(sid)
+    if sp is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    samples = repo_speakers.list_samples(sid, include_revoked=False)
+    speakers, centers = repo_speakers.active_centers()
+    report = hygiene_mod.inspect_speaker(
+        sp, samples, speakers, centers,
+        outlier_cos=st.settings.outlier_cos,
+        outlier_margin=st.settings.outlier_margin,
+        mixed_gap=st.settings.mixed_gap,
+        scene_shift_cos=st.settings.scene_shift_cos,
+        polluted_ratio=st.settings.polluted_ratio,
+        loose_median_cos=st.settings.loose_median_cos,
+    )
+    log.info(
+        "声纹体检 speaker=%s 样本=%d 离群=%d 结论=%s",
+        sid, len(samples), len(report.outliers),
+        report.cluster.verdict if report.cluster else "-",
+    )
+    return ok({
+        **report.to_json(),
+        "thresholds": {
+            "outlier_cos": st.settings.outlier_cos,
+            "outlier_margin": st.settings.outlier_margin,
+            "mixed_gap": st.settings.mixed_gap,
+            "scene_shift_cos": st.settings.scene_shift_cos,
+            "polluted_ratio": st.settings.polluted_ratio,
+            "loose_median_cos": st.settings.loose_median_cos,
+        },
+    })
+
+
+@router.post("/api/speakers/{sid}/samples/hygiene")
+async def apply_sample_hygiene(
+    request: Request, sid: str, body: SampleHygieneActionBody
+) -> dict[str, Any]:
+    """对体检出的样本执行批量动作：剔除 / 改判归属 / 明确保留。
+
+    三个动作的共同点：**都是用户逐条勾选后的决定**，系统不替用户判断哪条该删。
+    revoke 与 reassign 都会立即重算受影响档案的中心。
+    """
+
+    sp = repo_speakers.get_speaker(sid)
+    if sp is None:
+        raise SpeakerNotFound(f"声纹档案不存在：{sid}")
+    wanted = list(dict.fromkeys(body.sample_ids))
+    owned = {sm.id: sm for sm in repo_speakers.list_samples(sid, include_revoked=True)}
+    missing = [i for i in wanted if i not in owned]
+    if missing:
+        raise InvalidRequest(f"有 {len(missing)} 条样本不属于这个档案：{missing[:3]}")
+
+    if body.action == "keep":
+        repo_audit.record(
+            "sample_keep", target=f"{sp.name}({sid})", detail=f"人工确认保留 {len(wanted)} 条",
+        )
+        return ok({"action": "keep", "applied": len(wanted)})
+
+    if body.action == "revoke":
+        active = repo_speakers.sample_count(sid, include_revoked=False)
+        # 预留：被剔的样本里已排除的不占额度，真正减少的只有有效样本。
+        to_revoke = [i for i in wanted if not owned[i].revoked]
+        if active - len(to_revoke) < 1:
+            raise InvalidRequest(
+                f"剔除后这个档案就没有任何有效样本了（当前 {active} 条），中心无法重算"
+            )
+        changed = sum(1 for i in to_revoke if repo_speakers.set_sample_revoked(i, True))
+        repo_speakers.recount_speaker(sid)
+        if changed:
+            _rebuild_center(sid)
+        repo_audit.record(
+            "sample_revoke", target=f"{sp.name}({sid})",
+            detail=f"清洗批量剔除 {changed} 条",
+        )
+        fresh = repo_speakers.get_speaker(sid) or sp
+        log.info("声纹清洗剔除 speaker=%s 条数=%d", sid, changed)
+        return ok({
+            "action": "revoke", "applied": changed,
+            "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
+            "center_version": fresh.center_version,
+        })
+
+    # ---- reassign：迁到另一个档案 ----
+    if not body.to_speaker_id:
+        raise InvalidRequest("改判归属必须提供 to_speaker_id")
+    if body.to_speaker_id == sid:
+        raise InvalidRequest("改判的目标不能是这个档案自己")
+    if not body.consent:
+        raise ConsentRequired(
+            "把这段声音迁到另一个人的档案前，必须确认已获得本人同意"
+        )
+    dst = repo_speakers.get_speaker(body.to_speaker_id)
+    if dst is None or dst.archived:
+        raise SpeakerNotFound(f"目标声纹档案不存在或已归档：{body.to_speaker_id}")
+
+    moved = repo_speakers.reassign_samples(wanted, sid, dst.id)
+    if moved:
+        repo_speakers.recount_speaker(sid)
+        repo_speakers.recount_speaker(dst.id)
+        _rebuild_center(sid)
+        _rebuild_center(dst.id)
+        repo_speakers.add_consent(
+            speaker_id=dst.id, kind="sample", note=f"从 {sp.name}({sid}) 清洗改判 {moved} 条",
+        )
+    repo_audit.record(
+        "sample_reassign",
+        target=f"{sp.name}({sid})→{dst.name}({dst.id})",
+        detail=f"清洗改判 {moved} 条样本",
+    )
+    log.info("声纹清洗改判 %s→%s 条数=%d", sid, dst.id, moved)
+    return ok({
+        "action": "reassign", "applied": moved,
+        "from_speaker_id": sid, "to_speaker_id": dst.id, "to_speaker_name": dst.name,
+        "active_samples": repo_speakers.sample_count(sid, include_revoked=False),
+        "target_active_samples": repo_speakers.sample_count(dst.id, include_revoked=False),
     })
 
 

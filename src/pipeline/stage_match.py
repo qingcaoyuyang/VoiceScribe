@@ -29,7 +29,7 @@ from src.storage import repo_projects, repo_speakers, repo_utterances
 from src.storage.repo_speakers import blob_to_emb
 from src.util.ids import new_id
 from src.voice import matcher
-from src.voice.centroid import group_centroid, incremental_update
+from src.voice.centroid import cos, group_centroid, incremental_update
 from src.voice.merge_hint import detect_over_separation
 
 if TYPE_CHECKING:
@@ -142,7 +142,36 @@ def _auto_enroll(ctx: TaskContext, speaker_id: str, group: list[Any]) -> None:
         * (float(r.quality) if r.quality else 1.0),
         reverse=True,
     )
-    picked = usable[:AUTO_ENROLL_MAX_SAMPLES]
+
+    sp = repo_speakers.get_speaker(speaker_id)
+    if sp is None:
+        return
+
+    # 离群闸门：整组判 AUTO 只说明「组中心像他」，不保证组里**每一句**都是他。
+    # 实测现场案例：某工程一个 18 句的组被自动认名后入库 12 条，其中 3 条与本人中心
+    # 只有 0.32~0.43、却与另一位已建档人员 0.61~0.67 —— 混组里的旁人半句被当成他的
+    # 样本写进了档案。这里逐句与**该人当前中心**比一次，明显对不上的不入库。
+    # 宁可少入几条（样本只用于审计与重算，不参与实时比对），也不要污染声纹库。
+    # 阈值来自 Settings.outlier_cos（H5）；拦下只记日志，绝不改任何认名结论。
+    min_cos = float(ctx.settings.outlier_cos)
+    picked: list[Any] = []
+    skipped = 0
+    for row in usable[:AUTO_ENROLL_MAX_SAMPLES]:
+        vec = blob_to_emb(row.embedding)
+        if vec is None:
+            continue
+        if cos(vec, sp.center) < min_cos:
+            skipped += 1
+            continue
+        picked.append(row)
+    if skipped:
+        log.info(
+            "自动入库闸门 speaker=%s 拦下 %d 条与本人中心余弦 < %.2f 的样本（组内可入库 %d 条）",
+            speaker_id, skipped, min_cos, len(usable),
+        )
+    if not picked:
+        return
+
     for row in picked:
         vec = blob_to_emb(row.embedding)
         if vec is None:
@@ -159,10 +188,9 @@ def _auto_enroll(ctx: TaskContext, speaker_id: str, group: list[Any]) -> None:
             scene=ctx.scene,
         )
 
-    sp = repo_speakers.get_speaker(speaker_id)
-    if sp is None:
-        return
-    group_center = group_centroid(usable)
+    # 中心增量只用**过了闸门**的片段：被拦下的正是最像别人的那几条，
+    # 拿它们推中心等于绕开闸门把污染写进去。
+    group_center = group_centroid(picked)
     if group_center is None:
         return
     new_center = incremental_update(sp.center, group_center, ctx.settings.emb_update_w)

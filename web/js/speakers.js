@@ -327,6 +327,13 @@ function card(s) {
   const btnListen = el("button", { class: "btn xs ghost", text: "🎧 试听样本" });
   btnListen.addEventListener("click", () => openListenDialog(s));
   acts.appendChild(btnListen);
+  // 声纹清洗入口：档案被写脏（混进别人的声音）时，在这里逐条试听后剔除或改判。
+  const btnHygiene = el("button", {
+    class: "btn xs ghost", type: "button", text: "🧹 清洗",
+    title: "体检这个档案有没有被写脏：哪些样本离群、是不是混进了两个人、剔除后中心会怎么变",
+  });
+  btnHygiene.addEventListener("click", () => openHygieneDialog(s));
+  acts.appendChild(btnHygiene);
   // 画像入口（S7-new2）：带上这个人的画像状态，用户不用点进去才知道「过期了 / 还没做」。
   const st = ((S.overview && S.overview.items) || []).find((x) => x.speaker_id === s.id);
   const stLabel = st ? ((S.overview.state_labels || {})[st.state] || st.state) : "";
@@ -1368,6 +1375,209 @@ function openListenDialog(s) {
   sceneSel.addEventListener("change", () => { state.scene = sceneSel.value; render(); });
   sourceSel.addEventListener("change", () => { state.source = sourceSel.value; render(); });
   revokedToggle.addEventListener("change", () => { state.showRevoked = revokedToggle.checked; render(); });
+  load();
+}
+
+// ---------------- 声纹库清洗（体检 → 勾选 → 剔除 / 改判 / 保留） ----------------
+
+const HYGIENE_VERDICT = {
+  mixed: { text: "档案里混进了另一个人", cls: "bad" },
+  scene_shift: { text: "只是换了场次（不是污染）", cls: "ok" },
+  clean: { text: "两簇差异正常", cls: "ok" },
+  insufficient: { text: "样本太少，不做两簇判定", cls: "" },
+};
+const SPREAD_VERDICT = {
+  polluted: { text: "档案大半不可信", cls: "bad" },
+  loose: { text: "档案偏松", cls: "warn" },
+  ok: { text: "离散度正常", cls: "ok" },
+};
+
+function hygieneRow(s, sm, idx, state) {
+  const btn = el("button", { class: "btn xs sample-play", type: "button", text: "▶" });
+  const check = el("input", { type: "checkbox" });
+  check.checked = state.picked.has(sm.sample_id);
+  check.addEventListener("change", () => {
+    if (check.checked) state.picked.add(sm.sample_id); else state.picked.delete(sm.sample_id);
+    syncActions();
+  });
+  const srcLabel = sm.source === "user_created" ? "建档时"
+    : sm.source === "user_confirmed" ? "确认时" : "自动入库";
+  const bits = [srcLabel, fmtDur(sm.duration_ms)];
+  bits.push("与本人 " + Number(sm.own_cos).toFixed(2));
+  if (sm.best_other_name) bits.push("更像「" + sm.best_other_name + "」" + Number(sm.best_other_cos).toFixed(2));
+  const row = el("div", { class: "listen-row" + (sm.outlier ? " outlier" : "") }, [
+    check,
+    btn,
+    el("span", { class: "mono small muted", text: "#" + (idx + 1) }),
+    el("div", { class: "grow" }, [
+      el("div", { class: "txt", text: bits.join(" · ") }),
+      sm.reasons && sm.reasons.length
+        ? el("div", { class: "xs", style: { color: "var(--warn)" }, text: sm.reasons.join("；") })
+        : null,
+    ]),
+    sm.outlier ? el("span", { class: "tag warn", text: "疑似离群" }) : null,
+  ]);
+  btn.addEventListener("click", () => {
+    if (hygieneAudio && hygieneAudio.dataset.sampleId === sm.sample_id && !hygieneAudio.paused) {
+      stopHygieneAudio();
+      return;
+    }
+    stopHygieneAudio();
+    const audio = new Audio(VS.sampleAudioUrl(s.id, sm.sample_id));
+    audio.dataset.sampleId = sm.sample_id;
+    hygieneAudio = audio;
+    audio.addEventListener("ended", stopHygieneAudio);
+    audio.addEventListener("error", () => {
+      toast("样本音频不可用（来源工程可能已删除）", "error");
+      stopHygieneAudio();
+    });
+    audio.play().then(() => { btn.textContent = "⏸"; row.classList.add("playing"); })
+      .catch((err) => toastError(err));
+  });
+  return row;
+}
+
+let hygieneAudio = null;
+function stopHygieneAudio() {
+  if (hygieneAudio) { try { hygieneAudio.pause(); } catch { /* noop */ } hygieneAudio = null; }
+  for (const n of document.querySelectorAll(".listen-row.playing")) n.classList.remove("playing");
+  for (const b of document.querySelectorAll(".sample-play")) if (b.textContent === "⏸") b.textContent = "▶";
+}
+
+function openHygieneDialog(s) {
+  const state = { report: null, picked: new Set(), onlyOutliers: true };
+  const host = el("div", { class: "sample-governance-list" });
+  const verdictBox = el("div", { style: { marginBottom: "10px" } });
+  const onlyToggle = el("input", { type: "checkbox", checked: true });
+  const stat = el("span", { class: "small muted" });
+  const targetSel = el("select", { "aria-label": "改判给谁" });
+  const consent = el("input", { type: "checkbox" });
+  const actionBar = el("div", { class: "row", style: { gap: "8px", marginTop: "10px", flexWrap: "wrap", alignItems: "center" } });
+
+  const body = el("div", {}, [
+    el("div", { class: "small muted", style: { marginBottom: "8px" },
+      text: "体检只读、零费用、不写库。结论都是建议 —— 剔除或改判由你逐条勾选后执行。" }),
+    verdictBox,
+    el("div", { class: "sample-toolbar" }, [
+      el("label", { class: "chip" }, [onlyToggle, document.createTextNode("只看疑似离群")]),
+      el("span", { style: { flex: "1" } }),
+      stat,
+    ]),
+    host,
+    actionBar,
+  ]);
+  const d = dialog(s.name + " · 声纹清洗", body, { wide: true });
+  const mo = new MutationObserver(() => {
+    if (!document.body.contains(d.root)) { mo.disconnect(); stopHygieneAudio(); }
+  });
+  mo.observe(document.body, { childList: true });
+
+  function syncActions() {
+    const n = state.picked.size;
+    const others = (S.items || []).filter((x) => x.id !== s.id && !x.archived);
+    targetSel.replaceChildren(el("option", { value: "", text: "改判给…" }));
+    for (const t of others) targetSel.appendChild(el("option", { value: t.id, text: t.name }));
+    actionBar.replaceChildren(
+      el("span", { class: "small muted", text: "已选 " + n + " 条" }),
+      el("button", {
+        class: "btn xs", type: "button", text: "剔除所选", disabled: n === 0,
+        title: "剔除后这些样本不再参与中心重算，样本保留可恢复",
+        onclick: () => act("revoke"),
+      }),
+      targetSel,
+      el("label", { class: "chip" }, [consent, document.createTextNode("已获本人同意")]),
+      el("button", {
+        class: "btn xs", type: "button", text: "改判归属", disabled: n === 0,
+        title: "这些声音其实是另一个人的，迁到那个人的档案下",
+        onclick: () => act("reassign"),
+      }),
+      el("button", {
+        class: "btn xs ghost", type: "button", text: "标记为已核对", disabled: n === 0,
+        title: "不改任何样本，只留一条审计记录",
+        onclick: () => act("keep"),
+      }),
+    );
+  }
+
+  async function act(action) {
+    const ids = [...state.picked];
+    if (!ids.length) return;
+    const payload = { sample_ids: ids, action };
+    if (action === "reassign") {
+      if (!targetSel.value) { toast("先选要改判给谁", "error"); return; }
+      if (!consent.checked) { toast("改判归属需要确认已获得本人同意", "error"); return; }
+      payload.to_speaker_id = targetSel.value;
+      payload.consent = true;
+    }
+    try {
+      const r = await VS.applySampleHygiene(s.id, payload);
+      const msg = action === "revoke" ? `已剔除 ${r.applied} 条并重算中心`
+        : action === "reassign" ? `已改判 ${r.applied} 条给「${r.to_speaker_name}」`
+        : `已标记 ${r.applied} 条为已核对`;
+      toast(msg, "ok");
+      state.picked.clear();
+      await load();
+      refresh({ silent: true });
+    } catch (err) { toastError(err); }
+  }
+
+  function render() {
+    const rep = state.report;
+    if (!rep) return;
+    const lines = [];
+    if (rep.cluster) {
+      const v = HYGIENE_VERDICT[rep.cluster.verdict] || { text: rep.cluster.verdict, cls: "" };
+      lines.push(el("div", { class: "row", style: { gap: "6px", alignItems: "center" } }, [
+        el("span", { class: "tag " + v.cls, text: v.text }),
+        el("span", { class: "small muted",
+          text: `两簇 ${rep.cluster.minor_n}/${rep.cluster.major_n} 条 · 子中心余弦 ${Number(rep.cluster.sub_cos).toFixed(2)}`
+            + (rep.cluster.minor_other_name
+              ? ` · 小簇最像「${rep.cluster.minor_other_name}」（领先本人 ${Number(rep.cluster.gap).toFixed(2)}）`
+              : "") }),
+      ]));
+    }
+    if (rep.spread) {
+      const v = SPREAD_VERDICT[rep.spread.verdict] || { text: rep.spread.verdict, cls: "" };
+      lines.push(el("div", { class: "row", style: { gap: "6px", alignItems: "center", marginTop: "4px" } }, [
+        el("span", { class: "tag " + v.cls, text: v.text }),
+        el("span", { class: "small muted",
+          text: `离群 ${rep.outlier_count}/${rep.active} 条 · 与本人余弦中位 ${Number(rep.spread.median_own_cos).toFixed(2)}` }),
+      ]));
+      if (rep.spread.reason) {
+        lines.push(el("div", { class: "xs", style: { color: "var(--warn)", marginTop: "4px" }, text: rep.spread.reason }));
+      }
+    }
+    if (rep.impact) {
+      const imp = rep.impact;
+      lines.push(el("div", { class: "small muted", style: { marginTop: "6px" },
+        text: imp.blocked
+          ? "⚠️ " + imp.reason
+          : `动手前预览：剔除全部离群 ${imp.removable} 条后剩 ${imp.remain} 条，中心变化余弦 ${Number(imp.cos_old_new).toFixed(3)}（越接近 1 越稳）` }));
+    }
+    verdictBox.replaceChildren(...lines);
+
+    const rows = (rep.findings || []).filter((f) => !state.onlyOutliers || f.outlier);
+    stat.textContent = `共 ${rep.active} 条有效 · 疑似离群 ${rep.outlier_count} 条` + (rep.truncated ? "（已截断）" : "");
+    if (!rows.length) {
+      host.replaceChildren(el("div", { class: "small muted",
+        text: rep.outlier_count ? "没有疑似离群的样本。" : "这个档案体检结果正常，没有需要处理的样本。" }));
+    } else {
+      host.replaceChildren(...rows.map((sm, i) => hygieneRow(s, sm, i, state)));
+    }
+    syncActions();
+  }
+
+  async function load() {
+    host.replaceChildren(el("div", { class: "skel" }));
+    try {
+      state.report = await VS.speakerHygiene(s.id);
+      render();
+    } catch (err) {
+      host.replaceChildren(el("div", { class: "small muted", text: "体检失败" }));
+      toastError(err);
+    }
+  }
+  onlyToggle.addEventListener("change", () => { state.onlyOutliers = onlyToggle.checked; render(); });
   load();
 }
 

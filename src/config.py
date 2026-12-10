@@ -51,6 +51,12 @@ TUNABLE_KEYS: Final[tuple[str, ...]] = (
     "split_min_sec",
     "auto_name_min_ms",
     "min_pct_show",
+    "outlier_cos",
+    "outlier_margin",
+    "mixed_gap",
+    "scene_shift_cos",
+    "polluted_ratio",
+    "loose_median_cos",
     "notes_chunk_chars",
     "llm_calls_keep",
     "monthly_budget_yuan",
@@ -136,6 +142,31 @@ class Settings:
     auto_name_min_ms: int = 3000
     min_pct_show: float = 0.30           # 相对概率低于此值不展示人名，只显示「说话人N」(T-114)
 
+    # 声纹库清洗检测（hygiene）。三档各管一件事，互相独立：
+    #   outlier_cos     样本与本人中心余弦低于此值 → 标「离群」（只建议）
+    #   outlier_margin  「更像别人」领先本人中心多少才算离群
+    #   mixed_gap       2-means 小簇更像另一位已建档人员、领先这么多 → 判「档案混入了两个人」
+    # ⚠️ 实测校准：跨工程样本天然会分成两簇（同一工程内两两余弦中位 0.819、跨工程只有
+    #    0.538），所以**子中心余弦低不等于混档**。真正能分开的是「小簇是否更像库里另
+    #    一个人」—— 实测 46 个档案里，它干净地分出 4 个真混档与 4 个「只是换了场次」。
+    #    因此这里不设「子中心余弦」门槛，scene_shift_cos 只用来把「两簇确实差得远」
+    #    但小簇不匹配任何人的情况说明成「换了场次」，给人一个解释。
+    outlier_cos: float = 0.50
+    outlier_margin: float = 0.05
+    mixed_gap: float = 0.05
+    scene_shift_cos: float = 0.50
+    # 档案整体离散度的两个门槛（实测校准：46 个档案的离群比例分位
+    # 25%/50%/75%/90% = 0% / 4.2% / 15.0% / 22.5%）。
+    #   polluted_ratio   离群占比 ≥ 此值 → 判「档案已写脏」。取 0.30：正常档案的
+    #                    90% 分位是 22.5%，30% 以上已明显异常。
+    #   loose_median_cos 样本与本人中心余弦中位数 < 此值 → 判「档案偏松」。取 0.60：
+    #                    实测最烂的档案中位数只有 0.40，健康档案普遍 0.75+。
+    # ⚠️ 这两个判据不依赖「能否指认出具体是谁」，是对 cluster 判定的补位 ——
+    #    一个档案被写脏到多数样本离群时，两簇里没有哪簇像某个具体的别人，
+    #    只看 cluster 会把它误判成「只是换了场次」。
+    polluted_ratio: float = 0.30
+    loose_median_cos: float = 0.60
+
     # S3 纪要与大模型（《05》§4）
     notes_chunk_chars: int = 12000       # 逐字稿超过此字符数 → 分段 map-reduce 再合并
     llm_calls_keep: int = 200            # 每工程保留的交互记录条数（超出按时间清理）
@@ -213,6 +244,12 @@ class Settings:
             "split_min_sec": self.split_min_sec,
             "auto_name_min_ms": self.auto_name_min_ms,
             "min_pct_show": self.min_pct_show,
+            "outlier_cos": self.outlier_cos,
+            "outlier_margin": self.outlier_margin,
+            "mixed_gap": self.mixed_gap,
+            "scene_shift_cos": self.scene_shift_cos,
+            "polluted_ratio": self.polluted_ratio,
+            "loose_median_cos": self.loose_median_cos,
             "notes_chunk_chars": self.notes_chunk_chars,
             "llm_calls_keep": self.llm_calls_keep,
             "monthly_budget_yuan": self.monthly_budget_yuan,
@@ -307,6 +344,12 @@ def load_settings(env_path: Path | str = Path(".env"), *, strict: bool = True) -
         split_min_sec=_as_float(_env("VS_SPLIT_MIN_SEC", "60"), 60.0),
         auto_name_min_ms=_as_int(_env("VS_AUTO_NAME_MIN_MS", "3000"), 3000),
         min_pct_show=_as_float(_env("VS_MIN_PCT_SHOW", "0.30"), 0.30),
+        outlier_cos=_as_float(_env("VS_OUTLIER_COS", "0.50"), 0.50),
+        outlier_margin=_as_float(_env("VS_OUTLIER_MARGIN", "0.05"), 0.05),
+        mixed_gap=_as_float(_env("VS_MIXED_GAP", "0.05"), 0.05),
+        scene_shift_cos=_as_float(_env("VS_SCENE_SHIFT_COS", "0.50"), 0.50),
+        polluted_ratio=_as_float(_env("VS_POLLUTED_RATIO", "0.30"), 0.30),
+        loose_median_cos=_as_float(_env("VS_LOOSE_MEDIAN_COS", "0.60"), 0.60),
         notes_chunk_chars=_as_int(_env("VS_NOTES_CHUNK_CHARS", "12000"), 12000),
         llm_calls_keep=_as_int(_env("VS_LLM_CALLS_KEEP", "200"), 200),
         monthly_budget_yuan=_as_float(_env("VS_MONTHLY_BUDGET_YUAN", "0"), 0.0),
@@ -369,6 +412,22 @@ def _validate(s: Settings) -> None:
         raise ConfigError(f"VS_AUTO_NAME_MIN_MS 需 >= 0（当前 {s.auto_name_min_ms}）")
     if not (0.0 <= s.min_pct_show < 1.0):
         raise ConfigError(f"VS_MIN_PCT_SHOW 需在 [0,1) 内（当前 {s.min_pct_show}）")
+    # 清洗检测的四个阈值：余弦类必须在 (-1,1]，差值类必须非负。
+    # 允许 0 是有意的 —— 「outlier_cos=0 / margin=0」表示只标离群、不因「更像别人」标，
+    # 用户可以只想要其中一种提示。
+    for _key, _val in (
+        ("VS_OUTLIER_COS", s.outlier_cos),
+        ("VS_OUTLIER_MARGIN", s.outlier_margin),
+        ("VS_MIXED_GAP", s.mixed_gap),
+        ("VS_SCENE_SHIFT_COS", s.scene_shift_cos),
+        ("VS_LOOSE_MEDIAN_COS", s.loose_median_cos),
+    ):
+        if not (-1.0 < _val <= 1.0):
+            raise ConfigError(f"{_key} 需在 (-1,1] 内（当前 {_val}）")
+        if _key.endswith(("MARGIN", "GAP")) and _val < 0:
+            raise ConfigError(f"{_key} 需 >= 0（当前 {_val}）")
+    if not (0.0 < s.polluted_ratio <= 1.0):
+        raise ConfigError(f"VS_POLLUTED_RATIO 需在 (0,1] 内（当前 {s.polluted_ratio}）")
     # T-114 口径：展示下限必须严格小于自动认名下限，否则「待确认」区间
     # [min_pct_show, auto_confirm_pct) 为空 —— 相对可能性夹在两值之间的候选要么被隐藏成
     # 「说话人N」、要么被直接自动认名，「逐个听判」队列静默消失。设置页仍写着

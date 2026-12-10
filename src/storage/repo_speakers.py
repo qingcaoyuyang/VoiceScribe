@@ -559,6 +559,31 @@ def move_samples(src_speaker_id: str, dst_speaker_id: str) -> int:
         return cur.rowcount or 0
 
 
+def reassign_samples(sample_ids: list[str], from_speaker_id: str, to_speaker_id: str) -> int:
+    """声纹库清洗：把**指定的几条**样本从 A 的档案迁到 B 的档案。
+
+    与 move_samples 的区别：那是整份档案合并（人员并档），这里只动用户逐条勾选的样本
+    —— 清洗时典型场景是「B 档案里混进了 12 条 A 的声音」，把 A 的挪回去，而不是把 B
+    整个并给 A。
+
+    只迁仍属于 from_speaker_id 的行：样本可能在两次请求之间已被挪走或删除，
+    迁移不该把已经不属于 A 的行再改一次归属。
+    """
+
+    from src.storage import db
+
+    if not sample_ids:
+        return 0
+    marks = ",".join("?" for _ in sample_ids)
+    with db.transaction() as c:
+        cur = c.execute(
+            f"UPDATE speaker_samples SET speaker_id=? "
+            f"WHERE speaker_id=? AND id IN ({marks})",
+            (to_speaker_id, from_speaker_id, *sample_ids),
+        )
+        return cur.rowcount or 0
+
+
 def recount_speaker(sid: str) -> None:
     """合并/撤销后重算 sample_count 与 total_dur_ms（只统计 revoked=0）。"""
 

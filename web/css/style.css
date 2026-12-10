@@ -999,6 +999,8 @@ button.chip { font-family: inherit; }
 .listen-row .grow { flex: 1; min-width: 0; }
 .listen-row .txt { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .listen-row.playing { outline: 1px solid var(--accent); }
+/* 声纹清洗：疑似离群的样本行要有视觉锚点 —— 用户要逐条勾选，得一眼看出哪些该看。 */
+.listen-row.outlier { background: color-mix(in srgb, var(--warn) 7%, var(--bg-soft)); }
 
 /* ---------- Toast ---------- */
 .toast-host { position: fixed; right: 18px; bottom: 18px; z-index: 200; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
