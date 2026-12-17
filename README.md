@@ -4,7 +4,11 @@
 > （sherpa-onnx + CAM++，Mac CPU 本地推理）→ 浏览器里逐字稿与音频双向跟随播放。
 > 单进程、单端口（8787）、SQLite 存储，`./preview.sh` 一键起并开预览、`./stop.sh` 停，不留任何后台服务。
 
-仓库：[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)（私有）。
+VoiceScribe is a local-first transcription and speaker-diarization workbench. It combines
+Volcengine Doubao ASR with local sherpa-onnx CAM++ voiceprint matching, stores transcripts
+and voiceprints in SQLite, and runs as a single process on port 8787. Licensed under MIT.
+
+仓库：[qingcaoyuyang/VoiceScribe](https://github.com/qingcaoyuyang/VoiceScribe)。
 当前版本以 `src/__init__.py` 的 `__version__` 为唯一事实源；界面右上角与 GitHub Release
 始终读取同一版本号，不在文档里另写一份。
 
